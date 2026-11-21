@@ -36,7 +36,7 @@
 
 #include <Comps/Test/Impl/TestMgr.h>
 #include <Common/EventEnums.h>
-#include <Common/Params.h>
+#include <Common/EventParams.h>
 
 #include "kernel/comp/Coroutines/CoDelay.h"
 #include "kernel/comp/Event/EventManager.h"

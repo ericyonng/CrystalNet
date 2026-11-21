@@ -38,7 +38,7 @@
 #include "kernel/comp/Utils/RandomUtil.h"
 #include "protocols/Opcodes.h"
 #include <service/VirtualClientService/Common/EventEnums.h>
-#include <service/VirtualClientService/Common/Params.h>
+#include <service/VirtualClientService/Common/EventParams.h>
 
 #include "heartbeat.pb.h"
 #include "kernel/comp/Event/EventManager.h"

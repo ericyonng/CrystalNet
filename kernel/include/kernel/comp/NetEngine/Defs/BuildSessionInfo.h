@@ -46,7 +46,10 @@ namespace CRYSTAL_NET::kernel
 }
 
 KERNEL_BEGIN
-    class IProtocolStack;
+
+class IProtocolStack;
+struct AsyncConnectResult;
+class CoLocker;
 
 struct KERNEL_EXPORT BuildSessionInfo
 {

@@ -28,5 +28,5 @@
 
 #pragma once
 
-#include <service/LogicService/Common/Params.h>
+#include <service/LogicService/Common/EventParams.h>
 #include <service/LogicService/Common/EventEnums.h>

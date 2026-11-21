@@ -43,7 +43,7 @@
 #include "service/common/BaseComps/SessionMgrComp/Defs/ServiceSession/Impl/ServiceSessionInfo.h"
 #include "service/common/BaseComps/SessionMgrComp/Interface/ISessionMgr.h"
 #include "service/VirtualClientService/Common/EventEnums.h"
-#include "service/VirtualClientService/Common/Params.h"
+#include "service/VirtualClientService/Common/EventParams.h"
 
 SERVICE_BEGIN
     ClientUser::ClientUser(IClientUserMgr *userMgr)

@@ -137,15 +137,15 @@ void SessionMgr::_UnRegisterEvents()
 
 void SessionMgr::_OnSessionWillCreated(KERNEL_NS::LibEvent *ev)
 {
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
-    auto localAddr = ev->GetParam(Params::LOCAL_ADDR).AsPtr<KERNEL_NS::BriefSockAddr>();
-    auto remoteAddr = ev->GetParam(Params::REMOTE_ADDR).AsPtr<KERNEL_NS::BriefSockAddr>();
-    auto protocolStackType = ev->GetParam(Params::PROTOCOL_STACK).AsInt32();
-    auto sesionPollerId = ev->GetParam(Params::SESSION_POLLER_ID).AsUInt64();
-    auto serviceId = ev->GetParam(Params::SERVICE_ID).AsUInt64();
-    auto remoteOriginAddr = ev->GetParam(Params::TARGET_ADDR_IP_CONFIG).AsPtr<KERNEL_NS::AddrIpConfig>();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
+    auto localAddr = ev->GetParam(EventParams::LOCAL_ADDR).AsPtr<KERNEL_NS::BriefSockAddr>();
+    auto remoteAddr = ev->GetParam(EventParams::REMOTE_ADDR).AsPtr<KERNEL_NS::BriefSockAddr>();
+    auto protocolStackType = ev->GetParam(EventParams::PROTOCOL_STACK).AsInt32();
+    auto sesionPollerId = ev->GetParam(EventParams::SESSION_POLLER_ID).AsUInt64();
+    auto serviceId = ev->GetParam(EventParams::SERVICE_ID).AsUInt64();
+    auto remoteOriginAddr = ev->GetParam(EventParams::TARGET_ADDR_IP_CONFIG).AsPtr<KERNEL_NS::AddrIpConfig>();
     auto protocolStack = GetService()->GetProtocolStack(protocolStackType);
-    auto isFromConnect = ev->GetParam(Params::IS_FROM_CONNECT).AsBool();
+    auto isFromConnect = ev->GetParam(EventParams::IS_FROM_CONNECT).AsBool();
     // if(g_Log->IsEnable(KERNEL_NS::LogLevel::Debug))
     // {
     //     g_Log->Info(LOGFMT_OBJ_TAG("session will created sessionid:%llu, localAddr:%s, remoteAddr:%s, priorityLevel:%u, pollerId:%llu, "
@@ -171,13 +171,12 @@ void SessionMgr::_OnSessionWillCreated(KERNEL_NS::LibEvent *ev)
     sessionInfo._remoteOriginAddr = *remoteOriginAddr;
     sessionInfo._isFromLinker = !isFromConnect;
 
-
     _CreateSession(sessionInfo);
 }
 
 void SessionMgr::_OnSessionDestroy(KERNEL_NS::LibEvent *ev)
 {
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
 
     // g_Log->Info(LOGFMT_OBJ_TAG("session destroy:sessionId:%llu, closeReason:%d, %s, serviceId:%llu, priorityLevel:%u, stub:%llu")
     //             , sessionId, closeReason, KERNEL_NS::CloseSessionInfo::GetCloseReason(closeReason), serviceId
@@ -195,17 +194,14 @@ ServiceSession *SessionMgr::_CreateSession(const ServiceSessionInfo &sessionInfo
     _MakeSessionDict(newSession);
     UInt64 currentAmount = ++_sessionAmount;
 
-    if(g_Log->IsEnable(KERNEL_NS::LogLevel::Debug))
-        g_Log->Debug(LOGFMT_OBJ_TAG("create new session sessionAmount:%llu session id:%llu [%s:%hu %s %s(%s):%hu] service id:%llu, poller id:%llu")
+    CLOG_DEBUG("create new session sessionAmount:%llu session id:%llu [%s:%hu %s %s(%s):%hu] service id:%llu, poller id:%llu"
     , currentAmount
     , sessionInfo._sessionId
     , sessionInfo._localAddr._ip.c_str(), sessionInfo._localAddr._port
     , sessionInfo._isFromLinker ? "<=" : "=>"
     , sessionInfo._remoteOriginAddr._ip.c_str(), sessionInfo._remoteAddr._ip.c_str(), sessionInfo._remoteAddr._port
-
     , sessionInfo._serviceId,  sessionInfo._pollerId);
 
-    // g_Log->Info(LOGFMT_OBJ_TAG("created new session:%s"), newSession->ToString().c_str());
     return newSession;
 }
 
@@ -216,8 +212,7 @@ void SessionMgr::_DestroySession(ServiceSession *session)
     UInt64 currentAmount = --_sessionAmount;
     _sessionIdRefSession.erase(session->GetSessionId());
 
-    if(g_Log->IsEnable(KERNEL_NS::LogLevel::Debug))
-        g_Log->Debug(LOGFMT_OBJ_TAG("destroy session sessionAmount:%llu session id:%llu [%s:%hu %s %s(%s):%hu] service id:%llu, poller id:%llu")
+    CLOG_DEBUG("destroy session sessionAmount:%llu session id:%llu [%s:%hu %s %s(%s):%hu] service id:%llu, poller id:%llu"
     , currentAmount
     , sessionInfo->_sessionId
     , sessionInfo->_localAddr._ip.c_str(), sessionInfo->_localAddr._port

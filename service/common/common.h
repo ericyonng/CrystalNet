@@ -33,7 +33,7 @@
 
 #include <service/common/macro.h>
 #include <service/common/status.h>
-#include <service/common/Params.h>
+#include <service/common/EventParams.h>
 #include <service/common/VarErrInfo.h>
 
 #include <service/common/ServiceConfig.h>

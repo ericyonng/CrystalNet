@@ -29,7 +29,7 @@
 #pragma once
 
 #include <service/common/macro.h>
-#include <service/common/Params.h>
+#include <service/common/EventParams.h>
 
 SERVICE_BEGIN
 

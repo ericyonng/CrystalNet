@@ -54,12 +54,9 @@ public:
     KERNEL_NS::IProtocolStack* GetProtocolStack(KERNEL_NS::LibSession* session) override;
 
 protected:
-    void _OnSessionCreated(KERNEL_NS::PollerEvent*& msg) override;
-    void _OnBeforeAddListen(KERNEL_NS::PollerEvent*& msg) override;
-    void _OnBeforeAsynConnectRes(KERNEL_NS::PollerEvent *&ev) override;
+    // 消息处理
+    void _OnPacketHandle(Int32 opcode, UInt64 sessionId, KERNEL_NS::LibPacket *&packet) override;
 
-    void _OnSessionDestroy(KERNEL_NS::PollerEvent*& msg) override;
-    void _OnRecvMsg(KERNEL_NS::PollerEvent*& msg) override;
     // 退出服务
     void _OnQuitingServiceEv(KERNEL_NS::PollerEvent*& msg);
 
@@ -67,7 +64,6 @@ protected:
 
 private:
     UnifiedService *_service;
-    KERNEL_NS::EventManager *_eventMgr;
 };
 
 

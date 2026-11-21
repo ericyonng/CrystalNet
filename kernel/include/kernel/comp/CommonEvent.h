@@ -114,6 +114,14 @@ namespace EventEnums
                               * @param(STUB):UInt64 stub 存根
                               * @param(SESSION_ID):UInt64 会话id
                               */
+
+      SESSION_BEFORE_PACKET_HANDLE,     // service来消息了
+                                /* service来消息了
+                                * Attention: 
+                                * @param(SESSION_ID):Int32 错误码
+                                * @param(OPCODE):Int32
+                                * @param(PACKET):LibPacket * Ptr
+                                */
       SESSION_EVENT_END = 100, // 会话事件枚举结束
       
       KERNEL_EVENT_END,

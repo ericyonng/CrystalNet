@@ -415,12 +415,12 @@ void SysLogicMgr::_OnDetectLinkTimer(KERNEL_NS::LibTimer *timer)
 
 void SysLogicMgr::_OnConnectRes(UInt64 stub, Int32 errCode, const KERNEL_NS::Variant *params, bool &doRemove)
 {
-    auto failureIps = (*params)[Params::TARGET_ADDR_FAILURE_IP_SET].AsPtr<std::set<KERNEL_NS::LibString>>();
-    auto targetAddrConfig = (*params)[Params::TARGET_ADDR_IP_CONFIG].AsPtr<KERNEL_NS::AddrIpConfig>();
-    auto remoteAddr = (*params)[Params::REMOTE_ADDR].AsPtr<KERNEL_NS::BriefAddrInfo>();
-    auto localAddr = (*params)[Params::LOCAL_ADDR].AsPtr<KERNEL_NS::BriefAddrInfo>();
-    auto sessionId = (*params)[Params::SESSION_ID].AsUInt64();
-    auto packetOptions = (*params)[Params::TARGET_PACKET_OPTIONS].AsPtr<KERNEL_NS::PacketOptions>();
+    auto failureIps = (*params)[EventParams::TARGET_ADDR_FAILURE_IP_SET].AsPtr<std::set<KERNEL_NS::LibString>>();
+    auto targetAddrConfig = (*params)[EventParams::TARGET_ADDR_IP_CONFIG].AsPtr<KERNEL_NS::AddrIpConfig>();
+    auto remoteAddr = (*params)[EventParams::REMOTE_ADDR].AsPtr<KERNEL_NS::BriefAddrInfo>();
+    auto localAddr = (*params)[EventParams::LOCAL_ADDR].AsPtr<KERNEL_NS::BriefAddrInfo>();
+    auto sessionId = (*params)[EventParams::SESSION_ID].AsUInt64();
+    auto packetOptions = (*params)[EventParams::TARGET_PACKET_OPTIONS].AsPtr<KERNEL_NS::PacketOptions>();
 
     if(errCode != Status::Success)
     {

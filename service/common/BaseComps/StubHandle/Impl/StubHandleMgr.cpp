@@ -166,24 +166,24 @@ void StubHandleMgr::_UnRegisterEvents()
 
 void StubHandleMgr::_OnAddListenResEvent(KERNEL_NS::LibEvent *ev)
 {
-    auto errCode = ev->GetParam(Params::ERROR_CODE).AsInt32();
-    auto localAddr = ev->GetParam(Params::LOCAL_ADDR).AsPtr<KERNEL_NS::BriefSockAddr>();
-    auto family = ev->GetParam(Params::FAMILY).AsUInt16();
-    auto serviceId = ev->GetParam(Params::SERVICE_ID).AsUInt64();
-    auto stub = ev->GetParam(Params::STUB).AsUInt64();
-    auto protocolType = ev->GetParam(Params::PROTOCOL_TYPE).AsInt32();
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto errCode = ev->GetParam(EventParams::ERROR_CODE).AsInt32();
+    auto localAddr = ev->GetParam(EventParams::LOCAL_ADDR).AsPtr<KERNEL_NS::BriefSockAddr>();
+    auto family = ev->GetParam(EventParams::FAMILY).AsUInt16();
+    auto serviceId = ev->GetParam(EventParams::SERVICE_ID).AsUInt64();
+    auto stub = ev->GetParam(EventParams::STUB).AsUInt64();
+    auto protocolType = ev->GetParam(EventParams::PROTOCOL_TYPE).AsInt32();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
 
     auto var = KERNEL_NS::Variant::NewThreadLocal_Variant();
     var->BecomeDict();
     
-    (*var)[Params::ERROR_CODE] = errCode;
-    (*var)[Params::LOCAL_ADDR] = localAddr;
-    (*var)[Params::FAMILY] = family;
-    (*var)[Params::SERVICE_ID] = serviceId;
-    (*var)[Params::STUB] = stub;
-    (*var)[Params::PROTOCOL_TYPE] = protocolType;
-    (*var)[Params::SESSION_ID] = sessionId;
+    (*var)[EventParams::ERROR_CODE] = errCode;
+    (*var)[EventParams::LOCAL_ADDR] = localAddr;
+    (*var)[EventParams::FAMILY] = family;
+    (*var)[EventParams::SERVICE_ID] = serviceId;
+    (*var)[EventParams::STUB] = stub;
+    (*var)[EventParams::PROTOCOL_TYPE] = protocolType;
+    (*var)[EventParams::SESSION_ID] = sessionId;
     
     InvokeHandle(stub, errCode, var);
     KERNEL_NS::Variant::DeleteThreadLocal_Variant(var);
@@ -193,21 +193,21 @@ void StubHandleMgr::_OnAsynConnectResEvent(KERNEL_NS::LibEvent *ev)
 {
     auto var = KERNEL_NS::Variant::NewThreadLocal_Variant();
     var->BecomeDict();
-    (*var)[Params::ERROR_CODE] = ev->GetParam(Params::ERROR_CODE).AsInt32();
-    (*var)[Params::LOCAL_ADDR] = ev->GetParam(Params::LOCAL_ADDR).AsPtr<KERNEL_NS::BriefAddrInfo>();
-    (*var)[Params::REMOTE_ADDR] = ev->GetParam(Params::REMOTE_ADDR).AsPtr<KERNEL_NS::BriefAddrInfo>();
-    (*var)[Params::FAMILY] = ev->GetParam(Params::FAMILY).AsUInt16();
-    (*var)[Params::PROTOCOL_TYPE] = ev->GetParam(Params::PROTOCOL_TYPE).AsInt32();
-    (*var)[Params::SESSION_POLLER_ID] = ev->GetParam(Params::SESSION_POLLER_ID).AsUInt64();
-    (*var)[Params::SERVICE_ID] = ev->GetParam(Params::SERVICE_ID).AsUInt64();
-    (*var)[Params::STUB] = ev->GetParam(Params::STUB).AsUInt64();
-    (*var)[Params::SESSION_ID] = ev->GetParam(Params::SESSION_ID).AsUInt64();
-    (*var)[Params::TARGET_ADDR_IP_CONFIG] = ev->GetParam(Params::TARGET_ADDR_IP_CONFIG).AsPtr<KERNEL_NS::AddrIpConfig>();
-    (*var)[Params::TARGET_ADDR_FAILURE_IP_SET] = ev->GetParam(Params::TARGET_ADDR_FAILURE_IP_SET).AsPtr<std::set<KERNEL_NS::LibString>>();
-    (*var)[Params::TARGET_PACKET_OPTIONS] = ev->GetParam(Params::TARGET_PACKET_OPTIONS).AsPtr<KERNEL_NS::PacketOptions>();
+    (*var)[EventParams::ERROR_CODE] = ev->GetParam(EventParams::ERROR_CODE).AsInt32();
+    (*var)[EventParams::LOCAL_ADDR] = ev->GetParam(EventParams::LOCAL_ADDR).AsPtr<KERNEL_NS::BriefAddrInfo>();
+    (*var)[EventParams::REMOTE_ADDR] = ev->GetParam(EventParams::REMOTE_ADDR).AsPtr<KERNEL_NS::BriefAddrInfo>();
+    (*var)[EventParams::FAMILY] = ev->GetParam(EventParams::FAMILY).AsUInt16();
+    (*var)[EventParams::PROTOCOL_TYPE] = ev->GetParam(EventParams::PROTOCOL_TYPE).AsInt32();
+    (*var)[EventParams::SESSION_POLLER_ID] = ev->GetParam(EventParams::SESSION_POLLER_ID).AsUInt64();
+    (*var)[EventParams::SERVICE_ID] = ev->GetParam(EventParams::SERVICE_ID).AsUInt64();
+    (*var)[EventParams::STUB] = ev->GetParam(EventParams::STUB).AsUInt64();
+    (*var)[EventParams::SESSION_ID] = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
+    (*var)[EventParams::TARGET_ADDR_IP_CONFIG] = ev->GetParam(EventParams::TARGET_ADDR_IP_CONFIG).AsPtr<KERNEL_NS::AddrIpConfig>();
+    (*var)[EventParams::TARGET_ADDR_FAILURE_IP_SET] = ev->GetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET).AsPtr<std::set<KERNEL_NS::LibString>>();
+    (*var)[EventParams::TARGET_PACKET_OPTIONS] = ev->GetParam(EventParams::TARGET_PACKET_OPTIONS).AsPtr<KERNEL_NS::PacketOptions>();
 
-    InvokeHandle(ev->GetParam(Params::STUB).AsUInt64()
-                , ev->GetParam(Params::ERROR_CODE).AsInt32()
+    InvokeHandle(ev->GetParam(EventParams::STUB).AsUInt64()
+                , ev->GetParam(EventParams::ERROR_CODE).AsInt32()
                 , var);
                 
     KERNEL_NS::Variant::DeleteThreadLocal_Variant(var);

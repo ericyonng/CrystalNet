@@ -37,11 +37,8 @@
 #include <kernel/common/LibObject.h>
 
 #include <kernel/comp/Lock/Impl/ConditionLocker.h>
-#include <kernel/comp/Lock/Impl/SpinLock.h>
 #include <kernel/comp/LibList.h>
-#include <kernel/comp/ConcurrentPriorityQueue/ConcurrentPriorityQueue.h>
 #include <kernel/comp/Cpu/LibCpuCounter.h>
-#include <kernel/comp/LibList.h>
 #include <kernel/comp/Log/log.h>
 
 #include <unordered_map>
@@ -50,7 +47,6 @@
 
 #include "kernel/comp/Coroutines/CoWaiter.h"
 #include <kernel/comp/SmartPtr.h>
-#include <kernel/comp/Poller/ApplyChannelResult.h>
 
 #include <kernel/comp/Poller/Channel.h>
 #include "kernel/comp/ConcurrentPriorityQueue/MPMCQueue.h"
@@ -795,7 +791,7 @@ ALWAYS_INLINE EventManager *Poller::GetEventManager()
     return _eventManager;
 }
 
-const EventManager *Poller::GetEventManager() const
+ALWAYS_INLINE const EventManager *Poller::GetEventManager() const
 {
     return _eventManager;
 }

@@ -34,20 +34,26 @@
 #include "kernel/comp/Utils/SocketUtil.h"
 #include <kernel/comp/Config/Config.h>
 
+#include "kernel/comp/Event/LibEvent.h"
 #include "kernel/comp/NetEngine/Defs/LibConnectInfo.h"
 #include "kernel/comp/NetEngine/Defs/LibListenInfo.h"
 #include "kernel/comp/NetEngine/Defs/ProtocolType.h"
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h"
 #include "kernel/comp/Utils/ContainerUtil.h"
 #include "kernel/comp/Utils/StringUtil.h"
+#include <kernel/comp/CommonEvent.h>
+#include <kernel/comp/CommonEventParams.h>
+
+#include "kernel/comp/Event/EventManager.h"
+#include "kernel/comp/NetEngine/LibPacket.h"
 
 KERNEL_BEGIN
-
-ISessionBridge::ISessionBridge(UInt64 objTypeId)
+    ISessionBridge::ISessionBridge(UInt64 objTypeId)
 :CompObject(objTypeId)
     ,_bridgePoller(NULL)
     ,_netConfig(NULL)
     ,_tcpPollerMgr(NULL)
+    ,_eventMgr(NULL)
 {
         
 }
@@ -364,6 +370,8 @@ Int32 ISessionBridge::_OnInit()
         return Status::ConfigError;
     }
 
+    _eventMgr = _bridgePoller->GetEventManager();
+
     Subscribe(KERNEL_NS::PollerEventType::SessionCreated, this, &ISessionBridge::_OnSessionCreated);
     Subscribe(KERNEL_NS::PollerEventType::AsynConnectRes, this, &ISessionBridge::_OnAsynConnectRes);
     Subscribe(KERNEL_NS::PollerEventType::AddListenRes, this, &ISessionBridge::_OnAddListenRes);
@@ -375,13 +383,43 @@ Int32 ISessionBridge::_OnInit()
 
 void ISessionBridge::_OnSessionCreated(PollerEvent *&ev)
 {
-    auto *created = static_cast<SessionCreatedEvent *>(ev);
-    if (created->_isLinker || created->_isFromConnect)
-        return;
+    auto sessionCreatedEv = ev->CastTo<KERNEL_NS::SessionCreatedEvent>();
+    CLOG_DEBUG("session created ev:%s", sessionCreatedEv->ToString().c_str());
 
-    CLOG_DEBUG("session created ev:%s", created->ToString().c_str());
+    // 预创建
+    {
+        auto event = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_WILL_CREATED);
+        event->SetParam(EventParams::SESSION_ID, sessionCreatedEv->_sessionId);
+        event->SetParam(EventParams::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
+        event->SetParam(EventParams::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
+        event->SetParam(EventParams::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
+        event->SetParam(EventParams::PROTOCOL_STACK, sessionCreatedEv->_protocolStackType);
+        event->SetParam(EventParams::SESSION_POLLER_ID, sessionCreatedEv->_sessionPollerId);
+        event->SetParam(EventParams::SERVICE_ID, sessionCreatedEv->_belongServiceId);
+        event->SetParam(EventParams::STUB, sessionCreatedEv->_stub);
+        event->SetParam(EventParams::IS_FROM_CONNECT, sessionCreatedEv->_isFromConnect);
+        event->SetParam(EventParams::IS_LINKER, sessionCreatedEv->_isLinker);
+        event->SetParam(EventParams::TARGET_ADDR_IP_CONFIG, &sessionCreatedEv->_targetConfig);
+        event->SetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET, &sessionCreatedEv->_failureIps);
+        _eventMgr->FireEvent(event);
+    }
+
+    // 创建完成
+    auto event = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_CREATED);
+    event->SetParam(EventParams::SESSION_ID, sessionCreatedEv->_sessionId);
+    event->SetParam(EventParams::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
+    event->SetParam(EventParams::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
+    event->SetParam(EventParams::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
+    event->SetParam(EventParams::SESSION_POLLER_ID, sessionCreatedEv->_sessionPollerId);
+    event->SetParam(EventParams::SERVICE_ID, sessionCreatedEv->_belongServiceId);
+    event->SetParam(EventParams::STUB, sessionCreatedEv->_stub);
+    event->SetParam(EventParams::IS_FROM_CONNECT, sessionCreatedEv->_isFromConnect);
+    event->SetParam(EventParams::IS_LINKER, sessionCreatedEv->_isLinker);
+    event->SetParam(EventParams::TARGET_ADDR_IP_CONFIG, &sessionCreatedEv->_targetConfig);
+    event->SetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET, &sessionCreatedEv->_failureIps);
+    _eventMgr->FireEvent(event);
     
-    _sessionIdRefPollerId[created->_sessionId] = created->_sessionPollerId;
+    // _sessionIdRefPollerId[created->_sessionId] = created->_sessionPollerId;
 }
 
 void ISessionBridge::_OnAsynConnectRes(PollerEvent *&ev)
@@ -391,7 +429,20 @@ void ISessionBridge::_OnAsynConnectRes(PollerEvent *&ev)
     connectRes->_asyncResult->_sessionId = connectRes->_sessionId;
     auto lck = connectRes->_lck;
 
-    _OnBeforeAsynConnectRes(ev);
+    auto event = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::ASYN_CONNECT_RES);
+    event->SetParam(EventParams::ERROR_CODE, connectRes->_errCode);
+    event->SetParam(EventParams::LOCAL_ADDR, &connectRes->_localAddr);
+    event->SetParam(EventParams::REMOTE_ADDR, &connectRes->_targetAddr);
+    event->SetParam(EventParams::FAMILY, connectRes->_family);
+    event->SetParam(EventParams::PROTOCOL_TYPE, connectRes->_protocolType);
+    event->SetParam(EventParams::SESSION_POLLER_ID, connectRes->_sessionPollerId);
+    event->SetParam(EventParams::SERVICE_ID, connectRes->_fromServiceId);
+    event->SetParam(EventParams::STUB, connectRes->_stub);
+    event->SetParam(EventParams::SESSION_ID, connectRes->_sessionId);
+    event->SetParam(EventParams::TARGET_ADDR_IP_CONFIG, &connectRes->_targetConfig);
+    event->SetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET, &connectRes->_failureIps);
+    event->SetParam(EventParams::TARGET_PACKET_OPTIONS, &connectRes->_packetOptions);
+    _eventMgr->FireEvent(event);
 
     lck->Broadcast();
 
@@ -407,8 +458,17 @@ void ISessionBridge::_OnAddListenRes(PollerEvent *&ev)
     addListenEv->_asyncResult->_errCode = addListenEv->_errCode;
     auto lck = addListenEv->_lck;
 
-    _OnBeforeAddListen(ev);
-
+    // 抛事件
+    auto event = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::ADD_LISTEN_RES);
+    event->SetParam(EventParams::ERROR_CODE, addListenEv->_errCode);
+    event->SetParam(EventParams::LOCAL_ADDR, &addListenEv->_localAddr);
+    event->SetParam(EventParams::FAMILY, addListenEv->_family);
+    event->SetParam(EventParams::SERVICE_ID, addListenEv->_serviceId);
+    event->SetParam(EventParams::STUB, addListenEv->_stub);
+    event->SetParam(EventParams::PROTOCOL_TYPE, addListenEv->_protocolType);
+    event->SetParam(EventParams::SESSION_ID, addListenEv->_sessionId);
+    _eventMgr->FireEvent(event);
+    
     // 唤醒处理异步回调
     lck->Broadcast();
     
@@ -418,11 +478,69 @@ void ISessionBridge::_OnAddListenRes(PollerEvent *&ev)
 void ISessionBridge::_OnSessionDestroy(PollerEvent *&ev)
 {
     CLOG_DEBUG("session destroy ev:%s", ev->ToString().c_str());
+
+    KERNEL_NS::SessionDestroyEvent *destroyEv = ev->CastTo<KERNEL_NS::SessionDestroyEvent>();
+
+    // 预创建
+    {
+        auto event = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_WILL_DESTROY);
+        event->SetParam(EventParams::SESSION_ID, destroyEv->_sessionId);
+        event->SetParam(EventParams::SESSION_CLOSE_REASON, destroyEv->_closeReason);
+        event->SetParam(EventParams::SERVICE_ID, destroyEv->_serviceId);
+        event->SetParam(EventParams::STUB, destroyEv->_stub);
+
+        _eventMgr->FireEvent(event);
+    }
+
+    // 销毁完成
+    auto event = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_DESTROY);
+    event->SetParam(EventParams::SESSION_ID, destroyEv->_sessionId);
+    event->SetParam(EventParams::SESSION_CLOSE_REASON, destroyEv->_closeReason);
+    event->SetParam(EventParams::SERVICE_ID, destroyEv->_serviceId);
+    event->SetParam(EventParams::STUB, destroyEv->_stub);
+
+    _eventMgr->FireEvent(event);
 }
 
-void ISessionBridge::_OnRecvMsg(PollerEvent *&ev)
+void ISessionBridge::_OnRecvMsg(PollerEvent *&msg)
 {
-    CLOG_DEBUG("session recv msg:%s", ev->ToString().c_str());
+    CLOG_DEBUG("session recv msg:%s", msg->ToString().c_str());
+
+    auto event = msg->CastTo<KERNEL_NS::RecvMsgEvent>();
+    auto packets = event->_packets;
+    if(UNLIKELY(!packets))
+    {
+        CLOG_ERROR("have no any packets msg:%s", msg->ToString().c_str());
+        return;
+    }
+
+    for(auto node = packets->Begin(); node;)
+    {
+        auto packet = node->_data;
+        node = packets->Erase(node);
+
+        if(UNLIKELY(!packet))
+        {
+            CLOG_ERROR("packet cant be null session id:%llu, service id:%llu"
+                , event->_sessionId, event->_serviceId);
+            continue;
+        }
+
+        const auto opcode = packet->GetOpcode();
+        const auto sessionId = packet->GetSessionId();
+
+        // 来消息了
+        auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_BEFORE_PACKET_HANDLE);
+        ev->SetParam(EventParams::SESSION_ID, sessionId);
+        ev->SetParam(EventParams::OPCODE, opcode);
+        ev->SetParam(EventParams::PACKET, packet);
+        _eventMgr->FireEvent(ev);
+
+        _OnPacketHandle(opcode, sessionId, packet);
+    }
+
+    KERNEL_NS::LibList<KERNEL_NS::LibPacket *>::Delete_LibList(packets);
+    event->_packets = NULL;
 }
 
 Int32 ISessionBridge::_OnStart()

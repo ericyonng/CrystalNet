@@ -33,17 +33,18 @@
 #include <service/common/UnifiedService.h>
 
 #include "kernel/comp/NetEngine/Poller/Defs/PollerEvent.h"
-#include <service/common/Params.h>
+#include <service/common/EventParams.h>
 #include <service/common/BaseComps/Event/Event.h>
 
 #include "BaseComps/Event/CommonEventHelper.h"
+#include "kernel/comp/PerformanceRecord.h"
 #include "kernel/comp/Event/LibEvent.h"
 #include "kernel/comp/Log/log.h"
 #include "kernel/comp/NetEngine/LibPacket.h"
+#include "protocols/Opcodes.h"
 
 SERVICE_BEGIN
-
-UnifiedSessionBridge::UnifiedSessionBridge()
+    UnifiedSessionBridge::UnifiedSessionBridge()
  :ISessionBridge( KERNEL_NS::RttiUtil::GetTypeId<UnifiedSessionBridge>())
 {
  
@@ -64,96 +65,32 @@ KERNEL_NS::IProtocolStack* UnifiedSessionBridge::GetProtocolStack(KERNEL_NS::Lib
     return _service->GetProtocolStack(session);
 }
 
-void UnifiedSessionBridge::_OnSessionCreated(KERNEL_NS::PollerEvent*& msg)
+void UnifiedSessionBridge::_OnPacketHandle(Int32 opcode, UInt64 sessionId, KERNEL_NS::LibPacket *&packet)
 {
-    auto sessionCreatedEv = msg->CastTo<KERNEL_NS::SessionCreatedEvent>();
-
-    CommonEventHelper::FireCreateSessionEvent(_eventMgr, sessionCreatedEv);
-}
-
-void UnifiedSessionBridge::_OnBeforeAddListen(KERNEL_NS::PollerEvent*& msg)
-{
-    CLOG_DEBUG("add listen res:%s", msg->ToString().c_str());
-
-    KERNEL_NS::AddListenResEvent *addListenEv = msg->CastTo<KERNEL_NS::AddListenResEvent>();
-
-    CommonEventHelper::FireAddListenRes(_eventMgr, addListenEv);
-}
-
-void UnifiedSessionBridge::_OnBeforeAsynConnectRes(KERNEL_NS::PollerEvent*& msg)
-{
-    auto connectRes = msg->CastTo<KERNEL_NS::AsynConnectResEvent>();
-    
-    CommonEventHelper::FireAsynConnectRes(_eventMgr, connectRes);
-}
-
-void UnifiedSessionBridge::_OnSessionDestroy(KERNEL_NS::PollerEvent*& msg)
-{
-    KERNEL_NS::SessionDestroyEvent *destroyEv = msg->CastTo<KERNEL_NS::SessionDestroyEvent>();
-
-    CommonEventHelper::FireSessionDestroy(_eventMgr, destroyEv);
-}
-
-void UnifiedSessionBridge::_OnRecvMsg(KERNEL_NS::PollerEvent*& msg)
-{
-    auto event = msg->CastTo<KERNEL_NS::RecvMsgEvent>();
-    auto packets = event->_packets;
-    if(UNLIKELY(!packets))
+    auto handler = _service->GetMsgHandler(opcode);
+    if(UNLIKELY(!handler))
     {
-        CLOG_ERROR("have no any packets msg:%s", msg->ToString().c_str());
+        CLOG_WARN("a packet with unknown opcode handler packet:%s", packet->ToString().c_str());
+        packet->ReleaseUsingPool();
         return;
     }
 
-    for(auto node = packets->Begin(); node;)
-    {
-        auto packet = node->_data;
-        node = packets->Erase(node);
-
-        if(UNLIKELY(!packet))
-        {
-            CLOG_ERROR("packet cant be null session id:%llu, service id:%llu"
-                , event->_sessionId, event->_serviceId);
-            continue;
-        }
-
-        const auto opcode = packet->GetOpcode();
-        const auto sessionId = packet->GetSessionId();
-
-        // 来消息了
-        auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SERVICE_MSG_RECV);
-        ev->SetParam(Params::SESSION_ID, sessionId);
-        ev->SetParam(Params::OPCODE, opcode);
-        ev->SetParam(Params::PACKET, packet);
-        _eventMgr->FireEvent(ev);
-
-        auto handler = _service->GetMsgHandler(opcode);
-        if(UNLIKELY(!handler))
-        {
-            CLOG_WARN("a packet with unknown opcode handler packet:%s", packet->ToString().c_str());
-            packet->ReleaseUsingPool();
-            continue;
-        }
-
-        #ifdef ENABLE_PERFORMANCE_RECORD
-            const auto packetId = packet->GetPacketId();
-            auto &&outputLogFunc = [sessionId, packetId, opcode](UInt64 costMs){
-                const auto opcodeInfo = Opcodes::GetOpcodeInfo(opcode);
-                g_Log->Warn(LOGFMT_NON_OBJ_TAG(UnifiedService, "sessionId:%llu, packetid:%lld, opcode:%d,[%s], costMs:%llu ms. "),  sessionId, packetId, opcode, opcodeInfo ? opcodeInfo->_opcodeName.c_str() : "Unknown Opcode.", costMs);
-            };
+#ifdef ENABLE_PERFORMANCE_RECORD
+    const auto packetId = packet->GetPacketId();
+    auto &&outputLogFunc = [sessionId, packetId, opcode](UInt64 costMs){
+        const auto opcodeInfo = Opcodes::GetOpcodeInfo(opcode);
+        CLOG_WARN_GLOBAL(UnifiedSessionBridge, "sessionId:%llu, packetid:%lld, opcode:%d,[%s], costMs:%llu ms. ",  sessionId, packetId, opcode, opcodeInfo ? opcodeInfo->_opcodeName.c_str() : "Unknown Opcode.", costMs);
+    };
                 
-            PERFORMANCE_RECORD_DEF(pr, outputLogFunc, 10);
-        #endif
+    PERFORMANCE_RECORD_DEF(pr, outputLogFunc, 10);
+#endif
 
-        handler->Invoke(packet);
-        if(LIKELY(packet))
-            packet->ReleaseUsingPool();
+    handler->Invoke(packet);
+    if(LIKELY(packet))
+        packet->ReleaseUsingPool();
 
-        // 消费消息数量统计
-        _service->AddConsumePackets(1);
-    }
-
-    KERNEL_NS::LibList<KERNEL_NS::LibPacket *>::Delete_LibList(packets);
-    event->_packets = NULL;
+    // 消费消息数量统计
+    _service->AddConsumePackets(1);
 }
 
 void UnifiedSessionBridge::_OnQuitingServiceEv(KERNEL_NS::PollerEvent*& msg)
@@ -163,8 +100,9 @@ void UnifiedSessionBridge::_OnQuitingServiceEv(KERNEL_NS::PollerEvent*& msg)
 
 Int32 UnifiedSessionBridge::_OnInit()
 {
-    SetPoller(_service->GetPoller());
     _service = GetOwner()->CastTo<UnifiedService>();
+    
+    SetPoller(_service->GetPoller());
     _eventMgr = _service->GetEventManager();
     
     auto st = ISessionBridge::_OnInit();

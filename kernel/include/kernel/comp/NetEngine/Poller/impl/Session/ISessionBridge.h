@@ -35,11 +35,9 @@
 
 #include "kernel/comp/NetEngine/Defs/AddrIpConfig.h"
 #include "kernel/comp/NetEngine/Poller/Defs/AsyncResult.h"
+#include <kernel/comp/LibList.h>
 
 KERNEL_BEGIN
-
-template<typename ObjType, typename BuildType = _Build::MT>
-class LibList;
 
 class LibSession;
 class IProtocolStack;
@@ -47,6 +45,8 @@ class Poller;
 struct PollerEvent;
 struct NetConfig;
 class TcpPollerMgr;
+class EventManager;
+class LibPacket;
 
 // session 桥接器, 如果是Listener 那么给Accept产生的SessionBridge, 如果是Connect创建的，由发起Connect方提供
 class KERNEL_EXPORT ISessionBridge : public CompObject
@@ -115,23 +115,25 @@ protected:
     Int32 _OnInit() override;
     Int32 _OnStart() override;
 
+    // 连接远程回调
     virtual void _OnAsynConnectRes(PollerEvent *&ev) final;
+    // 监听回调
     virtual void _OnAddListenRes(PollerEvent *&ev) final;
-    
-    // 派生类重写接口来定制PollerEvent回调, 纯虚函数以便提醒使用者实现该接口
-    virtual void _OnSessionCreated(PollerEvent *&ev) = 0;
-    virtual void _OnSessionDestroy(PollerEvent *&ev) = 0;
-    virtual void _OnRecvMsg(PollerEvent *&ev) = 0;
-
-    // 监听处理
-    virtual void _OnBeforeAddListen(PollerEvent *&ev) = 0;
-    virtual void _OnBeforeAsynConnectRes(PollerEvent *&ev) = 0;
+    // 会话创建
+    virtual void _OnSessionCreated(PollerEvent *&ev);
+    // 会话销毁
+    virtual void _OnSessionDestroy(PollerEvent *&ev);
+    // 收到网络消息回调
+    virtual void _OnRecvMsg(PollerEvent *&msg);
+    // 消息处理
+    virtual void _OnPacketHandle(Int32 opcode, UInt64 sessionId, KERNEL_NS::LibPacket *&packet) = 0;
 
 protected:
     Poller *_bridgePoller;
     NetConfig *_netConfig;
     TcpPollerMgr *_tcpPollerMgr;
     std::unordered_map<Int32, KERNEL_NS::IDelegate<void, KERNEL_NS::PollerEvent *&> *> _pollerEventHandler;
+    KERNEL_NS::EventManager *_eventMgr;
 };
 
 ALWAYS_INLINE void ISessionBridge::SetTcpPollerMgr(TcpPollerMgr *tcpMgr)

@@ -30,29 +30,14 @@
 #pragma once
 
 #include <service/common/macro.h>
+#include <kernel/comp/CommonEventParams.h>
 
-SERVICE_BEGIN
-
-namespace Params
+namespace EventParams
 {
-    enum : Int32
+    enum EventParamsEnums : Int32
     {
-        UNKNOWN = 0,        // 未知
-        SESSION_ID,     // 会话id UInt64
-        LOCAL_ADDR,     // 本地地址 BriefSockAddr ptr
-        REMOTE_ADDR,     // 远程地址 BriefSockAddr ptr
-        PROTOCOL_TYPE,   // 协议类型（udp/tcp/quic等）ProtocolType Int32
-        SESSION_POLLER_ID,  // 会话最终所在poller UInt64
-        SERVICE_ID,         // 所属服务id UInt64
-        STUB,               // 存根 UInt64
-        IS_FROM_CONNECT,    // 是否来自connect操作 bool
-        IS_LINKER,    // 是否来自listen监听 bool
-        SESSION_CLOSE_REASON,    // 关闭原因, Int32
-        PROTOCOL_STACK, // 协议栈类型
-        LAST_TIME,           // 最后一次时间
-        ERROR_CODE,           // 错误码 Int32
-        FAMILY,             // AF UInt16
-
+        ServiceParamsBegin = EventParams::CommonEventParamsMax,
+        
         VAR_HANDLER,        // 处理函数
         VAR_COUNTER,        // 计数
         VAR_LOGIC,          // logic参数
@@ -61,15 +46,8 @@ namespace Params
 
         USER_OBJ,           // 用户对象 IUser *
         USER_ID,            // 用户id
-        PACKET,             // 数据包
-        OPCODE,             // 协议号
-
-        TARGET_ADDR_IP_CONFIG,  // 目标ip配置   
-        TARGET_ADDR_FAILURE_IP_SET, // 连接失败后的ip集合
-        TARGET_PACKET_OPTIONS,      // 包设置
 
         COMMON_MAX_ENUM,
     };
 }
 
-SERVICE_END
