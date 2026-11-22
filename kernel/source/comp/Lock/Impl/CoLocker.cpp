@@ -173,14 +173,16 @@ CoTask<Int32> CoLocker::Wait()
     coLockerInfo->IsSignal.exchange(false, std::memory_order_release);
     _isSignal.exchange(false, std::memory_order_release);
 
+    Int32 waitErr = Status::Success;
     if(LIKELY(coLockerInfo->_taskParam && coLockerInfo->_taskParam->_params))
     {
-        auto &pa = coLockerInfo->_taskParam->_params; 
+        auto &pa = coLockerInfo->_taskParam->_params;
+        waitErr = pa->_errCode;
         if(pa->_errCode != Status::Success)
         {
             if (g_Log && (pa->_errCode != Status::CoTaskTimeout))
             {
-                CLOG_WARN("waiting err:%d", pa->_errCode);
+                CLOG_ERROR("waiting err:%d", pa->_errCode);
             }
         }
 
@@ -209,7 +211,7 @@ CoTask<Int32> CoLocker::Wait()
     }
     _lock.Unlock();
 
-    co_return IsQuit()? Status::CoLockerDestroy : Status::Success;
+    co_return IsQuit()? Status::CoLockerDestroy : waitErr;
 }
 
 CoTask<Int32> CoLocker::TimeWait(UInt64 second, UInt64 microSec)
@@ -322,9 +324,11 @@ CoTask<Int32> CoLocker::TimeWait(UInt64 second, UInt64 microSec)
     coLockerInfo->IsSignal.exchange(false, std::memory_order_release);
     _isSignal.exchange(false, std::memory_order_release);
 
+    Int32 waitErr = Status::Success;
     if(LIKELY(coLockerInfo->_taskParam && coLockerInfo->_taskParam->_params))
     {
-        auto &pa = coLockerInfo->_taskParam->_params; 
+        auto &pa = coLockerInfo->_taskParam->_params;
+        waitErr = pa->_errCode;
         if(pa->_errCode != Status::Success)
         {
             if (g_Log && (pa->_errCode != Status::CoTaskTimeout))
@@ -358,7 +362,7 @@ CoTask<Int32> CoLocker::TimeWait(UInt64 second, UInt64 microSec)
     }
     _lock.Unlock();
 
-    co_return IsQuit()? Status::CoLockerDestroy : Status::Success;
+    co_return IsQuit()? Status::CoLockerDestroy : waitErr;
 }
 
 CoTask<Int32> CoLocker::TimeWait(UInt64 milliSecond)
@@ -472,9 +476,11 @@ CoTask<Int32> CoLocker::TimeWait(UInt64 milliSecond)
     coLockerInfo->IsSignal.exchange(false, std::memory_order_release);
     _isSignal.exchange(false, std::memory_order_release);
 
+    Int32 waitErr = Status::Success;
     if(LIKELY(coLockerInfo->_taskParam && coLockerInfo->_taskParam->_params))
     {
-        auto &pa = coLockerInfo->_taskParam->_params; 
+        auto &pa = coLockerInfo->_taskParam->_params;
+        waitErr = pa->_errCode;
         if(pa->_errCode != Status::Success)
         {
             if (g_Log && (pa->_errCode != Status::CoTaskTimeout))
@@ -508,7 +514,7 @@ CoTask<Int32> CoLocker::TimeWait(UInt64 milliSecond)
     }
     _lock.Unlock();
 
-    co_return IsQuit()? Status::CoLockerDestroy : Status::Success;
+    co_return IsQuit()? Status::CoLockerDestroy : waitErr;
 }
 
 CoTask<Int32> CoLocker::TimeWait(TimeSlice slice)
@@ -625,9 +631,11 @@ CoTask<Int32> CoLocker::TimeWait(TimeSlice slice)
     coLockerInfo->IsSignal.exchange(false, std::memory_order_release);
     _isSignal.exchange(false, std::memory_order_release);
 
+    Int32 waitErr = Status::Success;
     if(LIKELY(coLockerInfo->_taskParam && coLockerInfo->_taskParam->_params))
     {
-        auto &pa = coLockerInfo->_taskParam->_params; 
+        auto &pa = coLockerInfo->_taskParam->_params;
+        waitErr = pa->_errCode;
         if(pa->_errCode != Status::Success)
         {
             if (g_Log && (pa->_errCode != Status::CoTaskTimeout))
@@ -661,7 +669,7 @@ CoTask<Int32> CoLocker::TimeWait(TimeSlice slice)
     }
     _lock.Unlock();
 
-    co_return IsQuit()? Status::CoLockerDestroy : Status::Success;
+    co_return IsQuit()? Status::CoLockerDestroy : waitErr;
 }
 
 

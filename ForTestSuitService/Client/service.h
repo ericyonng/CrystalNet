@@ -29,6 +29,6 @@
 #pragma once
 
 #include <service/common/common.h>
-#include <service/Client/ServiceFactory.h>
+#include <Client/ServiceFactory.h>
 #include <service_common/ServiceCommon.h>
-#include <service/Client/TestService.h>
+#include <Client/TestService.h>

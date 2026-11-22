@@ -31,7 +31,7 @@
 
 #include <service/common/macro.h>
 #include <kernel/comp/CompObject/CompFactory.h>
-#include <service/TestService/ServiceCompFactoryHeader.h>
+#include <TestService/ServiceCompFactoryHeader.h>
 
 SERVICE_BEGIN
 

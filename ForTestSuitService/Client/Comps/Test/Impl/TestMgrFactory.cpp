@@ -27,8 +27,8 @@
 */
 
 #include <pch.h>
-#include <service/Client/Comps/Test/Impl/TestMgr.h>
-#include <service/Client/Comps/Test/Impl/TestMgrFactory.h>
+#include <Client/Comps/Test/Impl/TestMgr.h>
+#include <Client/Comps/Test/Impl/TestMgrFactory.h>
 
 SERVICE_BEGIN
 

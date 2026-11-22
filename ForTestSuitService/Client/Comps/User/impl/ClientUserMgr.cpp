@@ -431,7 +431,7 @@ void ClientUserMgr::_OnLoginRes(KERNEL_NS::LibPacket *&packet)
 
     // 事件
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_LOGIN);
-    ev->SetParam(Params::USER_OBJ, user);
+    ev->SetParam(EventParams::USER_OBJ, user);
     GetEventMgr()->FireEvent(ev);
 
     // 保持心跳
@@ -544,7 +544,7 @@ void ClientUserMgr::_OnLoginFinishRes(KERNEL_NS::LibPacket *&packet)
 
     user->SetUserStatus(ClientUserStatus::CLIENT_LOGIN_ENDING_FINISH);
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::CLIENT_USER_LOGIN_FINISH);
-    ev->SetParam(Params::USER_OBJ, user);
+    ev->SetParam(EventParams::USER_OBJ, user);
     GetEventMgr()->FireEvent(ev);
 }
 
@@ -602,7 +602,7 @@ void ClientUserMgr::_OnHeartbeatTimeOut(KERNEL_NS::LibTimer *t)
 
             // 即将移除user
             auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_WILL_REMOVE);
-            ev->SetParam(Params::USER_ID, user->GetUserId());
+            ev->SetParam(EventParams::USER_ID, user->GetUserId());
             GetEventMgr()->FireEvent(ev);
 
             if(user->GetSessionId())

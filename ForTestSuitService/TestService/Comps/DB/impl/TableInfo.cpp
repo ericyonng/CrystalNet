@@ -29,7 +29,7 @@
 #include <pch.h>
 
 #include <kernel/kernel.h>
-#include <service/TestService/Comps/DB/impl/TableInfo.h>
+#include <ForTestSuitService/TestService/Comps/DB/impl/TableInfo.h>
 
 SERVICE_BEGIN
 

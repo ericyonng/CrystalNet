@@ -27,9 +27,9 @@
 */
 
 #include <pch.h>
-#include <service/Client/Comps/MyServiceComp/impl/MyServiceComp.h>
-#include <service/Client/Comps/MyServiceComp/impl/MyServiceCompFactory.h>
-#include <service/Client/ServiceFactory.h>
+#include <Client/Comps/MyServiceComp/impl/MyServiceComp.h>
+#include <Client/Comps/MyServiceComp/impl/MyServiceCompFactory.h>
+#include <Client/ServiceFactory.h>
 
 SERVICE_BEGIN
 

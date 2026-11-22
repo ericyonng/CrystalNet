@@ -26,7 +26,7 @@
  * Description: 
 */
 #include <pch.h>
-#include <service/Client/Comps/Test/Defs/TestDefs.h>
+#include <Client/Comps/Test/Defs/TestDefs.h>
 
 SERVICE_BEGIN
 

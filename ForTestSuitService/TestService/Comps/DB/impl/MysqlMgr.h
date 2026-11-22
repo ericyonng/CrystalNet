@@ -28,14 +28,14 @@
 
 #pragma once
 
-#include <service/TestService/Comps/DB/interface/IMysqlMgr.h>
+#include <ForTestSuitService/TestService/Comps/DB/interface/IMysqlMgr.h>
 #include <protocols/protocols.h>
 #include <kernel/comp/LibStream.h>
 #include <kernel/comp/LibDirtyHelper.h>
 #include <kernel/comp/Event/Defs.h>
 #include <kernel/comp/FileMonitor/FileMonitor.h>
 #include <kernel/comp/FileMonitor/YamlDeserializer.h>
-#include <service/TestService/Comps/DB/impl/MysqlOptions.h>
+#include <ForTestSuitService/TestService/Comps/DB/impl/MysqlOptions.h>
 
 #include <map>
 #include <vector>

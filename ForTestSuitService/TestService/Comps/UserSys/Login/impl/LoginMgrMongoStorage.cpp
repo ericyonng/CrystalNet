@@ -55,7 +55,7 @@ void LoginMgrMongoStorage::Release()
 Int32 LoginMgrMongoStorage::_OnHostInit()
 {
     // 设置持久化回调
-    SetOnSaveCb<LoginMgr>(&LoginMgr::OnSave);
+    // SetOnSaveCb<LoginMgr>(&LoginMgr::OnSave);
     return Status::Success;
 }
 

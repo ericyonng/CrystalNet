@@ -28,10 +28,10 @@
 
 #pragma once
 
-#include <service/TestService/Common/DirtyType.h>
-#include <service/TestService/Common/Params.h>
-#include <service/TestService/Common/EventEnums.h>
-#include <service/TestService/Common/ServicePollerEvent.h>
-#include <service/TestService/Common/ServiceLog.h>
-#include <service/TestService/Common/StorageHelper.h>
+#include <TestService/Common/DirtyType.h>
+#include <TestService/Common/Params.h>
+#include <TestService/Common/EventEnums.h>
+#include <TestService/Common/ServicePollerEvent.h>
+#include <TestService/Common/ServiceLog.h>
+#include <TestService/Common/StorageHelper.h>
 

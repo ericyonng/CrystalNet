@@ -30,7 +30,7 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/User/interface/IUserSys.h>
 #include <Comps/User/interface/IUser.h>
@@ -107,7 +107,7 @@ Int32 IUserSys::_OnSysInit()
     SetEventMgr(_userOwner->GetEventMgr());
 
     // 操作数据库
-    SetStorageOperatorId(_userOwner->GetStorageOperatorId());
+    // SetStorageOperatorId(_userOwner->GetStorageOperatorId());
 
     auto err = _OnUserSysInit();
     if(err != Status::Success)

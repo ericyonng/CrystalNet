@@ -30,11 +30,13 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/EventRelay/impl/EventRelayGlobal.h>
 #include <Comps/EventRelay/impl/EventRelayGlobalFactory.h>
 #include <Comps/User/User.h>
+#include <TestService/Common/EventEnums.h>
+#include <TestService/Common/Params.h>
 
 SERVICE_BEGIN
 
@@ -110,7 +112,7 @@ void EventRelayGlobal::_UnRegisterEvents()
 
 void EventRelayGlobal::_OnRemoveLibraryMember(KERNEL_NS::LibEvent *ev)
 {
-    auto userId = ev->GetParam(Params::USER_ID).AsUInt64();
+    auto userId = ev->GetParam(EventParams::USER_ID).AsUInt64();
     if(UNLIKELY(userId == 0))
     {
         g_Log->Warn(LOGFMT_OBJ_TAG("USER_ID not found when recieve event"));
@@ -146,7 +148,7 @@ void EventRelayGlobal::_OnRemoveLibraryMember(KERNEL_NS::LibEvent *ev)
 
 void EventRelayGlobal::_OnJoinLibraryMember(KERNEL_NS::LibEvent *ev)
 {
-    auto userId = ev->GetParam(Params::USER_ID).AsUInt64();
+    auto userId = ev->GetParam(EventParams::USER_ID).AsUInt64();
     if(UNLIKELY(userId == 0))
     {
         g_Log->Warn(LOGFMT_OBJ_TAG("USER_ID not found when recieve event"));
@@ -183,7 +185,7 @@ void EventRelayGlobal::_OnJoinLibraryMember(KERNEL_NS::LibEvent *ev)
 
 void EventRelayGlobal::_OnUserObjLoaded(KERNEL_NS::LibEvent *ev)
 {
-    auto user = ev->GetParam(Params::USER_OBJ).AsPtr<IUser>();
+    auto user = ev->GetParam(EventParams::USER_OBJ).AsPtr<IUser>();
 
     auto iter = _fromUserToGlobalStub.find(user->GetUserId());
     if(iter == _fromUserToGlobalStub.end())
@@ -198,7 +200,7 @@ void EventRelayGlobal::_OnUserObjLoaded(KERNEL_NS::LibEvent *ev)
 
 void EventRelayGlobal::_OnUserObjWillRemove(KERNEL_NS::LibEvent *ev)
 {
-    auto userId = ev->GetParam(Params::USER_ID).AsUInt64();
+    auto userId = ev->GetParam(EventParams::USER_ID).AsUInt64();
     auto iter = _fromUserToGlobalStub.find(userId);
     if(iter != _fromUserToGlobalStub.end())
     {
@@ -213,7 +215,7 @@ void EventRelayGlobal::_OnUserObjWillRemove(KERNEL_NS::LibEvent *ev)
 void EventRelayGlobal::_EventFromUserToGlobal(KERNEL_NS::LibEvent *ev)
 {
     // 必须要带USER_OBJ参数, 没带的不处理
-    auto user = ev->GetParam(Params::USER_OBJ).AsPtr<IUser>();
+    auto user = ev->GetParam(EventParams::USER_OBJ).AsPtr<IUser>();
     if(!user)
     {
         g_Log->Error(LOGFMT_OBJ_TAG("relay from user to global event need USER_OBJ param please check evId:%d"), ev->GetId());

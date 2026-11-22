@@ -103,7 +103,7 @@ protected:
     // 收到网络消息回调
     virtual void _OnRecvMsg(KERNEL_NS::PollerEvent *msg) override;
     // 退出服务
-    void _OnQuitingService(KERNEL_NS::PollerEvent *msg) override;
+    void _OnQuitingService(KERNEL_NS::PollerEvent *msg);
 
 
     // 初始化相关

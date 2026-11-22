@@ -347,6 +347,8 @@ project "LogicServer"
         ROOT_DIR .. "OptionComponent/OptionComp/WinToast/**.cpp",
         ROOT_DIR .. "OptionComponent/OptionComp/storage/MongoDB/**.h",
         ROOT_DIR .. "OptionComponent/OptionComp/storage/MongoDB/**.cpp",
+        ROOT_DIR .. "OptionComponent/OptionComp/Http/**.h",
+        ROOT_DIR .. "OptionComponent/OptionComp/Http/**.cpp",
         XPROJ_PATH .. "Yaml/**.yaml",
     }
 
@@ -479,6 +481,8 @@ project "VirtualClient"
         ROOT_DIR .. "OptionComponent/OptionComp/Command/**.cpp",
         ROOT_DIR .. "OptionComponent/OptionComp/WinToast/**.h",
         ROOT_DIR .. "OptionComponent/OptionComp/WinToast/**.cpp",
+        ROOT_DIR .. "OptionComponent/OptionComp/Http/**.h",
+        ROOT_DIR .. "OptionComponent/OptionComp/Http/**.cpp",
         XPROJ_PATH .. "Yaml/**.yaml",
     }
 

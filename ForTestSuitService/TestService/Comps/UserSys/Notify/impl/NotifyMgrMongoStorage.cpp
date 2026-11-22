@@ -54,7 +54,7 @@ void NotifyMgrMongoStorage::Release()
 Int32 NotifyMgrMongoStorage::_OnHostInit()
 {
     // 设置持久化回调
-    SetOnSaveCb<NotifyMgr>(&NotifyMgr::OnSave);
+    // SetOnSaveCb<NotifyMgr>(&NotifyMgr::OnSave);
     return Status::Success;
 }
 SERVICE_END

@@ -96,7 +96,7 @@ public:
     virtual void DefaultMaskReady(bool isReady) override {}
 
 public:
-    void PostConnect(LibConnectInfo *connectInfo);
+    bool PostConnect(LibConnectInfo *connectInfo);
     bool PostAddlisten(LibListenInfo *listenInfo);
     void PostAddlistenList(std::vector<LibListenInfo *> &listenInfoList);
     void PostSend(UInt64 pollerId, UInt64 sessionId, LibPacket *packet);

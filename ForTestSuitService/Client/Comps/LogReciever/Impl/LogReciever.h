@@ -27,8 +27,9 @@
 
 #pragma once
 
-#include <service/Client/Comps/LogReciever/Interface/ILogReciever.h>
+#include <Client/Comps/LogReciever/Interface/ILogReciever.h>
 #include <protocols/protocols.h>
+#include "service/common/macro.h"
 
 KERNEL_BEGIN
 class LibPacket;

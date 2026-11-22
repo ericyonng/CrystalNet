@@ -237,7 +237,7 @@ Int32 ServiceProxy::_OnInit()
         {
             KERNEL_NS::RunRightNow([serviceName, serviceId, this]()->KERNEL_NS::CoTask<>
             {
-                _OnServiceThread(serviceName, serviceId);
+                co_await _OnServiceThread(serviceName, serviceId);
             });
         }, KERNEL_NS::LibString().AppendFormat("service-%llu-%s", serviceId, serviceName.c_str()));
         _serviceThreads[idx] = newThread;

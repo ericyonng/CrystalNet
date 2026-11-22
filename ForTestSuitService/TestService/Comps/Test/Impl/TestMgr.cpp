@@ -29,18 +29,16 @@
 #include <pch.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
-#include <service/TestService/Comps/Test/Impl/TestMgrFactory.h>
+#include <TestService/Comps/Test/Impl/TestMgrFactory.h>
 
-#include <service/TestService/MyTestService.h>
-#include <service/TestService/Comps/Test/Defs/TestDefs.h>
+#include <TestService/MyTestService.h>
+#include <TestService/Comps/Test/Defs/TestDefs.h>
 #include <service/common/BaseComps/SysLogic/SysLogic.h>
 
-#include <service/TestService/Comps/Test/Impl/TestMgr.h>
-#include <service/TestService/Comps/Test/Impl/TestMgrStorage.h>
-#include <service/TestService/Comps/Test/Impl/TestMgrStorageFactory.h>
-#include <service/TestService/Comps/DB/db.h>
+#include <TestService/Comps/Test/Impl/TestMgr.h>
+#include <TestService/Comps/DB/db.h>
 
 SERVICE_BEGIN
 
@@ -75,42 +73,42 @@ void TestMgr::Release()
 {
     TestMgr::DeleteByAdapter_TestMgr(TestMgrFactory::_buildType.V, this);
 }
-
-Int32 TestMgr::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
-{
-    TestMgrData *newData = new TestMgrData;
-    if(!newData->Decode(db))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("parse fail key:%llu"), key);
-        newData->Release();
-        return Status::ParseFail;
-    }
-
-    _datas.insert(std::make_pair(key, newData));
-
-    if(key > _maxId)
-        _maxId = key;
-
-    return Status::Success;
-}
-
-Int32 TestMgr::OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
-{
-    auto iter = _datas.find(key);
-    if(UNLIKELY(iter == _datas.end()))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("serialize fail key:%llu"), key);
-        return Status::SerializeFail;
-    }
-
-    if(!iter->second->Encode(db))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("serialize fail key:%llu"), key);
-        return Status::SerializeFail;
-    }
-
-    return Status::Success;
-}
+//
+// Int32 TestMgr::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
+// {
+//     TestMgrData *newData = new TestMgrData;
+//     if(!newData->Decode(db))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("parse fail key:%llu"), key);
+//         newData->Release();
+//         return Status::ParseFail;
+//     }
+//
+//     _datas.insert(std::make_pair(key, newData));
+//
+//     if(key > _maxId)
+//         _maxId = key;
+//
+//     return Status::Success;
+// }
+//
+// Int32 TestMgr::OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
+// {
+//     auto iter = _datas.find(key);
+//     if(UNLIKELY(iter == _datas.end()))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("serialize fail key:%llu"), key);
+//         return Status::SerializeFail;
+//     }
+//
+//     if(!iter->second->Encode(db))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("serialize fail key:%llu"), key);
+//         return Status::SerializeFail;
+//     }
+//
+//     return Status::Success;
+// }
 
 void TestMgr::OnWillStartup()
 {
@@ -152,7 +150,6 @@ void TestMgr::OnStartup()
 
 void TestMgr::OnRegisterComps()
 {
-    RegisterComp<TestMgrStorageFactory>();
 }
 
 Int32 TestMgr::_OnGlobalSysInit()
@@ -298,7 +295,7 @@ void TestMgr::_OnSessionCreated(KERNEL_NS::LibEvent *ev)
     if(!_enableStartLink)
         return;
 
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     _sessionIdRefAnalyzeInfo.insert(std::make_pair(sessionId, SessionAnalyzeInfo::NewThreadLocal_SessionAnalyzeInfo(sessionId)));
 
     // 会话数量还没达到指定目标会话数量
@@ -397,7 +394,7 @@ void TestMgr::_OnSessionCreated(KERNEL_NS::LibEvent *ev)
 
 void TestMgr::_OnWillSessionDestroy(KERNEL_NS::LibEvent *ev)
 {
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     auto iter = _sessionIdRefAnalyzeInfo.find(sessionId);
     if(iter == _sessionIdRefAnalyzeInfo.end())
         return;

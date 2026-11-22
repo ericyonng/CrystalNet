@@ -29,7 +29,7 @@
 
 #include <pch.h>
 #include <client/client.h>
-#include <service/TestService/service.h>
+#include <TestService/service.h>
 
 void Client::Run(int argc, char const *argv[])
 {

@@ -165,7 +165,7 @@ void ClientUser::OnLogout()
 {
     // 事件
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_WILL_LOGOUT);
-    ev->SetParam(Params::USER_OBJ, this);
+    ev->SetParam(EventParams::USER_OBJ, this);
     _userMgr->GetEventMgr()->FireEvent(ev);
 
     auto &userSyss = GetCompsByType(ServiceCompType::USER_SYS_COMP);
@@ -443,8 +443,8 @@ void ClientUser::_OnLoginConnectRes(UInt64 stub, Int32 errCode, const KERNEL_NS:
         return;
     }
 
-    _activedSessionId = (*params)[Params::SESSION_ID].AsUInt64();
-    auto remoteAddr = (*params)[Params::REMOTE_ADDR].AsPtr<KERNEL_NS::BriefSockAddr>();
+    _activedSessionId = (*params)[EventParams::SESSION_ID].AsUInt64();
+    auto remoteAddr = (*params)[EventParams::REMOTE_ADDR].AsPtr<KERNEL_NS::BriefSockAddr>();
 
     g_Log->Info(LOGFMT_OBJ_TAG("connect to server success session id:%llu, remoteAddr:%s, user:%s")
     , _activedSessionId, remoteAddr->ToString().c_str(), ToString().c_str());

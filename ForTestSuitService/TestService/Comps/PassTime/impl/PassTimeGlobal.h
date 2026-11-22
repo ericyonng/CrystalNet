@@ -51,7 +51,7 @@ public:
     void Release() override;
     void OnRegisterComps() override;
 
-    Int32 OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) override;
+    // Int32 OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) override;
     Int32 OnSave(Int64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const;
     
     virtual KERNEL_NS::CoTask<> CheckPassTime() override;

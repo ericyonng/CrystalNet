@@ -1,0 +1,489 @@
+/*!
+ * MIT License
+ *
+ * Copyright (c) 2020 ericyonng<120453674@qq.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Date: 2026-11-22
+ * Author: CrystalNet
+ * Description: HTTP/1.1增量解析器实现
+*/
+
+#include <pch.h>
+#include <OptionComp/Http/Impl/HttpParser.h>
+#include <kernel/common/macro.h>
+#include <charconv>
+#include <string_view>
+#include <algorithm>
+
+KERNEL_BEGIN
+
+namespace
+{
+    static std::string_view TrimHttpOws(std::string_view value)
+    {
+        while(!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+            value.remove_prefix(1);
+        while(!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+            value.remove_suffix(1);
+        return value;
+    }
+
+    static LibString ToHttpString(std::string_view value)
+    {
+        LibString out;
+        if(!value.empty())
+            out.AppendData(value.data(), static_cast<Int64>(value.size()));
+        return out;
+    }
+
+    static bool ParseHttpUInt64(std::string_view value, UInt64 &out, Int32 base = 10)
+    {
+        value = TrimHttpOws(value);
+        if(value.empty())
+            return false;
+        UInt64 result = 0;
+        auto parsed = std::from_chars(value.data(), value.data() + value.size(), result, base);
+        if((parsed.ec != std::errc()) || (parsed.ptr != value.data() + value.size()))
+            return false;
+        out = result;
+        return true;
+    }
+}
+
+HttpParser::HttpParser(Int32 mode, UInt64 maxHeaderBytes, UInt64 maxBodyBytes)
+    :_mode(mode)
+    ,_maxHeaderBytes(maxHeaderBytes)
+    ,_maxBodyBytes(maxBodyBytes)
+    ,_current(NULL)
+    ,_stage(Start)
+    ,_errCode(Status::Success)
+    ,_bodyRemaining(0)
+    ,_chunkRemaining(0)
+    ,_trailerBytes(0)
+    ,_headResponse(false)
+    ,_expect100Continue(false)
+{
+}
+
+HttpParser::~HttpParser()
+{
+    _ResetMessage();
+}
+
+Int32 HttpParser::Append(const Byte8 *data, UInt64 len)
+{
+    if(_stage == Error)
+        return _errCode;
+    if(!data && len)
+        return _Fail(Status::ParamError);
+    if(len)
+        _buffer.AppendData(data, static_cast<Int64>(len));
+    return Status::Success;
+}
+
+Int32 HttpParser::ParseNext(HttpMessage *&message)
+{
+    message = NULL;
+    if(_stage == Error)
+        return _errCode;
+
+    for(;;)
+    {
+        switch(_stage)
+        {
+        case Start:
+        {
+            const Int32 err = _ParseStart(message);
+            if(err != Status::Success)
+                return err;
+            if(message)
+                return Status::Success;
+            if(_stage == Start)
+                return Status::Success;
+            break;
+        }
+        case FixedBody:
+        {
+            const Int32 err = _ParseFixedBody(message);
+            if((err != Status::Success) || message || (_stage == FixedBody))
+                return err;
+            break;
+        }
+        case ChunkSize:
+        {
+            const Int32 err = _ParseChunkSize();
+            if(err != Status::Success)
+                return err;
+            if(_stage == ChunkSize)
+                return Status::Success;
+            break;
+        }
+        case ChunkData:
+        {
+            const Int32 err = _ParseChunkData();
+            if(err != Status::Success)
+                return err;
+            if(_stage == ChunkData)
+                return Status::Success;
+            break;
+        }
+        case ChunkDataEnd:
+        {
+            const Int32 err = _ParseChunkDataEnd();
+            if(err != Status::Success)
+                return err;
+            if(_stage == ChunkDataEnd)
+                return Status::Success;
+            break;
+        }
+        case ChunkTrailer:
+        {
+            const Int32 err = _ParseChunkTrailer(message);
+            if((err != Status::Success) || message || (_stage == ChunkTrailer))
+                return err;
+            break;
+        }
+        case EofBody:
+        {
+            if(!_buffer.empty())
+            {
+                if((_current->GetBody().size() + _buffer.size()) > _maxBodyBytes)
+                    return _Fail(Status::Http_BodyTooLarge);
+                _current->AppendBody(_buffer.data(), _buffer.size());
+                _buffer.clear();
+            }
+            return Status::Success;
+        }
+        case Error:
+            return _errCode;
+        default:
+            return _Fail(Status::Http_BadMessage);
+        }
+    }
+}
+
+Int32 HttpParser::FinishEof(HttpMessage *&message)
+{
+    message = NULL;
+    if(_stage == Error)
+        return _errCode;
+    if(_stage == EofBody)
+    {
+        Int32 err = ParseNext(message);
+        if(err != Status::Success)
+            return err;
+        return _Complete(message);
+    }
+    if(_current || !_buffer.empty())
+        return Status::Http_SessionClosed;
+    return Status::Success;
+}
+
+void HttpParser::SetHeadResponse(bool isHead)
+{
+    _headResponse = isHead;
+}
+
+bool HttpParser::ConsumeExpect100Continue()
+{
+    if(!_expect100Continue)
+        return false;
+    _expect100Continue = false;
+    return true;
+}
+
+bool HttpParser::IsEofBody() const
+{
+    return _stage == EofBody;
+}
+
+Int32 HttpParser::_ParseStart(HttpMessage *&message)
+{
+    const auto headerEnd = _buffer.find("\r\n\r\n");
+    if(headerEnd == LibString::npos)
+    {
+        if(_buffer.size() > _maxHeaderBytes)
+            return _Fail(Status::Http_HeaderTooLarge);
+        const auto firstLineEnd = _buffer.find("\r\n");
+        if((firstLineEnd == LibString::npos) && (_buffer.size() > HttpDefaultLimit::MAX_START_LINE_BYTES))
+            return _Fail(Status::Http_HeaderTooLarge);
+        return Status::Success;
+    }
+    if((headerEnd + 4) > _maxHeaderBytes)
+        return _Fail(Status::Http_HeaderTooLarge);
+
+    std::string_view block(_buffer.data(), headerEnd);
+    const auto firstEnd = block.find("\r\n");
+    const std::string_view firstLine = firstEnd == std::string_view::npos ? block : block.substr(0, firstEnd);
+    if(firstLine.empty() || (firstLine.size() > HttpDefaultLimit::MAX_START_LINE_BYTES))
+        return _Fail(Status::Http_BadMessage);
+
+    if(_mode == HttpStackMode::Server)
+    {
+        const auto firstSpace = firstLine.find(' ');
+        const auto lastSpace = firstLine.rfind(' ');
+        if((firstSpace == std::string_view::npos) || (lastSpace == firstSpace))
+            return _Fail(Status::Http_BadMessage);
+        const auto methodText = firstLine.substr(0, firstSpace);
+        const auto target = firstLine.substr(firstSpace + 1, lastSpace - firstSpace - 1);
+        const auto version = firstLine.substr(lastSpace + 1);
+        const Int32 method = HttpMethodType::FromString(methodText.data(), methodText.size());
+        if((method == HttpMethodType::Unknown) || target.empty())
+            return _Fail(Status::Http_BadMessage);
+        if((version != "HTTP/1.1") && (version != "HTTP/1.0"))
+            return _Fail(Status::Http_BadMessage);
+
+        auto *request = new HttpRequest(method);
+        request->SetVersion(ToHttpString(version));
+        const auto queryPos = target.find('?');
+        if(queryPos == std::string_view::npos)
+            request->SetPath(ToHttpString(target));
+        else
+        {
+            request->SetPath(ToHttpString(target.substr(0, queryPos)));
+            request->SetQuery(ToHttpString(target.substr(queryPos + 1)));
+        }
+        _current = request;
+    }
+    else
+    {
+        const auto firstSpace = firstLine.find(' ');
+        if(firstSpace == std::string_view::npos)
+            return _Fail(Status::Http_BadMessage);
+        const auto secondSpace = firstLine.find(' ', firstSpace + 1);
+        const auto version = firstLine.substr(0, firstSpace);
+        if((version != "HTTP/1.1") && (version != "HTTP/1.0"))
+            return _Fail(Status::Http_BadMessage);
+        const auto statusText = firstLine.substr(firstSpace + 1, secondSpace == std::string_view::npos ? std::string_view::npos : secondSpace - firstSpace - 1);
+        UInt64 status = 0;
+        if(!ParseHttpUInt64(statusText, status) || (status > 999))
+            return _Fail(Status::Http_BadMessage);
+
+        auto *response = new HttpResponse();
+        response->SetVersion(ToHttpString(version));
+        response->SetStatusCode(static_cast<Int32>(status));
+        if(secondSpace != std::string_view::npos)
+            response->SetReason(ToHttpString(TrimHttpOws(firstLine.substr(secondSpace + 1))));
+        _current = response;
+    }
+
+    std::string_view headers = firstEnd == std::string_view::npos ? std::string_view() : block.substr(firstEnd + 2);
+    while(!headers.empty())
+    {
+        const auto lineEnd = headers.find("\r\n");
+        const std::string_view line = lineEnd == std::string_view::npos ? headers : headers.substr(0, lineEnd);
+        if(line.empty())
+            return _Fail(Status::Http_BadMessage);
+        const auto colon = line.find(':');
+        if(colon == std::string_view::npos || colon == 0)
+            return _Fail(Status::Http_BadMessage);
+        const auto name = TrimHttpOws(line.substr(0, colon));
+        const auto value = TrimHttpOws(line.substr(colon + 1));
+        if(name.empty())
+            return _Fail(Status::Http_BadMessage);
+        _current->SetHeader(ToHttpString(name), ToHttpString(value));
+        if(lineEnd == std::string_view::npos)
+            break;
+        headers.remove_prefix(lineEnd + 2);
+    }
+
+    _buffer.erase(0, headerEnd + 4);
+
+    UInt64 contentLength = 0;
+    bool hasContentLength = false;
+    if(auto length = _current->GetHeader("content-length"))
+    {
+        const std::string_view text(length->data(), length->size());
+        if(!ParseHttpUInt64(text, contentLength))
+            return _Fail(Status::Http_BadMessage);
+        hasContentLength = true;
+        if(contentLength > _maxBodyBytes)
+            return _Fail(Status::Http_BodyTooLarge);
+    }
+
+    bool chunked = false;
+    if(auto transfer = _current->GetHeader("transfer-encoding"))
+    {
+        const LibString value = transfer->tolower();
+        chunked = value.find("chunked") != LibString::npos;
+        if(!chunked)
+            return _Fail(Status::Http_UnsupportedBody);
+    }
+    if(chunked && hasContentLength)
+        return _Fail(Status::Http_BadMessage);
+
+    bool responseWithoutBody = false;
+    if(_mode == HttpStackMode::Client)
+    {
+        auto *response = static_cast<HttpResponse *>(_current);
+        const Int32 status = response->GetStatusCode();
+        responseWithoutBody = _headResponse || ((status >= 100) && (status < 200)) || (status == HttpStatusCode::NoContent) || (status == HttpStatusCode::NotModified);
+    }
+
+    if(auto expect = _current->GetHeader("expect"))
+    {
+        if((_mode == HttpStackMode::Server) && (expect->tolower() == "100-continue") && (chunked || (hasContentLength && contentLength != 0)))
+            _expect100Continue = true;
+    }
+
+    if(responseWithoutBody || ((_mode == HttpStackMode::Server) && !chunked && !hasContentLength))
+    {
+        return _Complete(message);
+    }
+
+    _bodyRemaining = contentLength;
+    _chunkRemaining = 0;
+    _trailerBytes = 0;
+    if(chunked)
+        _stage = ChunkSize;
+    else if(hasContentLength)
+    {
+        if(contentLength == 0)
+        {
+            return _Complete(message);
+        }
+        _stage = FixedBody;
+    }
+    else
+    {
+        _stage = EofBody;
+    }
+    return Status::Success;
+}
+
+Int32 HttpParser::_ParseFixedBody(HttpMessage *&message)
+{
+    if(!_buffer.empty())
+    {
+        const UInt64 take = std::min<UInt64>(_bodyRemaining, _buffer.size());
+        _current->AppendBody(_buffer.data(), take);
+        _buffer.erase(0, take);
+        _bodyRemaining -= take;
+    }
+    if(_bodyRemaining == 0)
+        return _Complete(message);
+    return Status::Success;
+}
+
+Int32 HttpParser::_ParseChunkSize()
+{
+    const auto lineEnd = _buffer.find("\r\n");
+    if(lineEnd == LibString::npos)
+    {
+        if(_buffer.size() > HttpDefaultLimit::MAX_CHUNKED_LINE_BYTES)
+            return _Fail(Status::Http_BadMessage);
+        return Status::Success;
+    }
+    std::string_view line(_buffer.data(), lineEnd);
+    const auto extension = line.find(';');
+    if(extension != std::string_view::npos)
+        line = line.substr(0, extension);
+    UInt64 chunkSize = 0;
+    if(!ParseHttpUInt64(line, chunkSize, 16))
+        return _Fail(Status::Http_BadMessage);
+    if((_current->GetBody().size() + chunkSize) > _maxBodyBytes)
+        return _Fail(Status::Http_BodyTooLarge);
+    _buffer.erase(0, lineEnd + 2);
+    _chunkRemaining = chunkSize;
+    _stage = chunkSize == 0 ? ChunkTrailer : ChunkData;
+    return Status::Success;
+}
+
+Int32 HttpParser::_ParseChunkData()
+{
+    if(!_buffer.empty())
+    {
+        const UInt64 take = std::min<UInt64>(_chunkRemaining, _buffer.size());
+        _current->AppendBody(_buffer.data(), take);
+        _buffer.erase(0, take);
+        _chunkRemaining -= take;
+    }
+    if(_chunkRemaining == 0)
+        _stage = ChunkDataEnd;
+    return Status::Success;
+}
+
+Int32 HttpParser::_ParseChunkDataEnd()
+{
+    if(_buffer.size() < 2)
+        return Status::Success;
+    if((_buffer[0] != '\r') || (_buffer[1] != '\n'))
+        return _Fail(Status::Http_BadMessage);
+    _buffer.erase(0, 2);
+    _stage = ChunkSize;
+    return Status::Success;
+}
+
+Int32 HttpParser::_ParseChunkTrailer(HttpMessage *&message)
+{
+    for(;;)
+    {
+        const auto lineEnd = _buffer.find("\r\n");
+        if(lineEnd == LibString::npos)
+        {
+            if((_trailerBytes + _buffer.size()) > _maxHeaderBytes)
+                return _Fail(Status::Http_HeaderTooLarge);
+            return Status::Success;
+        }
+        _trailerBytes += lineEnd + 2;
+        if(_trailerBytes > _maxHeaderBytes)
+            return _Fail(Status::Http_HeaderTooLarge);
+        if(lineEnd == 0)
+        {
+            _buffer.erase(0, 2);
+            return _Complete(message);
+        }
+        const std::string_view line(_buffer.data(), lineEnd);
+        if(line.find(':') == std::string_view::npos)
+            return _Fail(Status::Http_BadMessage);
+        _buffer.erase(0, lineEnd + 2);
+    }
+}
+
+Int32 HttpParser::_Complete(HttpMessage *&message)
+{
+    message = _current;
+    _current = NULL;
+    _stage = Start;
+    _bodyRemaining = 0;
+    _chunkRemaining = 0;
+    _trailerBytes = 0;
+    _expect100Continue = false;
+    return Status::Success;
+}
+
+Int32 HttpParser::_Fail(Int32 errCode)
+{
+    _stage = Error;
+    _errCode = errCode;
+    return errCode;
+}
+
+void HttpParser::_ResetMessage()
+{
+    if(_current)
+        _current->Release();
+    _current = NULL;
+    _buffer.clear();
+    _stage = Start;
+}
+
+KERNEL_END

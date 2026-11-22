@@ -30,11 +30,10 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <ForTestSuitService/TestService/Common/ServiceCommon.h>
 
 #include <Comps/InviteCode/impl/InviteCodeGlobal.h>
 #include <Comps/InviteCode/impl/InviteCodeGlobalFactory.h>
-#include <Comps/InviteCode/impl/InviteCodeGlobalStorageFactory.h>
 #include <Comps/config/config.h>
 
 SERVICE_BEGIN
@@ -59,19 +58,18 @@ void InviteCodeGlobal::Release()
 
 void InviteCodeGlobal::OnRegisterComps()
 {
-    RegisterComp<InviteCodeGlobalStorageFactory>();
 }
 
-Int32 InviteCodeGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
-{
-    KERNEL_NS::LibString inviteCode;
-    const auto len = db.GetReadableSize();
-    inviteCode.AppendData(db.GetReadBegin(), len);
-
-    _AddInviteCode(key, inviteCode);
-
-    return Status::Success;  
-}
+// Int32 InviteCodeGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
+// {
+//     KERNEL_NS::LibString inviteCode;
+//     const auto len = db.GetReadableSize();
+//     inviteCode.AppendData(db.GetReadBegin(), len);
+//
+//     _AddInviteCode(key, inviteCode);
+//
+//     return Status::Success;  
+// }
 
 Int32 InviteCodeGlobal::OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
 {
@@ -99,9 +97,8 @@ bool InviteCodeGlobal::IsValidCode(const KERNEL_NS::LibString &inviteCode) const
 
 void InviteCodeGlobal::AddUsedInviteCode(const KERNEL_NS::LibString &inviteCode)
 {
-    auto id = GetGlobalSys<IGlobalUidMgr>()->NewGuid();
-    _AddInviteCode(id, inviteCode);
-    MaskNumberKeyAddDirty(id);
+    _AddInviteCode(0, inviteCode);
+    MaskNumberKeyAddDirty(0);
 }
 
 void InviteCodeGlobal::_AddInviteCode(UInt64 id, const KERNEL_NS::LibString &inviteCode)

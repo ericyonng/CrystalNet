@@ -28,5 +28,5 @@
 
 #pragma once
 
-#include <service/TestService/Comps/Test/Impl/TestMgrFactory.h>
-#include <service/TestService/Comps/Test/Interface/ITestMgr.h>
+#include <TestService/Comps/Test/Impl/TestMgrFactory.h>
+#include <TestService/Comps/Test/Interface/ITestMgr.h>

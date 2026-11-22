@@ -30,7 +30,7 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/User/impl/UserSessionMgr.h>
 #include <Comps/User/impl/UserSessionMgrFactory.h>
@@ -40,6 +40,8 @@
 #include <Comps/User/impl/UserSessionDefs.h>
 #include <MyTestService.h>
 #include <protocols/protocols.h>
+#include <TestService/Common/EventEnums.h>
+#include <TestService/Common/Params.h>
 
 SERVICE_BEGIN
 
@@ -165,10 +167,10 @@ void UserSessionMgr::_UnRegisterEvents()
 
 void UserSessionMgr::_OnSessionCreated(KERNEL_NS::LibEvent *ev)
 {
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
-    auto isLinker = ev->GetParam(Params::IS_LINKER).AsBool();
-    auto isFromConnect = ev->GetParam(Params::IS_FROM_CONNECT).AsBool();
-    auto localAddr = ev->GetParam(Params::LOCAL_ADDR).AsPtr<KERNEL_NS::BriefSockAddr>();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
+    auto isLinker = ev->GetParam(EventParams::IS_LINKER).AsBool();
+    auto isFromConnect = ev->GetParam(EventParams::IS_FROM_CONNECT).AsBool();
+    auto localAddr = ev->GetParam(EventParams::LOCAL_ADDR).AsPtr<KERNEL_NS::BriefSockAddr>();
 
     if(isLinker || isFromConnect)
         return;
@@ -220,7 +222,7 @@ void UserSessionMgr::_OnSessionCreated(KERNEL_NS::LibEvent *ev)
 
 void UserSessionMgr::_OnMsgRecv(KERNEL_NS::LibEvent *ev)
 {
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     auto user = _userMgr->GetUserBySessionId(sessionId);
     if(UNLIKELY(!user))
         return;
@@ -238,7 +240,7 @@ void UserSessionMgr::_OnMsgRecv(KERNEL_NS::LibEvent *ev)
 
 void UserSessionMgr::_OnUserWillRemove(KERNEL_NS::LibEvent *ev)
 {
-    auto userId = ev->GetParam(Params::USER_ID).AsUInt64();
+    auto userId = ev->GetParam(EventParams::USER_ID).AsUInt64();
     auto user = _userMgr->GetUser(userId);
     if(UNLIKELY(!user))
     {
@@ -261,7 +263,7 @@ void UserSessionMgr::_OnUserWillRemove(KERNEL_NS::LibEvent *ev)
 
 void UserSessionMgr::_OnSessionWillDestroy(KERNEL_NS::LibEvent *ev)
 {
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     // 移除
     auto iter = _sessionIdRefLoginPendingInfo.find(sessionId);
     if(iter != _sessionIdRefLoginPendingInfo.end())

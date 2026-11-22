@@ -308,8 +308,11 @@ bool EpollTcpPoller::PostAddlisten(LibListenInfo *listenInfo)
 
     auto ev = AddListenEvent::New_AddListenEvent();
     ev->_addListenInfoList.push_back(listenInfo);
-    _poller.load(std::memory_order_acquire)->Push(ev);
-    return true;
+    if(LIKELY(_poller.load(std::memory_order_acquire)->Push(ev)))
+        return true;
+
+    LibListenInfo::Delete_LibListenInfo(listenInfo);
+    return false;
 }
 
 void EpollTcpPoller::PostAddlistenList(std::vector<LibListenInfo *> &listenInfoList)
@@ -342,19 +345,23 @@ void EpollTcpPoller::PostAddlistenList(std::vector<LibListenInfo *> &listenInfoL
     _poller.load(std::memory_order_acquire)->Push(ev);
 }
 
-void EpollTcpPoller::PostConnect(LibConnectInfo *connectInfo)
+bool EpollTcpPoller::PostConnect(LibConnectInfo *connectInfo)
 {
     // 必须指定service id
     if(UNLIKELY((connectInfo->_fromServiceId == 0) && (connectInfo->_bridge == NULL)))
     {
         g_Log->NetError(LOGFMT_OBJ_TAG("connect info must specify a service id or bridge connect info:%s"), connectInfo->ToString().c_str());
         LibConnectInfo::Delete_LibConnectInfo(connectInfo);
-        return;
+        return false;
     }
 
     auto ev = AsynConnectEvent::New_AsynConnectEvent();
     ev->_connectInfo = connectInfo;
-    _poller.load(std::memory_order_acquire)->Push(ev);
+    if(LIKELY(_poller.load(std::memory_order_acquire)->Push(ev)))
+        return true;
+
+    LibConnectInfo::Delete_LibConnectInfo(connectInfo);
+    return false;
 }
 
 void EpollTcpPoller::PostCloseSession(UInt64 fromServiceId, KERNEL_NS::ISessionBridge *sessionBridge, UInt64 sessionId, Int64 closeMillisecondTimeDelay, bool forbidRead, bool forbidWrite)

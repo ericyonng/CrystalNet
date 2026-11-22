@@ -27,12 +27,12 @@
 */
 
 #include <pch.h>
-#include <service/Client/ServiceFactory.h>
-#include <service/Client/MyTestService.h>
+#include <Client/ServiceFactory.h>
+#include <Client/MyTestService.h>
 
 SERVICE_BEGIN
 
-SERVICE_COMMON_NS::IService *ServiceFactory::Create(const KERNEL_NS::LibString &serviceName)
+SERVICE_COMMON_NS::IService *ServiceFactory::Create(const KERNEL_NS::LibString &serviceName, KERNEL_NS::IServiceProxy *proxy)
 {
     if(serviceName == "Client" || serviceName == "LogReciever")
         return MyTestService::NewByAdapter_MyTestService(_buildType.V);

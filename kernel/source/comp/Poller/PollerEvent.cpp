@@ -175,6 +175,7 @@ LibString BatchPollerEvent::ToString() const
 
 SessionBridgeEvent::SessionBridgeEvent()
 : PollerEvent(PollerEventInternalType::SessionBridgeEvent)
+,_sessionBridge(NULL)
 ,_events(NULL)
 {
     

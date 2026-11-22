@@ -69,7 +69,11 @@ ISessionBridge::~ISessionBridge()
 
 void ISessionBridge::PostMsg(PollerEvent *msg, Int64 packetsCount)
 {
-    _bridgePoller->Push(msg);
+    auto bridgeEvent = SessionBridgeEvent::New_SessionBridgeEvent();
+    bridgeEvent->_events = LibList<PollerEvent *>::New_LibList();
+    bridgeEvent->_events->PushBack(msg);
+    bridgeEvent->_sessionBridge = this;
+    _bridgePoller->Push(bridgeEvent);
 }
 
 void ISessionBridge::DoEvents(LibList<PollerEvent *> *&events)
@@ -210,10 +214,18 @@ CoTask<KERNEL_NS::AsyncMultiResult> ISessionBridge::AddTcpListen(Int32 protocolS
         KERNEL_FREE_MEMORY_TL(arg);
     });
 
+    *countRes = 0;
+
     do
     {
         // 在ListenInfo回调时唤醒
-        co_await lck->Wait();
+        const Int32 waitErr = co_await lck->Wait();
+        if(UNLIKELY(waitErr != Status::Success))
+        {
+            CLOG_ERROR("wait add listen res fail err:%d, [%s:%hu]", waitErr, addr.c_str(), port);
+            finalRes._errCode = waitErr;
+            co_return finalRes;
+        }
 
         if(res->_errCode != Status::Success)
         {
@@ -335,13 +347,26 @@ CoTask<KERNEL_NS::AsyncConnectResult> ISessionBridge::AsyncConnect(
     connectInfo->_sessionOption = option;
 
     CLOG_INFO("will async connect:%s", connectInfo->ToString().c_str());
-    _tcpPollerMgr->PostConnect(connectInfo);
+    if(!_tcpPollerMgr->PostConnect(connectInfo))
+    {
+        CLOG_ERROR("post tcp connect fail connect:%s:%hu", remoteAddr.ToString().c_str(), remotePort);
+        finalRes._errCode = Status::Socket_ConnectFail;
+        co_return finalRes;
+    }
+
+    const Int32 waitErr = co_await lck->Wait();
+    if(UNLIKELY(waitErr != Status::Success))
+    {
+        CLOG_ERROR("wait async connect res fail err:%d, %s:%hu", waitErr, remoteAddr._ip.c_str(), remotePort);
+        finalRes._errCode = waitErr;
+        co_return finalRes;
+    }
 
     // connectInfo被释放了, 不可用
     if(res->_errCode != Status::Success)
     {
-        CLOG_WARN("async connect fail err:%d, %s:hu => %s:%hu, retryTimes:%d, periodMs:%lld, stack:%p, %d"
-            , bindLocalAddr._ip.c_str(), localPort, remoteAddr._ip.c_str(), remotePort, retryTimes, periodMs, stack, protocolStackType);
+        CLOG_WARN("async connect fail err:%d, remotePort:%hu, retryTimes:%d, periodMs:%lld, stack:%p, protocol:%d"
+            , res->_errCode, remotePort, retryTimes, periodMs, stack, protocolStackType);
     }
 
     finalRes._errCode = res->_errCode;

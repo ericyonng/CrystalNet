@@ -29,11 +29,11 @@
 #include <pch.h>
 
 // TODO:业务组件
-#include <service/Client/Comps/Comps.h>
+#include <Client/Comps/Comps.h>
 
 #include <protocols/protocols.h>
-#include <service/Client/ServiceFactory.h>
-#include <service/Client/MyTestService.h>
+#include <Client/ServiceFactory.h>
+#include <Client/MyTestService.h>
 #include <kernel/comp/LibStringYaml.h>
 
 SERVICE_BEGIN
@@ -41,7 +41,7 @@ SERVICE_BEGIN
 // 配置项
 
 MyTestService::MyTestService()
-:SERVICE_COMMON_NS::IService(KERNEL_NS::RttiUtil::GetTypeId<MyTestService>())
+:SERVICE_COMMON_NS::IService(NULL, KERNEL_NS::RttiUtil::GetTypeId<MyTestService>())
 ,_timerMgr(NULL)
 ,_updateTimer(NULL)
 ,_frameUpdateTimeMs(0)
@@ -351,35 +351,35 @@ void MyTestService::_OnSessionCreated(KERNEL_NS::PollerEvent *msg)
     // 预创建
     {
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_WILL_CREATED);
-        ev->SetParam(Params::SESSION_ID, sessionCreatedEv->_sessionId);
-        ev->SetParam(Params::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
-        ev->SetParam(Params::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
-        ev->SetParam(Params::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
-        ev->SetParam(Params::PROTOCOL_STACK, sessionCreatedEv->_protocolStackType);
-        ev->SetParam(Params::SESSION_POLLER_ID, sessionCreatedEv->_sessionPollerId);
-        ev->SetParam(Params::SERVICE_ID, sessionCreatedEv->_belongServiceId);
-        ev->SetParam(Params::STUB, sessionCreatedEv->_stub);
-        ev->SetParam(Params::IS_FROM_CONNECT, sessionCreatedEv->_isFromConnect);
-        ev->SetParam(Params::IS_LINKER, sessionCreatedEv->_isLinker);
-        ev->SetParam(Params::TARGET_ADDR_IP_CONFIG, &sessionCreatedEv->_targetConfig);
-        ev->SetParam(Params::TARGET_ADDR_FAILURE_IP_SET, &sessionCreatedEv->_failureIps);
+        ev->SetParam(EventParams::SESSION_ID, sessionCreatedEv->_sessionId);
+        ev->SetParam(EventParams::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
+        ev->SetParam(EventParams::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
+        ev->SetParam(EventParams::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
+        ev->SetParam(EventParams::PROTOCOL_STACK, sessionCreatedEv->_protocolStackType);
+        ev->SetParam(EventParams::SESSION_POLLER_ID, sessionCreatedEv->_sessionPollerId);
+        ev->SetParam(EventParams::SERVICE_ID, sessionCreatedEv->_belongServiceId);
+        ev->SetParam(EventParams::STUB, sessionCreatedEv->_stub);
+        ev->SetParam(EventParams::IS_FROM_CONNECT, sessionCreatedEv->_isFromConnect);
+        ev->SetParam(EventParams::IS_LINKER, sessionCreatedEv->_isLinker);
+        ev->SetParam(EventParams::TARGET_ADDR_IP_CONFIG, &sessionCreatedEv->_targetConfig);
+        ev->SetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET, &sessionCreatedEv->_failureIps);
         _eventMgr->FireEvent(ev);
     }
 
     // 创建完成
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_CREATED);
-    ev->SetParam(Params::SESSION_ID, sessionCreatedEv->_sessionId);
-    ev->SetParam(Params::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
-    ev->SetParam(Params::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
-    ev->SetParam(Params::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
-    ev->SetParam(Params::PROTOCOL_STACK, sessionCreatedEv->_protocolStackType);
-    ev->SetParam(Params::SESSION_POLLER_ID, sessionCreatedEv->_sessionPollerId);
-    ev->SetParam(Params::SERVICE_ID, sessionCreatedEv->_belongServiceId);
-    ev->SetParam(Params::STUB, sessionCreatedEv->_stub);
-    ev->SetParam(Params::IS_FROM_CONNECT, sessionCreatedEv->_isFromConnect);
-    ev->SetParam(Params::IS_LINKER, sessionCreatedEv->_isLinker);
-    ev->SetParam(Params::TARGET_ADDR_IP_CONFIG, &sessionCreatedEv->_targetConfig);
-    ev->SetParam(Params::TARGET_ADDR_FAILURE_IP_SET, &sessionCreatedEv->_failureIps);
+    ev->SetParam(EventParams::SESSION_ID, sessionCreatedEv->_sessionId);
+    ev->SetParam(EventParams::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
+    ev->SetParam(EventParams::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
+    ev->SetParam(EventParams::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
+    ev->SetParam(EventParams::PROTOCOL_STACK, sessionCreatedEv->_protocolStackType);
+    ev->SetParam(EventParams::SESSION_POLLER_ID, sessionCreatedEv->_sessionPollerId);
+    ev->SetParam(EventParams::SERVICE_ID, sessionCreatedEv->_belongServiceId);
+    ev->SetParam(EventParams::STUB, sessionCreatedEv->_stub);
+    ev->SetParam(EventParams::IS_FROM_CONNECT, sessionCreatedEv->_isFromConnect);
+    ev->SetParam(EventParams::IS_LINKER, sessionCreatedEv->_isLinker);
+    ev->SetParam(EventParams::TARGET_ADDR_IP_CONFIG, &sessionCreatedEv->_targetConfig);
+    ev->SetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET, &sessionCreatedEv->_failureIps);
     _eventMgr->FireEvent(ev);
 }
 
@@ -390,20 +390,20 @@ void MyTestService::_OnSessionDestroy(KERNEL_NS::PollerEvent *msg)
     // 预创建
     {
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_WILL_DESTROY);
-        ev->SetParam(Params::SESSION_ID, destroyEv->_sessionId);
-        ev->SetParam(Params::SESSION_CLOSE_REASON, destroyEv->_closeReason);
-        ev->SetParam(Params::SERVICE_ID, destroyEv->_serviceId);
-        ev->SetParam(Params::STUB, destroyEv->_stub);
+        ev->SetParam(EventParams::SESSION_ID, destroyEv->_sessionId);
+        ev->SetParam(EventParams::SESSION_CLOSE_REASON, destroyEv->_closeReason);
+        ev->SetParam(EventParams::SERVICE_ID, destroyEv->_serviceId);
+        ev->SetParam(EventParams::STUB, destroyEv->_stub);
 
         _eventMgr->FireEvent(ev);
     }
 
     // 销毁完成
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_DESTROY);
-    ev->SetParam(Params::SESSION_ID, destroyEv->_sessionId);
-    ev->SetParam(Params::SESSION_CLOSE_REASON, destroyEv->_closeReason);
-    ev->SetParam(Params::SERVICE_ID, destroyEv->_serviceId);
-    ev->SetParam(Params::STUB, destroyEv->_stub);
+    ev->SetParam(EventParams::SESSION_ID, destroyEv->_sessionId);
+    ev->SetParam(EventParams::SESSION_CLOSE_REASON, destroyEv->_closeReason);
+    ev->SetParam(EventParams::SERVICE_ID, destroyEv->_serviceId);
+    ev->SetParam(EventParams::STUB, destroyEv->_stub);
 
     _eventMgr->FireEvent(ev);
 }
@@ -415,18 +415,18 @@ void MyTestService::_OnAsynConnectRes(KERNEL_NS::PollerEvent *msg)
     auto connectRes = msg->CastTo<KERNEL_NS::AsynConnectResEvent>();
 
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::ASYN_CONNECT_RES);
-    ev->SetParam(Params::ERROR_CODE, connectRes->_errCode);
-    ev->SetParam(Params::LOCAL_ADDR, &connectRes->_localAddr);
-    ev->SetParam(Params::REMOTE_ADDR, &connectRes->_targetAddr);
-    ev->SetParam(Params::FAMILY, connectRes->_family);
-    ev->SetParam(Params::PROTOCOL_TYPE, connectRes->_protocolType);
-    ev->SetParam(Params::SESSION_POLLER_ID, connectRes->_sessionPollerId);
-    ev->SetParam(Params::SERVICE_ID, connectRes->_fromServiceId);
-    ev->SetParam(Params::STUB, connectRes->_stub);
-    ev->SetParam(Params::SESSION_ID, connectRes->_sessionId);
-    ev->SetParam(Params::TARGET_ADDR_IP_CONFIG, &connectRes->_targetConfig);
-    ev->SetParam(Params::TARGET_ADDR_FAILURE_IP_SET, &connectRes->_failureIps);
-    ev->SetParam(Params::TARGET_PACKET_OPTIONS, &connectRes->_packetOptions);
+    ev->SetParam(EventParams::ERROR_CODE, connectRes->_errCode);
+    ev->SetParam(EventParams::LOCAL_ADDR, &connectRes->_localAddr);
+    ev->SetParam(EventParams::REMOTE_ADDR, &connectRes->_targetAddr);
+    ev->SetParam(EventParams::FAMILY, connectRes->_family);
+    ev->SetParam(EventParams::PROTOCOL_TYPE, connectRes->_protocolType);
+    ev->SetParam(EventParams::SESSION_POLLER_ID, connectRes->_sessionPollerId);
+    ev->SetParam(EventParams::SERVICE_ID, connectRes->_fromServiceId);
+    ev->SetParam(EventParams::STUB, connectRes->_stub);
+    ev->SetParam(EventParams::SESSION_ID, connectRes->_sessionId);
+    ev->SetParam(EventParams::TARGET_ADDR_IP_CONFIG, &connectRes->_targetConfig);
+    ev->SetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET, &connectRes->_failureIps);
+    ev->SetParam(EventParams::TARGET_PACKET_OPTIONS, &connectRes->_packetOptions);
     GetEventMgr()->FireEvent(ev);
 }
 
@@ -438,13 +438,13 @@ void MyTestService::_OnAddListenRes(KERNEL_NS::PollerEvent *msg)
     
     // 抛事件
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::ADD_LISTEN_RES);
-    ev->SetParam(Params::ERROR_CODE, addListenEv->_errCode);
-    ev->SetParam(Params::LOCAL_ADDR, &addListenEv->_localAddr);
-    ev->SetParam(Params::FAMILY, addListenEv->_family);
-    ev->SetParam(Params::SERVICE_ID, addListenEv->_serviceId);
-    ev->SetParam(Params::STUB, addListenEv->_stub);
-    ev->SetParam(Params::PROTOCOL_TYPE, addListenEv->_protocolType);
-    ev->SetParam(Params::SESSION_ID, addListenEv->_sessionId);
+    ev->SetParam(EventParams::ERROR_CODE, addListenEv->_errCode);
+    ev->SetParam(EventParams::LOCAL_ADDR, &addListenEv->_localAddr);
+    ev->SetParam(EventParams::FAMILY, addListenEv->_family);
+    ev->SetParam(EventParams::SERVICE_ID, addListenEv->_serviceId);
+    ev->SetParam(EventParams::STUB, addListenEv->_stub);
+    ev->SetParam(EventParams::PROTOCOL_TYPE, addListenEv->_protocolType);
+    ev->SetParam(EventParams::SESSION_ID, addListenEv->_sessionId);
     _eventMgr->FireEvent(ev);
 }
 

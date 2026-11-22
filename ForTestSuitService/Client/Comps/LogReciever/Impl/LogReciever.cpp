@@ -30,6 +30,7 @@
 #include <Comps/LogReciever/Impl/LogRecieverFactory.h>
 #include <Common/TestAccount.h>
 
+
 SERVICE_BEGIN
 
 LogReciever::LogReciever()
@@ -61,7 +62,7 @@ Int32 LogReciever::_OnGlobalSysInit()
     info.Pwd = "1998569%&Jd20.";
     TestAccount::AccountInfo = info;
 
-    GetService()->Subscribe(Opcodes::OpcodeConst::OPCODE_BroadcastSendDataNty, this, &LogReciever::_OnBroadcastSendDataNty);
+    // GetService()->Subscribe(Opcodes::OpcodeConst::OPCODE_BroadcastSendDataNty, this, &LogReciever::_OnBroadcastSendDataNty);
 
     _thread = new KERNEL_NS::LibThread;
     

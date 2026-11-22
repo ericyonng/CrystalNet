@@ -30,10 +30,9 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/NickName/impl/NicknameGlobal.h>
-#include <Comps/NickName/impl/NicknameGlobalStorageFactory.h>
 #include <Comps/NickName/impl/NicknameGlobalFactory.h>
 #include <Comps/config/config.h>
 
@@ -58,19 +57,18 @@ void NicknameGlobal::Release()
 
 void NicknameGlobal::OnRegisterComps()
 {
-    RegisterComp<NicknameGlobalStorageFactory>();
 }
-
-Int32 NicknameGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
-{
-    KERNEL_NS::LibString nickname;
-    const auto len = db.GetReadableSize();
-    nickname.AppendData(db.GetReadBegin(), len);
-
-    _AddName(key, nickname);
-
-    return Status::Success;
-}
+//
+// Int32 NicknameGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
+// {
+//     KERNEL_NS::LibString nickname;
+//     const auto len = db.GetReadableSize();
+//     nickname.AppendData(db.GetReadBegin(), len);
+//
+//     _AddName(key, nickname);
+//
+//     return Status::Success;
+// }
 
 Int32 NicknameGlobal::OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
 {
@@ -113,16 +111,15 @@ bool NicknameGlobal::CheckNickname(const KERNEL_NS::LibString &nickname) const
     
 void NicknameGlobal::GenRandNickname(KERNEL_NS::LibString &newName)
 {
-    const auto id = GetGlobalSys<IGlobalUidMgr>()->NewGuid();
-    newName.AppendFormat("nick_%llu", id);
+    newName.AppendFormat("nick_%llu", 0);
     auto maxlenConfig = GetService()->GetComp<ConfigLoaderProxy>()->GetConfigLoader()->GetComp<CommonConfigMgr>()->GetConfigById(CommonConfigIdEnums::NAME_MAX_LEN);
 
     const Int32 utf8Len = static_cast<Int32>(newName.length_with_utf8());
     if(utf8Len >  maxlenConfig->_value)
         newName = newName.substr_with_utf8(0, maxlenConfig->_value);
 
-    _AddName(id, newName);
-    MaskNumberKeyAddDirty(id);
+    _AddName(0, newName);
+    MaskNumberKeyAddDirty(0);
 }
 
 void NicknameGlobal::AddUsedNickname(const KERNEL_NS::LibString &nickname)
@@ -130,9 +127,8 @@ void NicknameGlobal::AddUsedNickname(const KERNEL_NS::LibString &nickname)
     if(_IsExists(nickname))
         return;
 
-    const auto id = GetGlobalSys<IGlobalUidMgr>()->NewGuid();
-    _AddName(id, nickname);
-    MaskNumberKeyAddDirty(id);
+    _AddName(0, nickname);
+    MaskNumberKeyAddDirty(0);
 }
 
 void NicknameGlobal::_AddName(UInt64 id, const KERNEL_NS::LibString &name)

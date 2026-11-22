@@ -29,11 +29,13 @@
 #include <pch.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/UserSys/Library/impl/LibraryMgr.h>
 #include <Comps/UserSys/Library/impl/LibraryMgrFactory.h>
 #include <protocols/protocols.h>
+#include<TestService/Common/EventEnums.h>
+#include<TestService/Common/Params.h>
 
 SERVICE_BEGIN
 
@@ -66,24 +68,24 @@ Int32 LibraryMgr::OnLoaded(const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db
 
     return Status::Success;
 }
-
-Int32 LibraryMgr::OnSave(KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
-{
-    KERNEL_NS::LibString data;
-    if(UNLIKELY(!_libraryInfo->ToJsonString(&(data.GetRaw()))))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("serialize as json string fail user:%s"), GetUser()->ToString().c_str());
-        return Status::SerializeFail;
-    }
-
-    if(UNLIKELY(!db.Write(data.data(), static_cast<Int64>(data.size()))))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("write to stream fail user:%s"), GetUser()->ToString().c_str());
-        return Status::SerializeFail;
-    }
-
-    return Status::Success;
-}
+//
+// Int32 LibraryMgr::OnSave(KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
+// {
+//     KERNEL_NS::LibString data;
+//     if(UNLIKELY(!_libraryInfo->ToJsonString(&(data.GetRaw()))))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("serialize as json string fail user:%s"), GetUser()->ToString().c_str());
+//         return Status::SerializeFail;
+//     }
+//
+//     if(UNLIKELY(!db.Write(data.data(), static_cast<Int64>(data.size()))))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("write to stream fail user:%s"), GetUser()->ToString().c_str());
+//         return Status::SerializeFail;
+//     }
+//
+//     return Status::Success;
+// }
 
 void LibraryMgr::OnRegisterComps()
 {
@@ -193,7 +195,7 @@ void LibraryMgr::_OnRemoveLibraryMember(KERNEL_NS::LibEvent *ev)
 
 void LibraryMgr::_OnJoinLibraryMember(KERNEL_NS::LibEvent *ev)
 {
-    auto libraryId = ev->GetParam(Params::LIBRARY_ID).AsUInt64();
+    auto libraryId = ev->GetParam(EventParams::LIBRARY_ID).AsUInt64();
     _OnJoinLibrary(libraryId);
 }
 

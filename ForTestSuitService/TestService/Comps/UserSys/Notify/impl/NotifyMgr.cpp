@@ -28,11 +28,10 @@
 #include <pch.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/UserSys/Notify/impl/NotifyMgr.h>
 #include <Comps/UserSys/Notify/impl/NotifyMgrFactory.h>
-#include <Comps/UserSys/Notify/impl/NotifyMgrStorageFactory.h>
 #include <protocols/protocols.h>
 #include <Comps/config/config.h>
 
@@ -74,17 +73,17 @@ Int32 NotifyMgr::OnLoaded(const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
 
     return Status::Success;
 }
-
-Int32 NotifyMgr::OnSave(KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
-{
-    if(!_notifyData->Encode(db))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("notify serialize fail %s"), _notifyData->ToJsonString().c_str()); 
-        return Status::SerializeFail;
-    }
-
-    return Status::Success;
-}
+//
+// Int32 NotifyMgr::OnSave(KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
+// {
+//     if(!_notifyData->Encode(db))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("notify serialize fail %s"), _notifyData->ToJsonString().c_str()); 
+//         return Status::SerializeFail;
+//     }
+//
+//     return Status::Success;
+// }
 
 void NotifyMgr::OnLogin()
 {

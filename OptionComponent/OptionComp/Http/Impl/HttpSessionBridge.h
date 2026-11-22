@@ -1,0 +1,113 @@
+/*!
+ * MIT License
+ *
+ * Copyright (c) 2020 ericyonng<120453674@qq.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Date: 2026-11-22
+ * Author: CrystalNet
+ * Description: HTTP Session桥接器
+*/
+
+#ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_SESSION_BRIDGE_H__
+#define __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_SESSION_BRIDGE_H__
+
+#pragma once
+
+#include <OptionComp/Http/Impl/HttpProtocolStack.h>
+#include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
+#include <kernel/comp/NetEngine/Poller/Defs/PollerEvent.h>
+#include <kernel/comp/Lock/Impl/SpinLock.h>
+#include <unordered_map>
+
+KERNEL_BEGIN
+
+struct HttpSessionInfo
+{
+    UInt64 _sessionId = 0;
+    UInt64 _pollerId = 0;
+    Int32 _protocolStackType = HttpProtocolStackType::HTTP;
+    bool _isFromConnect = false;
+    bool _isLinker = false;
+};
+
+class HttpSessionBridge : public ISessionBridge
+{
+public:
+    using SessionCreatedHandler = IDelegate<void, SessionCreatedEvent *>;
+    using SessionDestroyHandler = IDelegate<void, UInt64, Int32>;
+    using RequestHandler = IDelegate<void, UInt64, HttpRequest *>;
+    using ResponseHandler = IDelegate<void, UInt64, HttpResponse *>;
+    using TlsResultHandler = IDelegate<void, UInt64, Int32>;
+    using StackCloseHandler = IDelegate<void, UInt64, Int32>;
+
+    explicit HttpSessionBridge(Int32 mode);
+    ~HttpSessionBridge() override;
+    void Release() override;
+
+    IProtocolStack *GetProtocolStack(LibSession *session) override;
+    void SetTlsContext(HttpTlsContext *tlsContext);
+    void SetMaxBodyBytes(UInt64 maxBodyBytes);
+    bool GetSessionInfo(UInt64 sessionId, HttpSessionInfo &out) const;
+    bool SendMessage(UInt64 sessionId, HttpMessage *message);
+    bool StartTlsClient(UInt64 sessionId, const LibString &host);
+    void CloseSession(UInt64 sessionId, Int64 delayMs = 0);
+    void CloseAllStacks();
+    void ClearHandlers();
+
+    void SetSessionCreatedHandler(SessionCreatedHandler *handler);
+    void SetSessionDestroyHandler(SessionDestroyHandler *handler);
+    void SetRequestHandler(RequestHandler *handler);
+    void SetResponseHandler(ResponseHandler *handler);
+    void SetTlsResultHandler(TlsResultHandler *handler);
+    void SetStackCloseHandler(StackCloseHandler *handler);
+
+protected:
+    void _OnSessionCreated(PollerEvent *&ev) override;
+    void _OnSessionDestroy(PollerEvent *&ev) override;
+    void _OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacket *&packet) override;
+
+private:
+    void _OnStackPacket(LibPacket *packet);
+    void _OnStackTlsResult(UInt64 sessionId, Int32 errCode);
+    void _OnStackClosed(UInt64 sessionId, Int32 errCode);
+    void _DestroyStack(UInt64 sessionId, UInt64 pollerId, Int32 closeReason);
+    HttpProtocolStack *_PopStack(UInt64 sessionId);
+    bool _PostToIo(UInt64 pollerId, IDelegate<void> *action);
+
+private:
+    Int32 _mode;
+    HttpTlsContext *_tlsContext;
+    UInt64 _maxBodyBytes;
+    std::unordered_map<UInt64, HttpSessionInfo> _sessions;
+    std::unordered_map<UInt64, HttpProtocolStack *> _stacks;
+    mutable SpinLock _stackLck;
+
+    SessionCreatedHandler *_sessionCreatedHandler;
+    SessionDestroyHandler *_sessionDestroyHandler;
+    RequestHandler *_requestHandler;
+    ResponseHandler *_responseHandler;
+    TlsResultHandler *_tlsResultHandler;
+    StackCloseHandler *_stackCloseHandler;
+};
+
+KERNEL_END
+
+#endif

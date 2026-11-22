@@ -1,0 +1,99 @@
+/*!
+ * MIT License
+ *
+ * Copyright (c) 2020 ericyonng<120453674@qq.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Date: 2026-11-22
+ * Author: CrystalNet
+ * Description: HTTP/1.1与TLS Session协议栈
+*/
+
+#ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_PROTOCOL_STACK_H__
+#define __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_PROTOCOL_STACK_H__
+
+#pragma once
+
+#include <OptionComp/Http/Impl/HttpParser.h>
+#include <OptionComp/Http/Impl/HttpTlsContext.h>
+#include <OptionComp/Http/HttpRawCoder.h>
+#include <kernel/comp/NetEngine/Protocol/IProtocolStack.h>
+#include <kernel/comp/NetEngine/LibPacket.h>
+#include <kernel/comp/Delegate/IDelegate.h>
+#include <openssl/ssl.h>
+
+KERNEL_BEGIN
+
+class HttpProtocolStack : public IProtocolStack
+{
+public:
+    using RawSendHandler = IDelegate<void, UInt64, UInt64, LibPacket *>;
+    using TlsHandshakeHandler = IDelegate<void, UInt64, Int32>;
+    using PacketHandler = IDelegate<void, LibPacket *>;
+    using CloseHandler = IDelegate<void, UInt64, Int32>;
+
+    HttpProtocolStack(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+    ~HttpProtocolStack() override;
+
+    void Release() override;
+    Int32 ParsingPacket(LibSession *session, LibStream<_Build::TL> &stream, UInt64 &handledBytes, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch) override;
+    Int32 PacketsToBin(LibSession *session, LibPacket *packet, LibStream<_Build::TL> *stream, UInt64 &handledBytes) override;
+    ICoderFactory *GetCoderFactory(Int32 opcode) override;
+    void RegisterCoderFactory(Int32 opcode, ICoderFactory *factory) override;
+
+    Int32 StartTlsClient(const LibString &host);
+    void FinishEof(Int32 closeReason);
+    void SetRawSendHandler(RawSendHandler *handler);
+    void SetTlsHandshakeHandler(TlsHandshakeHandler *handler);
+    void SetPacketHandler(PacketHandler *handler);
+    void SetCloseHandler(CloseHandler *handler);
+    bool IsHandshaked() const;
+
+private:
+    Int32 _DriveHandshake();
+    Int32 _ConsumePlain(const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
+    Int32 _WriteApplicationData(const LibString &data, LibStream<_Build::TL> *stream, UInt64 &handledBytes);
+    void _PushMessage(HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
+    void _FlushWbio(LibStream<_Build::TL> *stream);
+    void _SendRaw(const Byte8 *data, UInt64 len, Int32 opcode);
+    void _NotifyHandshake(Int32 errCode);
+
+private:
+    Int32 _mode;
+    bool _useTls;
+    UInt64 _sessionId;
+    UInt64 _pollerId;
+    HttpTlsContext *_tlsContext;
+    HttpParser _parser;
+    SSL *_ssl;
+    BIO *_rbio;
+    BIO *_wbio;
+    bool _handshakeStarted;
+    bool _handshaked;
+    bool _handshakeNotified;
+    RawSendHandler *_rawSendHandler;
+    TlsHandshakeHandler *_tlsHandshakeHandler;
+    PacketHandler *_packetHandler;
+    CloseHandler *_closeHandler;
+};
+
+KERNEL_END
+
+#endif

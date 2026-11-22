@@ -30,10 +30,9 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/Library/impl/LibraryGlobal.h>
-#include <Comps/Library/impl/LibraryGlobalStorageFactory.h>
 #include <Comps/Library/impl/LibraryGlobalFactory.h>
 #include <protocols/protocols.h>
 #include <Comps/User/User.h>
@@ -43,7 +42,9 @@
 #include <Comps/NickName/nickname.h>
 #include <Comps/Notify/Notify.h>
 #include <Comps/SystemLog/SystemLog.h>
-
+#include <service/common/EventParams.h>
+#include <TestService/Common/Params.h>
+#include <TestService/Common/EventEnums.h>
 SERVICE_BEGIN
 
 
@@ -65,63 +66,62 @@ void LibraryGlobal::Release()
 
 void LibraryGlobal::OnRegisterComps()
 {
-    RegisterComp<LibraryGlobalStorageFactory>();
 }
-
-Int32 LibraryGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
-{
-    auto iter = _idRefLibraryInfo.find(key);
-    if(iter != _idRefLibraryInfo.end())
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("repeated key:%llu"), key);
-        return Status::Failed;
-    }
-
-    auto libraryInfo = CRYSTAL_NEW(LibraryInfo);
-    if(UNLIKELY(!libraryInfo->Decode(db)))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("parse library info fail key:%llu"), key);
-        return Status::ParseFail;
-    }
-
-    const auto &nowTime = KERNEL_NS::LibTime::Now();
-    _idRefLibraryInfo.insert(std::make_pair(key, libraryInfo));
-
-    // 成员信息字典
-    {
-        auto iterMemberDict = _libraryIdRefUserRefMember.insert(std::make_pair(libraryInfo->id(), std::map<UInt64, MemberInfo *>())).first;
-        const Int32 memberCount = static_cast<Int32>(libraryInfo->memberlist_size());
-        for(Int32 idx = 0; idx < memberCount; ++idx)
-        {
-            auto memberInfo = libraryInfo->mutable_memberlist(idx);
-            iterMemberDict->second.insert(std::make_pair(memberInfo->userid(), memberInfo));
-
-            // 订单
-            const Int32 orderCount = memberInfo->borrowlist_size();
-            for(Int32 orderIdx = 0; orderIdx < orderCount; ++orderIdx)
-            {
-                auto orderInfo = memberInfo->mutable_borrowlist(orderIdx);
-                _MakeOrderDict(libraryInfo->id(), orderInfo);
-
-                if(orderInfo->orderstate() == BorrowOrderState_ENUMS_WAIT_USER_RECEIVE)
-                {
-                    const auto &getOverTime = KERNEL_NS::LibTime::FromMilliSeconds(orderInfo->getovertime());
-                    _StartCacelOrderTimer(libraryInfo->id(), orderInfo->orderid(), (getOverTime - nowTime).GetTotalMilliSeconds());
-                }
-            }
-        }
-    }
-
-    // 图书字典
-    const Int32 bookCount = libraryInfo->booklist_size();
-    for(Int32 idx = 0; idx < bookCount; ++idx)
-    {
-        auto bookInfo = libraryInfo->mutable_booklist(idx);
-        _MakeBookDict(libraryInfo->id(), bookInfo);
-    }
-
-    return Status::Success;
-}
+//
+// Int32 LibraryGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
+// {
+//     auto iter = _idRefLibraryInfo.find(key);
+//     if(iter != _idRefLibraryInfo.end())
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("repeated key:%llu"), key);
+//         return Status::Failed;
+//     }
+//
+//     auto libraryInfo = CRYSTAL_NEW(LibraryInfo);
+//     if(UNLIKELY(!libraryInfo->Decode(db)))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("parse library info fail key:%llu"), key);
+//         return Status::ParseFail;
+//     }
+//
+//     const auto &nowTime = KERNEL_NS::LibTime::Now();
+//     _idRefLibraryInfo.insert(std::make_pair(key, libraryInfo));
+//
+//     // 成员信息字典
+//     {
+//         auto iterMemberDict = _libraryIdRefUserRefMember.insert(std::make_pair(libraryInfo->id(), std::map<UInt64, MemberInfo *>())).first;
+//         const Int32 memberCount = static_cast<Int32>(libraryInfo->memberlist_size());
+//         for(Int32 idx = 0; idx < memberCount; ++idx)
+//         {
+//             auto memberInfo = libraryInfo->mutable_memberlist(idx);
+//             iterMemberDict->second.insert(std::make_pair(memberInfo->userid(), memberInfo));
+//
+//             // 订单
+//             const Int32 orderCount = memberInfo->borrowlist_size();
+//             for(Int32 orderIdx = 0; orderIdx < orderCount; ++orderIdx)
+//             {
+//                 auto orderInfo = memberInfo->mutable_borrowlist(orderIdx);
+//                 _MakeOrderDict(libraryInfo->id(), orderInfo);
+//
+//                 if(orderInfo->orderstate() == BorrowOrderState_ENUMS_WAIT_USER_RECEIVE)
+//                 {
+//                     const auto &getOverTime = KERNEL_NS::LibTime::FromMilliSeconds(orderInfo->getovertime());
+//                     _StartCacelOrderTimer(libraryInfo->id(), orderInfo->orderid(), (getOverTime - nowTime).GetTotalMilliSeconds());
+//                 }
+//             }
+//         }
+//     }
+//
+//     // 图书字典
+//     const Int32 bookCount = libraryInfo->booklist_size();
+//     for(Int32 idx = 0; idx < bookCount; ++idx)
+//     {
+//         auto bookInfo = libraryInfo->mutable_booklist(idx);
+//         _MakeBookDict(libraryInfo->id(), bookInfo);
+//     }
+//
+//     return Status::Success;
+// }
 
 Int32 LibraryGlobal::OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
 {
@@ -338,9 +338,7 @@ Int32 LibraryGlobal::CreateBorrowOrder(UInt64 libraryId, const IUser *user, cons
     
     auto newOrderInfo = memberInfo->add_borrowlist();
 
-    auto guidMgr = GetGlobalSys<IGlobalUidMgr>();
-    auto orderId = guidMgr->NewGuid();
-    newOrderInfo->set_orderid(orderId);
+    newOrderInfo->set_orderid(0);
     newOrderInfo->set_createordertime(nowTime.GetMilliTimestamp());
     newOrderInfo->set_orderstate(BorrowOrderState_ENUMS_WAITING_OUT_OF_WAREHOUSE);
 
@@ -364,7 +362,7 @@ Int32 LibraryGlobal::CreateBorrowOrder(UInt64 libraryId, const IUser *user, cons
         // const auto &planGiveBackTime = nowTime + KERNEL_NS::TimeSlice::FromSeconds(24 * 3600 * static_cast<Int64>(item.borrowdays()));
         // newSubOrder->set_plangivebacktime(planGiveBackTime.GetMilliTimestamp());
 
-        newSubOrder->set_suborderid(guidMgr->NewGuid());
+        newSubOrder->set_suborderid(0);
 
         // 扣库存
         const auto oldCount = bookInfo->mutable_variantinfo()->count();
@@ -1624,8 +1622,7 @@ void LibraryGlobal::_OnAddLibraryBookReq(KERNEL_NS::LibPacket *&packet)
             }
 
             auto newBook = libarayInfo->add_booklist();
-            auto guidMgr = GetGlobalSys<IGlobalUidMgr>();
-            newBook->set_id(guidMgr->NewGuid());
+            newBook->set_id(0);
             newBook->set_bookname(req->bookname());
             newBook->set_isbncode(req->isbncode());
 
@@ -2138,9 +2135,8 @@ void LibraryGlobal::_OnManagerScanOrderForUserGettingBooksReq(KERNEL_NS::LibPack
         }
 
         // 4.向用户推送确认码(1分钟有效)
-        auto guidMgr = GetGlobalSys<IGlobalUidMgr>();
         UserGetBooksOrderConfirmNty nty;
-        const auto confirmId = guidMgr->NewGuid();
+        const auto confirmId = 0;
 
         auto iterConfirms = _orderIdRefConfirmCodes.find(orderInfo->orderid());
         if(iterConfirms == _orderIdRefConfirmCodes.end())
@@ -3096,7 +3092,7 @@ KERNEL_NS::LibString LibraryGlobal::_MemberToString(const MemberInfo *memberInfo
 LibraryInfo *LibraryGlobal::_CreateLibrary(IUser *user, const KERNEL_NS::LibString &libraryName, const KERNEL_NS::LibString &address, const KERNEL_NS::LibString &openTime, const KERNEL_NS::LibString &telphoneNumber, UInt64 bindPhone)
 {
     auto newLibrary = new LibraryInfo;
-    const auto id = GetGlobalSys<IGlobalUidMgr>()->NewGuid();
+    const auto id = 0;
     newLibrary->set_id(id);
 
     auto nicknameGlobal = GetGlobalSys<INicknameGlobal>();
@@ -3175,9 +3171,9 @@ void LibraryGlobal::_JoinMember(LibraryInfo *libraryInfo, IUser *user, Int32 rol
     }
 
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::JOIN_LIBRARY_MEMBER);
-    ev->SetParam(Params::USER_ID, user->GetUserId());
-    ev->SetParam(Params::USER_OBJ, user);
-    ev->SetParam(Params::LIBRARY_ID, libraryInfo->id());
+    ev->SetParam(EventParams::USER_ID, user->GetUserId());
+    ev->SetParam(EventParams::USER_OBJ, user);
+    ev->SetParam(EventParams::LIBRARY_ID, libraryInfo->id());
     GetEventMgr()->FireEvent(ev);
     
     MaskNumberKeyModifyDirty(libraryInfo->id());
@@ -3305,7 +3301,7 @@ bool LibraryGlobal::_RemoveMember(LibraryInfo *libraryInfo, UInt64 userId)
 
     // 事件
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::REMOVE_LIBRARY_MEMBER);
-    ev->SetParam(Params::USER_ID, userId);
+    ev->SetParam(EventParams::USER_ID, userId);
     GetEventMgr()->FireEvent(ev);
 
     // 退出图书馆日志【{0}】退出了图书馆, 用户id:{1}

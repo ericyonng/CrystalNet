@@ -29,7 +29,7 @@
 #include <pch.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/UserSys/Login/impl/LoginMgr.h>
 #include <Comps/UserSys/Login/impl/LoginMgrFactory.h>
@@ -66,24 +66,24 @@ Int32 LoginMgr::OnLoaded(const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
 
     return Status::Success;
 }
-
-Int32 LoginMgr::OnSave(KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
-{
-    KERNEL_NS::LibString data;
-    if(UNLIKELY(!_loginInfo->ToJsonString(&data)))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("serialize as json string fail user:%s"), GetUser()->ToString().c_str());
-        return Status::SerializeFail;
-    }
-
-    if(!db.Write(data.data(), static_cast<Int64>(data.size())))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("write to stream fail user:%s"), GetUser()->ToString().c_str());
-        return Status::SerializeFail;
-    }
-
-    return Status::Success;
-}
+//
+// Int32 LoginMgr::OnSave(KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
+// {
+//     KERNEL_NS::LibString data;
+//     if(UNLIKELY(!_loginInfo->ToJsonString(&data)))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("serialize as json string fail user:%s"), GetUser()->ToString().c_str());
+//         return Status::SerializeFail;
+//     }
+//
+//     if(!db.Write(data.data(), static_cast<Int64>(data.size())))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("write to stream fail user:%s"), GetUser()->ToString().c_str());
+//         return Status::SerializeFail;
+//     }
+//
+//     return Status::Success;
+// }
 
 void LoginMgr::OnLogin()
 {
@@ -288,7 +288,7 @@ void LoginMgr::_Update(bool isNty)
 
     // 事件
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::LOGIN_TOKEN_CHANGED);
-    ev->SetParam(Params::USER_OBJ, GetUser());
+    ev->SetParam(EventParams::USER_OBJ, GetUser());
     FireEvent(ev);
 
     MaskDirty();

@@ -30,11 +30,10 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/PassTime/impl/PassTimeGlobal.h>
 #include <Comps/PassTime/impl/PassTimeGlobalFactory.h>
-#include <Comps/PassTime/impl/PassTimeGlobalStorageFactory.h>
 #include <Comps/config/config.h>
 #include <Comps/PassTime/impl/PassTimeGlobalMongoFactory.h>
 #include <OptionComp/storage/MongoDB/MongoDBComp.h>
@@ -69,18 +68,18 @@ void PassTimeGlobal::OnRegisterComps()
     RegisterComp<PassTimeGlobalMongoFactory>();
 }
 
-Int32 PassTimeGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
-{
-    KERNEL_NS::LibString data;
-    const auto len = static_cast<size_t>(db.GetReadableSize());
-    if(!_passTimeData->FromJsonString(db.GetReadBegin(), len))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("parse pass time data fail key:%llu"), key);
-        return Status::ParseFail;
-    }
-
-    return Status::Success;
-}
+// Int32 PassTimeGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
+// {
+//     KERNEL_NS::LibString data;
+//     const auto len = static_cast<size_t>(db.GetReadableSize());
+//     if(!_passTimeData->FromJsonString(db.GetReadBegin(), len))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("parse pass time data fail key:%llu"), key);
+//         return Status::ParseFail;
+//     }
+//
+//     return Status::Success;
+// }
 
 Int32 PassTimeGlobal::OnSave(Int64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
 {

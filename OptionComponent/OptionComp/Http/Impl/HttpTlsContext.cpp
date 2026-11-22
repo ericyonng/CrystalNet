@@ -1,0 +1,123 @@
+/*!
+ * MIT License
+ *
+ * Copyright (c) 2020 ericyonng<120453674@qq.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Date: 2026-11-22
+ * Author: CrystalNet
+ * Description: HTTP OpenSSL上下文实现
+*/
+
+#include <pch.h>
+#include <OptionComp/Http/Impl/HttpTlsContext.h>
+#include <kernel/comp/Utils/SocketUtil.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
+
+KERNEL_BEGIN
+
+HttpTlsContext::HttpTlsContext()
+    :_ctx(NULL)
+    ,_verifyPeer(true)
+{
+}
+
+HttpTlsContext::~HttpTlsContext()
+{
+    if(_ctx)
+        SSL_CTX_free(_ctx);
+    _ctx = NULL;
+}
+
+Int32 HttpTlsContext::InitClient(bool verifyPeer, const LibString &caFile)
+{
+    if(_ctx)
+        return Status::Error;
+    _verifyPeer = verifyPeer;
+    _ctx = SSL_CTX_new(TLS_client_method());
+    if(!_ctx)
+        return Status::Http_TlsFail;
+    SSL_CTX_set_min_proto_version(_ctx, TLS1_2_VERSION);
+    SSL_CTX_set_options(_ctx, SSL_OP_NO_COMPRESSION);
+    if(verifyPeer)
+    {
+        const Int32 ret = caFile.empty()
+            ? SSL_CTX_set_default_verify_paths(_ctx)
+            : SSL_CTX_load_verify_locations(_ctx, caFile.c_str(), NULL);
+        if(ret != 1)
+            return Status::Http_TlsFail;
+        SSL_CTX_set_verify(_ctx, SSL_VERIFY_PEER, NULL);
+    }
+    else
+    {
+        SSL_CTX_set_verify(_ctx, SSL_VERIFY_NONE, NULL);
+    }
+    return Status::Success;
+}
+
+Int32 HttpTlsContext::InitServer(const LibString &certFile, const LibString &keyFile)
+{
+    if(_ctx)
+        return Status::Error;
+    if(certFile.empty() || keyFile.empty())
+        return Status::ParamError;
+    _ctx = SSL_CTX_new(TLS_server_method());
+    if(!_ctx)
+        return Status::Http_TlsFail;
+    SSL_CTX_set_min_proto_version(_ctx, TLS1_2_VERSION);
+    SSL_CTX_set_options(_ctx, SSL_OP_NO_COMPRESSION);
+    if(SSL_CTX_use_certificate_chain_file(_ctx, certFile.c_str()) != 1)
+        return Status::Http_TlsFail;
+    if(SSL_CTX_use_PrivateKey_file(_ctx, keyFile.c_str(), SSL_FILETYPE_PEM) != 1)
+        return Status::Http_TlsFail;
+    if(SSL_CTX_check_private_key(_ctx) != 1)
+        return Status::Http_TlsFail;
+    return Status::Success;
+}
+
+SSL *HttpTlsContext::CreateSsl() const
+{
+    return _ctx ? SSL_new(_ctx) : NULL;
+}
+
+Int32 HttpTlsContext::ConfigureClient(SSL *ssl, const LibString &host) const
+{
+    if(!ssl || host.empty())
+        return Status::ParamError;
+    if(SocketUtil::IsIp(host))
+    {
+        if(_verifyPeer && (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.c_str()) != 1))
+            return Status::Http_TlsFail;
+    }
+    else
+    {
+        if(SSL_set_tlsext_host_name(ssl, host.c_str()) != 1)
+            return Status::Http_TlsFail;
+        if(_verifyPeer && (SSL_set1_host(ssl, host.c_str()) != 1))
+            return Status::Http_TlsFail;
+    }
+    return Status::Success;
+}
+
+bool HttpTlsContext::IsValid() const { return _ctx != NULL; }
+bool HttpTlsContext::IsVerifyPeer() const { return _verifyPeer; }
+
+KERNEL_END

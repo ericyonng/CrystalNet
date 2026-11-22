@@ -28,8 +28,8 @@
 
 #pragma once
 
-#include <service/Client/ServiceCompHeader.h>
-#include <service/Client/Comps/Test/Interface/ITestMgr.h>
+#include <Client/ServiceCompHeader.h>
+#include <Client/Comps/Test/Interface/ITestMgr.h>
 #include <protocols/protocols.h>
 
 #include "TestOptions.h"

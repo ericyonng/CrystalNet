@@ -479,7 +479,7 @@ void Poller::EventLoop()
     {
         KERNEL_NS::LibEvent::DeleteThreadLocal_LibEvent(KERNEL_NS::KernelCastTo<LibEvent>(arg));
     });
-    _eventManager->FireEvent(ev.AsSelf());
+    _eventManager->FireEvent(ev.pop());
     switch (_eventLoopMode)
     {
     case 1:
@@ -895,7 +895,7 @@ void Poller::OnLoopEnd()
     {
         KERNEL_NS::LibEvent::DeleteThreadLocal_LibEvent(KERNEL_NS::KernelCastTo<LibEvent>(arg));
     });
-    _eventManager->FireEvent(ev.AsSelf());
+    _eventManager->FireEvent(ev.pop());
     // worker 线程关闭
     for(auto delg : _onEventWorkerCloseHandler)
         delg->Invoke(this);

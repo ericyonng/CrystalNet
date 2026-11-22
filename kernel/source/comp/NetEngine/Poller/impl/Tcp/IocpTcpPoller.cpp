@@ -308,8 +308,11 @@ bool IocpTcpPoller::PostAddlisten(LibListenInfo *listenInfo)
 
     auto ev = AddListenEvent::New_AddListenEvent();
     ev->_addListenInfoList.push_back(listenInfo);
-    _poller.load(std::memory_order_acquire)->Push(ev);
-    return true;
+    if(LIKELY(_poller.load(std::memory_order_acquire)->Push(ev)))
+        return true;
+
+    LibListenInfo::Delete_LibListenInfo(listenInfo);
+    return false;
 }
 
 void IocpTcpPoller::PostAddlistenList(std::vector<LibListenInfo *> &listenInfoList)
@@ -342,19 +345,23 @@ void IocpTcpPoller::PostAddlistenList(std::vector<LibListenInfo *> &listenInfoLi
     _poller.load(std::memory_order_acquire)->Push(ev);
 }
 
-void IocpTcpPoller::PostConnect(LibConnectInfo *connectInfo)
+bool IocpTcpPoller::PostConnect(LibConnectInfo *connectInfo)
 {
     // 必须指定service id
     if(UNLIKELY((connectInfo->_fromServiceId == 0) && (connectInfo->_bridge == NULL)))
     {
         g_Log->NetError(LOGFMT_OBJ_TAG("connect info must specify a service id connect info:%s"), connectInfo->ToString().c_str());
         LibConnectInfo::Delete_LibConnectInfo(connectInfo);
-        return;
+        return false;
     }
 
     auto ev = AsynConnectEvent::New_AsynConnectEvent();
     ev->_connectInfo = connectInfo;
-    _poller.load(std::memory_order_acquire)->Push(ev);
+    if(LIKELY(_poller.load(std::memory_order_acquire)->Push(ev)))
+        return true;
+
+    LibConnectInfo::Delete_LibConnectInfo(connectInfo);
+    return false;
 }
 
 void IocpTcpPoller::PostCloseSession(UInt64 fromServiceId, KERNEL_NS::ISessionBridge *sessionBridge, UInt64 sessionId, Int64 closeMillisecondTimeDelay, bool forbidRead, bool forbidWrite)
@@ -1861,7 +1868,7 @@ void IocpTcpPoller::_OnConnectFailure(LibConnectInfo *connectInfo, LibConnectPen
         localAddr._port = connectInfo->_localPort;
         localAddr._ipAndPort.AppendFormat("%s:%hu", localAddr._ip.c_str(), localAddr._port);
         auto &targetAddr = res->_targetAddr;
-        targetAddr._ip = connectPending->_currentTargetIp;
+        targetAddr._ip = connectPending ? connectPending->_currentTargetIp : connectInfo->_targetIp._ip;
         targetAddr._port = connectInfo->_targetPort;
         targetAddr._ipAndPort.AppendFormat("%s:%hu", targetAddr._ip.c_str(), targetAddr._port);
         res->_targetConfig = connectInfo->_targetIp;
@@ -1892,7 +1899,7 @@ void IocpTcpPoller::_OnConnectFailure(LibConnectInfo *connectInfo, LibConnectPen
             localAddr._port = connectInfo->_localPort;
             localAddr._ipAndPort.AppendFormat("%s:%hu", localAddr._ip.c_str(), localAddr._port);
             auto &targetAddr = res->_targetAddr;
-            targetAddr._ip = connectPending->_currentTargetIp;
+            targetAddr._ip = connectPending ? connectPending->_currentTargetIp : connectInfo->_targetIp._ip;
             targetAddr._port = connectInfo->_targetPort;
             targetAddr._ipAndPort.AppendFormat("%s:%hu", targetAddr._ip.c_str(), targetAddr._port);
             res->_targetConfig = connectInfo->_targetIp;
@@ -2228,7 +2235,8 @@ Int32 IocpTcpPoller::_CheckConnect(LibConnectPendingInfo *&connectPendingInfo, b
         return Status::BlackWhiteCheckFail;
     }
 
-    bool doBind = !connectInfo->_localIp._ip.empty() || (connectInfo->_localPort != 0);
+    // ConnectEx要求socket在投递前完成bind；未指定本地地址时绑定通配地址和临时端口。
+    const bool doBind = true;
     
     // 连接数限制
     Int32 errCode = Status::Success;

@@ -31,4 +31,4 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/Client/Common/ServiceCommon.h>
+#include <Client/Common/ServiceCommon.h>

@@ -28,8 +28,8 @@
 
 #include <pch.h>
 #include <kernel/kernel.h>
-#include <service/TestService/Comps/DB/impl/MysqlMgrFactory.h>
-#include <service/TestService/Comps/DB/impl/MysqlMgr.h>
+#include <ForTestSuitService/TestService/Comps/DB/impl/MysqlMgrFactory.h>
+#include <ForTestSuitService/TestService/Comps/DB/impl/MysqlMgr.h>
 
 SERVICE_BEGIN
 

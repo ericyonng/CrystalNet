@@ -30,13 +30,13 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/Offline/impl/OfflineGlobal.h>
 #include <Comps/Offline/impl/OfflineGlobalFactory.h>
-#include <Comps/Offline/impl/OfflineGlobalStorageFactory.h>
 #include <protocols/protocols.h>
 #include <Comps/User/User.h>
+#include <TestService/Common/EventEnums.h>
 
 SERVICE_BEGIN
 
@@ -60,46 +60,45 @@ void OfflineGlobal::Release()
 
 void OfflineGlobal::OnRegisterComps()
 {
-    RegisterComp<OfflineGlobalStorageFactory>();
 }
-
-Int32 OfflineGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
-{
-    auto iter = _idRefOfflineData.find(key);
-    if(iter != _idRefOfflineData.end())
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("repeated key:%llu"), key);
-        return Status::Failed;
-    }
-
-    auto offlineData = CRYSTAL_NEW(OfflineData);
-    if(UNLIKELY(!offlineData->Decode(db)))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("parse offline data fail key:%llu"), key);
-        return Status::ParseFail;
-    }
-
-    _MakeDict(key, offlineData);
-    return Status::Success;
-}
-
-Int32 OfflineGlobal::OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const 
-{
-    auto iter = _idRefOfflineData.find(key);
-    if(iter == _idRefOfflineData.end())
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("serialize offline data fail key:%llu not found"), key);
-        return Status::SerializeFail;
-    }
-
-    if(UNLIKELY(!iter->second->Encode(db)))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("serialize fail key:%llu"), key);
-        return Status::SerializeFail;
-    } 
-
-    return Status::Success;
-}
+//
+// Int32 OfflineGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
+// {
+//     auto iter = _idRefOfflineData.find(key);
+//     if(iter != _idRefOfflineData.end())
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("repeated key:%llu"), key);
+//         return Status::Failed;
+//     }
+//
+//     auto offlineData = CRYSTAL_NEW(OfflineData);
+//     if(UNLIKELY(!offlineData->Decode(db)))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("parse offline data fail key:%llu"), key);
+//         return Status::ParseFail;
+//     }
+//
+//     _MakeDict(key, offlineData);
+//     return Status::Success;
+// }
+//
+// Int32 OfflineGlobal::OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const 
+// {
+//     auto iter = _idRefOfflineData.find(key);
+//     if(iter == _idRefOfflineData.end())
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("serialize offline data fail key:%llu not found"), key);
+//         return Status::SerializeFail;
+//     }
+//
+//     if(UNLIKELY(!iter->second->Encode(db)))
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("serialize fail key:%llu"), key);
+//         return Status::SerializeFail;
+//     } 
+//
+//     return Status::Success;
+// }
 
 bool OfflineGlobal::AddOfflineData(Int32 offlineType, UInt64 userId, const KERNEL_NS::LibString &offlineData)
 {
@@ -120,16 +119,15 @@ bool OfflineGlobal::AddOfflineData(Int32 offlineType, UInt64 userId, const KERNE
     newOfflineData->set_offlinedata(offlineData.data(), offlineData.size());
     newOfflineData->set_createtime(KERNEL_NS::LibTime::NowMilliTimestamp());
 
-    const auto id = GetGlobalSys<IGlobalUidMgr>()->NewGuid();
 
-    _MakeDict(id, newOfflineData);
+    _MakeDict(0, newOfflineData);
 
-    MaskNumberKeyAddDirty(id);
+    MaskNumberKeyAddDirty(0);
 
     if(g_Log->IsEnable(KERNEL_NS::LogLevel::Debug))
     {
         g_Log->Debug(LOGFMT_OBJ_TAG("add a new offline id:%llu, offline type:%d, user id:%llu, data size:%llu")
-        , id, offlineType, userId, static_cast<UInt64>(offlineData.size()));
+        , 0, offlineType, userId, static_cast<UInt64>(offlineData.size()));
     }
 
     return true;
@@ -171,7 +169,7 @@ void OfflineGlobal::_UnRegisterEvents()
     
 void OfflineGlobal::_OnAfterUserLoaded(KERNEL_NS::LibEvent *ev)
 {
-    auto user = ev->GetParam(Params::USER_OBJ).AsPtr<IUser>();
+    auto user = ev->GetParam(EventParams::USER_OBJ).AsPtr<IUser>();
     if(UNLIKELY(!user))
     {
         g_Log->Error(LOGFMT_OBJ_TAG("have no user obj please check"));

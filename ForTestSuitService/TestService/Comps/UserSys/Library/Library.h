@@ -30,5 +30,4 @@
 
 #include <Comps/UserSys/Library/interface/ILibraryMgr.h>
 #include <Comps/UserSys/Library/impl/LibraryMgrFactory.h>
-#include <Comps/UserSys/Library/impl/LibraryMgrStorageFactory.h>
 #include <Comps/UserSys/Library/impl/LibraryMgrMongoStorageFactory.h>

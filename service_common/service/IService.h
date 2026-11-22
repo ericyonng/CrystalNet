@@ -183,9 +183,6 @@ public:
     virtual KERNEL_NS::EventManager *GetEventMgr() = 0;
     virtual const KERNEL_NS::EventManager *GetEventMgr() const = 0;
 
-    // 初始化从poller传来的消息处理接口
-    static void InitPollerEventHandler();
-
     // 监控信息
     virtual void OnMonitor(ServiceStatisticsInfo &info);
 

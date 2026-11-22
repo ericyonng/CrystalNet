@@ -277,20 +277,20 @@ void TcpPollerMgr::_CreatePoller(Int32 count, std::vector<TcpPoller *> &pollers)
 
 TcpPollerMgr::TcpPoller *TcpPollerMgr::_SelectLowerLoaderPoller(TcpPollerMgr::PollerClusterType *cluster, const std::set<TcpPollerMgr::TcpPoller *> &excludes)
 {
-    TcpPollerMgr::TcpPoller *finalPoller = (*cluster)[0];
+    if(UNLIKELY(!cluster || cluster->empty()))
+        return NULL;
+
+    TcpPollerMgr::TcpPoller *finalPoller = NULL;
+    UInt64 loaderScore = 0;
     const Int32 clusterCount = static_cast<Int32>(cluster->size());
-    UInt64 loaderScore = finalPoller->CalcLoadScore();
     for(Int32 idx = 0; idx < clusterCount; ++idx)
     {
         auto poller = (*cluster)[idx];
-        if(!poller)
+        if(!poller || (excludes.find(poller) != excludes.end()))
             continue;
 
-        if(excludes.find(poller) != excludes.end())
-            continue;
-
-        UInt64 curLoaderScore = 0;
-        if(poller && (curLoaderScore = poller->CalcLoadScore()) < loaderScore)
+        const UInt64 curLoaderScore = poller->CalcLoadScore();
+        if(!finalPoller || (curLoaderScore < loaderScore))
         {
             finalPoller = poller;
             loaderScore = curLoaderScore;
@@ -333,7 +333,7 @@ void TcpPollerMgr::_Clear()
     ContainerUtil::DelContainer2(_idRefPoller);
 }
 
-void TcpPollerMgr::PostConnect(LibConnectInfo *connectInfo)
+bool TcpPollerMgr::PostConnect(LibConnectInfo *connectInfo)
 {
     std::set<TcpPollerMgr::TcpPoller *> excludes;
     auto poller = _SelectLowerLoaderPoller(&_linker, excludes);
@@ -341,10 +341,10 @@ void TcpPollerMgr::PostConnect(LibConnectInfo *connectInfo)
     {
         g_Log->NetError(LOGFMT_OBJ_TAG("have no linker poller cluster connect info:%s"), connectInfo->ToString().c_str());
         LibConnectInfo::Delete_LibConnectInfo(connectInfo);
-        return;
+        return false;
     }
 
-    poller->PostConnect(connectInfo);
+    return poller->PostConnect(connectInfo);
 }
 
 bool TcpPollerMgr::PostAddlisten(LibListenInfo *listenInfo)

@@ -1,0 +1,61 @@
+/*!
+ * MIT License
+ *
+ * Copyright (c) 2020 ericyonng<120453674@qq.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Date: 2026-11-22
+ * Author: CrystalNet
+ * Description: HTTP OpenSSL上下文封装
+*/
+
+#ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_TLS_CONTEXT_H__
+#define __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_TLS_CONTEXT_H__
+
+#pragma once
+
+#include <OptionComp/Http/HttpDefs.h>
+#include <kernel/comp/LibString.h>
+#include <kernel/common/status.h>
+#include <openssl/ssl.h>
+
+KERNEL_BEGIN
+
+class HttpTlsContext
+{
+public:
+    HttpTlsContext();
+    ~HttpTlsContext();
+
+    Int32 InitClient(bool verifyPeer, const LibString &caFile);
+    Int32 InitServer(const LibString &certFile, const LibString &keyFile);
+    SSL *CreateSsl() const;
+    Int32 ConfigureClient(SSL *ssl, const LibString &host) const;
+    bool IsValid() const;
+    bool IsVerifyPeer() const;
+
+private:
+    SSL_CTX *_ctx;
+    bool _verifyPeer;
+};
+
+KERNEL_END
+
+#endif

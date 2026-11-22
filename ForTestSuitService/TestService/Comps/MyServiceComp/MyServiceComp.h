@@ -28,4 +28,4 @@
 
 #pragma once
 
-#include <service/TestService/Comps/MyServiceComp/impl/MyServiceCompFactory.h>
+#include <TestService/Comps/MyServiceComp/impl/MyServiceCompFactory.h>

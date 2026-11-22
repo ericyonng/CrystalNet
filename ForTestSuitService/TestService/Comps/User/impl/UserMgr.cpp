@@ -29,12 +29,10 @@
 #include <pch.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/User/impl/UserMgr.h>
 #include <Comps/User/impl/UserMgrFactory.h>
-#include <Comps/User/impl/UserMgrStorage.h>
-#include <Comps/User/impl/UserMgrStorageFactory.h>
 #include <Comps/User/impl/User.h>
 #include <service/common/BaseComps/StubHandle/StubHandle.h>
 #include <OptionComp/storage/mysql/mysqlcomp.h>
@@ -49,6 +47,10 @@
 #include "MyTestService.h"
 #include <OptionComp/storage/MongoDB/Interface/IMongodbProxy.h>
 #include <Comps/User/impl/UserMgrMongoStorage.h>
+#include <TestService/Common/EventEnums.h>
+#include <TestService/Common/Params.h>
+
+#include "UserOptions.h"
 
 SERVICE_BEGIN
     UserMgr::UserMgr()
@@ -171,53 +173,53 @@ void UserMgr::OnStartup()
             , user->GetUserId(), user->GetUserBaseInfo()->accountname().c_str());
     });
 }
-
-Int32 UserMgr::OnLoaded(UInt64 key, const std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb)
-{
-    KERNEL_NS::SmartPtr<User, KERNEL_NS::AutoDelMethods::CustomDelete> user = User::NewThreadLocal_User(this);
-    user.SetClosureDelegate([](void *p){
-        auto ptr = reinterpret_cast<User *>(p);
-        ptr->WillClose();
-        ptr->Close();
-        User::DeleteThreadLocal_User(ptr);
-    });
-
-    user->SetUserStatus(UserStatus::USER_INITING);
-    auto err = user->Init();
-    if(err != Status::Success)
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("user init fail err:%d, key:%llu"), err, key);
-        return err;
-    }
-    user->SetUserStatus(UserStatus::USER_INITED);
-
-    user->SetUserStatus(UserStatus::USER_STARTING);
-    err = user->Start();
-    if(err != Status::Success)
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("user start fail err:%d, key:%llu"), err, key);
-        return err;
-    }
-    user->SetUserStatus(UserStatus::USER_STARTED);
-
-    user->SetUserStatus(UserStatus::USER_ONLOADING);
-    err = user->OnLoaded(key, fieldRefdb);
-    if(err != Status::Success)
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("user on loaded fail err:%d, key:%llu"), err, key);
-        return err;
-    }
-    user->SetUserStatus(UserStatus::USER_ONLOADED);
-
-    _AddUser(user.AsSelf());
-    _pendingLoginEventOnStartup.push_back(user->GetUserId());
-
-    if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
-        g_Log->Info(LOGFMT_OBJ_TAG("[user loaded]: %s"), user->ToString().c_str());
-
-    user.pop();
-    return Status::Success;
-}
+//
+// Int32 UserMgr::OnLoaded(UInt64 key, const std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb)
+// {
+//     KERNEL_NS::SmartPtr<User, KERNEL_NS::AutoDelMethods::CustomDelete> user = User::NewThreadLocal_User(this);
+//     user.SetClosureDelegate([](void *p){
+//         auto ptr = reinterpret_cast<User *>(p);
+//         ptr->WillClose();
+//         ptr->Close();
+//         User::DeleteThreadLocal_User(ptr);
+//     });
+//
+//     user->SetUserStatus(UserStatus::USER_INITING);
+//     auto err = user->Init();
+//     if(err != Status::Success)
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("user init fail err:%d, key:%llu"), err, key);
+//         return err;
+//     }
+//     user->SetUserStatus(UserStatus::USER_INITED);
+//
+//     user->SetUserStatus(UserStatus::USER_STARTING);
+//     err = user->Start();
+//     if(err != Status::Success)
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("user start fail err:%d, key:%llu"), err, key);
+//         return err;
+//     }
+//     user->SetUserStatus(UserStatus::USER_STARTED);
+//
+//     user->SetUserStatus(UserStatus::USER_ONLOADING);
+//     err = user->OnLoaded(key, fieldRefdb);
+//     if(err != Status::Success)
+//     {
+//         g_Log->Error(LOGFMT_OBJ_TAG("user on loaded fail err:%d, key:%llu"), err, key);
+//         return err;
+//     }
+//     user->SetUserStatus(UserStatus::USER_ONLOADED);
+//
+//     _AddUser(user.AsSelf());
+//     _pendingLoginEventOnStartup.push_back(user->GetUserId());
+//
+//     if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
+//         g_Log->Info(LOGFMT_OBJ_TAG("[user loaded]: %s"), user->ToString().c_str());
+//
+//     user.pop();
+//     return Status::Success;
+// }
 
 Int32 UserMgr::OnSave(Int64 key, std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb) const
 {
@@ -288,7 +290,7 @@ std::map<KERNEL_NS::LibString, IUser *> &UserMgr::GetAllUsers()
     return _accountNameRefUser;
 }
 
-void UserMgr::MaskNumberKeyAddDirty(UInt64 key)
+void UserMgr::MaskNumberKeyAddDirty(Int64 key)
 {
     auto user = GetUser(key);
     if(UNLIKELY(!user))
@@ -463,112 +465,112 @@ Int32 UserMgr::LoadUser(UInt64 userId
     , KERNEL_NS::IDelegate<void, Int32, PendingUser *, IUser *, KERNEL_NS::SmartPtr<KERNEL_NS::Variant, KERNEL_NS::AutoDelMethods::CustomDelete> &> *cb
     , KERNEL_NS::SmartPtr<KERNEL_NS::Variant, KERNEL_NS::AutoDelMethods::CustomDelete> var)
 {
-    KERNEL_NS::SmartPtr<PendingUser, KERNEL_NS::AutoDelMethods::CustomDelete> newPendingInfo = PendingUser::NewThreadLocal_PendingUser();
-    newPendingInfo.SetClosureDelegate([](void *p){
-        auto ptr = reinterpret_cast<PendingUser *>(p);
-        PendingUser::DeleteThreadLocal_PendingUser(ptr);
-    });
-    newPendingInfo->_cb = cb;
-    newPendingInfo->_var = var;
-
-    // 已经Load过
-    auto existsPendingInfo = _GetPendingByUserId(userId);
-    if(UNLIKELY(existsPendingInfo))
-    {
-        g_Log->Warn(LOGFMT_OBJ_TAG("user pending is already exists, userId:%llu, exists pending:%s, new pending:%s")
-            , userId, existsPendingInfo->ToString().c_str(), newPendingInfo->ToString().c_str());
-
-        return Status::Repeat;
-    }
-
-    // 补全信息
-    newPendingInfo->_byUserId = userId;
-    auto mysqlMgr = GetGlobalSys<IMysqlMgr>();
-    auto dbOid = mysqlMgr->NewDbOperatorId();
-    newPendingInfo->_dbOperatorId = dbOid;
-    auto stubMgr = GetGlobalSys<IStubHandleMgr>();
-    newPendingInfo->_stub = stubMgr->NewStub();
-
-    // 添加到pending字典
-    _AddUserPendingInfo(userId, newPendingInfo);
-
-    // 查询数据
-    auto storageInfo = GetStorageInfo();
-    KERNEL_NS::SelectSqlBuilder *selectBuilder = KERNEL_NS::SelectSqlBuilder::NewThreadLocal_SelectSqlBuilder();
-    auto descriptor = UserBaseInfo::descriptor();
-    const KERNEL_NS::LibString &userIdName = descriptor->FindFieldByNumber(UserBaseInfo::kUserIdFieldNumber)->name();
-    selectBuilder->DB(mysqlMgr->GetCurrentServiceDbName()).From(storageInfo->GetTableName())
-    .Where(KERNEL_NS::LibString().AppendFormat("`%s` = ?", userIdName.c_str()));
-    std::vector<KERNEL_NS::Field *> fields;
-    fields.resize(1);
-    KERNEL_NS::Field *v = KERNEL_NS::Field::Create(storageInfo->GetTableName(), userIdName, MYSQL_TYPE_LONGLONG, 0);
-    v->Write(&userId, static_cast<Int64>(sizeof(userId)));
-    fields[0] = v;
-
-    std::vector<KERNEL_NS::MysqlSqlBuilderInfo *> builders;
-    auto newMysqlBuilder = KERNEL_NS::MysqlSqlBuilderInfo::Create();
-    newMysqlBuilder->_builder = selectBuilder;
-    newMysqlBuilder->_fields = fields;
-    builders.push_back(newMysqlBuilder);
-    auto err = mysqlMgr->NewRequestBy(newPendingInfo->_stub, mysqlMgr->GetCurrentServiceDbName(), dbOid, builders, this, &UserMgr::_OnDbUserLoaded);
-    if(err != Status::Success)
-    {
-        g_Log->Warn(LOGFMT_OBJ_TAG("NewRequestBy fail err:%d, userId:%llu"), err, userId);
-        _RemovePendingInfo(userId);
-        return err;
-    }
+    // KERNEL_NS::SmartPtr<PendingUser, KERNEL_NS::AutoDelMethods::CustomDelete> newPendingInfo = PendingUser::NewThreadLocal_PendingUser();
+    // newPendingInfo.SetClosureDelegate([](void *p){
+    //     auto ptr = reinterpret_cast<PendingUser *>(p);
+    //     PendingUser::DeleteThreadLocal_PendingUser(ptr);
+    // });
+    // newPendingInfo->_cb = cb;
+    // newPendingInfo->_var = var;
+    //
+    // // 已经Load过
+    // auto existsPendingInfo = _GetPendingByUserId(userId);
+    // if(UNLIKELY(existsPendingInfo))
+    // {
+    //     g_Log->Warn(LOGFMT_OBJ_TAG("user pending is already exists, userId:%llu, exists pending:%s, new pending:%s")
+    //         , userId, existsPendingInfo->ToString().c_str(), newPendingInfo->ToString().c_str());
+    //
+    //     return Status::Repeat;
+    // }
+    //
+    // // 补全信息
+    // newPendingInfo->_byUserId = userId;
+    // auto mysqlMgr = GetGlobalSys<IMysqlMgr>();
+    // auto dbOid = mysqlMgr->NewDbOperatorId();
+    // newPendingInfo->_dbOperatorId = dbOid;
+    // auto stubMgr = GetGlobalSys<IStubHandleMgr>();
+    // newPendingInfo->_stub = stubMgr->NewStub();
+    //
+    // // 添加到pending字典
+    // _AddUserPendingInfo(userId, newPendingInfo);
+    //
+    // // 查询数据
+    // auto storageInfo = GetStorageInfo();
+    // KERNEL_NS::SelectSqlBuilder *selectBuilder = KERNEL_NS::SelectSqlBuilder::NewThreadLocal_SelectSqlBuilder();
+    // auto descriptor = UserBaseInfo::descriptor();
+    // const KERNEL_NS::LibString &userIdName = descriptor->FindFieldByNumber(UserBaseInfo::kUserIdFieldNumber)->name();
+    // selectBuilder->DB(mysqlMgr->GetCurrentServiceDbName()).From(storageInfo->GetTableName())
+    // .Where(KERNEL_NS::LibString().AppendFormat("`%s` = ?", userIdName.c_str()));
+    // std::vector<KERNEL_NS::Field *> fields;
+    // fields.resize(1);
+    // KERNEL_NS::Field *v = KERNEL_NS::Field::Create(storageInfo->GetTableName(), userIdName, MYSQL_TYPE_LONGLONG, 0);
+    // v->Write(&userId, static_cast<Int64>(sizeof(userId)));
+    // fields[0] = v;
+    //
+    // std::vector<KERNEL_NS::MysqlSqlBuilderInfo *> builders;
+    // auto newMysqlBuilder = KERNEL_NS::MysqlSqlBuilderInfo::Create();
+    // newMysqlBuilder->_builder = selectBuilder;
+    // newMysqlBuilder->_fields = fields;
+    // builders.push_back(newMysqlBuilder);
+    // auto err = mysqlMgr->NewRequestBy(newPendingInfo->_stub, mysqlMgr->GetCurrentServiceDbName(), dbOid, builders, this, &UserMgr::_OnDbUserLoaded);
+    // if(err != Status::Success)
+    // {
+    //     g_Log->Warn(LOGFMT_OBJ_TAG("NewRequestBy fail err:%d, userId:%llu"), err, userId);
+    //     _RemovePendingInfo(userId);
+    //     return err;
+    // }
 
     return Status::Success;
 }
 
 Int32 UserMgr::LoadUser(const KERNEL_NS::LibString &accountName, KERNEL_NS::SmartPtr<PendingUser, KERNEL_NS::AutoDelMethods::CustomDelete> &pendingUser)
 {
-    // 已经Load过
-    auto pendingInfo = _GetPendingByAccount(accountName);
-    if(UNLIKELY(pendingInfo))
-    {
-        g_Log->Warn(LOGFMT_OBJ_TAG("user pending is already exists, accountName:%s, exists pending:%s, new pending:%s")
-            , accountName.c_str(), pendingInfo->ToString().c_str(), pendingUser->ToString().c_str());
-
-        return Status::Repeat;
-    }
-
-    // 补全信息
-    pendingUser->_byAccountName = accountName;
-    auto mysqlMgr = GetGlobalSys<IMysqlMgr>();
-    auto dbOid = mysqlMgr->NewDbOperatorId();
-    pendingUser->_dbOperatorId = dbOid;
-    auto stubMgr = GetGlobalSys<IStubHandleMgr>();
-    pendingUser->_stub = stubMgr->NewStub();
-
-    // 添加到pending字典
-    _AddUserPendingInfo(accountName, pendingUser);
-
-    // 查询数据
-    auto storageInfo = GetStorageInfo();
-    KERNEL_NS::SelectSqlBuilder *selectBuilder = KERNEL_NS::SelectSqlBuilder::NewThreadLocal_SelectSqlBuilder();
-    auto descriptor = UserBaseInfo::descriptor();
-    const KERNEL_NS::LibString &accountNameName = descriptor->FindFieldByNumber(UserBaseInfo::kAccountNameFieldNumber)->name();
-    selectBuilder->DB(mysqlMgr->GetCurrentServiceDbName()).From(storageInfo->GetTableName())
-    .Where(KERNEL_NS::LibString().AppendFormat("`%s` like ?", accountNameName.c_str()));
-    std::vector<KERNEL_NS::Field *> fields;
-    fields.resize(1);
-    KERNEL_NS::Field *v = KERNEL_NS::Field::Create(storageInfo->GetTableName(), accountNameName, MYSQL_TYPE_STRING, 0);
-    v->Write(accountName.data(), static_cast<Int64>(accountName.size()));
-    fields[0] = v;
-
-    std::vector<KERNEL_NS::MysqlSqlBuilderInfo *> builders;
-    auto newMysqlBuilder = KERNEL_NS::MysqlSqlBuilderInfo::Create();
-    newMysqlBuilder->_builder = selectBuilder;
-    newMysqlBuilder->_fields = fields;
-    builders.push_back(newMysqlBuilder);
-    auto err = mysqlMgr->NewRequestBy(pendingUser->_stub, mysqlMgr->GetCurrentServiceDbName(), dbOid, builders, this, &UserMgr::_OnDbUserLoaded);
-    if(err != Status::Success)
-    {
-        g_Log->Warn(LOGFMT_OBJ_TAG("NewRequestBy fail err:%d, accountName:%s"), err, accountName.c_str());
-        _RemovePendingInfo(accountName);
-        return err;
-    }
+    // // 已经Load过
+    // auto pendingInfo = _GetPendingByAccount(accountName);
+    // if(UNLIKELY(pendingInfo))
+    // {
+    //     g_Log->Warn(LOGFMT_OBJ_TAG("user pending is already exists, accountName:%s, exists pending:%s, new pending:%s")
+    //         , accountName.c_str(), pendingInfo->ToString().c_str(), pendingUser->ToString().c_str());
+    //
+    //     return Status::Repeat;
+    // }
+    //
+    // // 补全信息
+    // pendingUser->_byAccountName = accountName;
+    // auto mysqlMgr = GetGlobalSys<IMysqlMgr>();
+    // auto dbOid = mysqlMgr->NewDbOperatorId();
+    // pendingUser->_dbOperatorId = dbOid;
+    // auto stubMgr = GetGlobalSys<IStubHandleMgr>();
+    // pendingUser->_stub = stubMgr->NewStub();
+    //
+    // // 添加到pending字典
+    // _AddUserPendingInfo(accountName, pendingUser);
+    //
+    // // 查询数据
+    // auto storageInfo = GetStorageInfo();
+    // KERNEL_NS::SelectSqlBuilder *selectBuilder = KERNEL_NS::SelectSqlBuilder::NewThreadLocal_SelectSqlBuilder();
+    // auto descriptor = UserBaseInfo::descriptor();
+    // const KERNEL_NS::LibString &accountNameName = descriptor->FindFieldByNumber(UserBaseInfo::kAccountNameFieldNumber)->name();
+    // selectBuilder->DB(mysqlMgr->GetCurrentServiceDbName()).From(storageInfo->GetTableName())
+    // .Where(KERNEL_NS::LibString().AppendFormat("`%s` like ?", accountNameName.c_str()));
+    // std::vector<KERNEL_NS::Field *> fields;
+    // fields.resize(1);
+    // KERNEL_NS::Field *v = KERNEL_NS::Field::Create(storageInfo->GetTableName(), accountNameName, MYSQL_TYPE_STRING, 0);
+    // v->Write(accountName.data(), static_cast<Int64>(accountName.size()));
+    // fields[0] = v;
+    //
+    // std::vector<KERNEL_NS::MysqlSqlBuilderInfo *> builders;
+    // auto newMysqlBuilder = KERNEL_NS::MysqlSqlBuilderInfo::Create();
+    // newMysqlBuilder->_builder = selectBuilder;
+    // newMysqlBuilder->_fields = fields;
+    // builders.push_back(newMysqlBuilder);
+    // auto err = mysqlMgr->NewRequestBy(pendingUser->_stub, mysqlMgr->GetCurrentServiceDbName(), dbOid, builders, this, &UserMgr::_OnDbUserLoaded);
+    // if(err != Status::Success)
+    // {
+    //     g_Log->Warn(LOGFMT_OBJ_TAG("NewRequestBy fail err:%d, accountName:%s"), err, accountName.c_str());
+    //     _RemovePendingInfo(accountName);
+    //     return err;
+    // }
 
     return Status::Success;
 }
@@ -757,7 +759,7 @@ Int32 UserMgr::AuthRoleLogin(const RoleAuthConfig &config, KERNEL_NS::SmartPtr<P
     if(LIKELY(user))
     {
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_OBJ_CREATED);
-        ev->SetParam(Params::USER_OBJ, user);
+        ev->SetParam(EventParams::USER_OBJ, user);
         GetEventMgr()->FireEvent(ev);
         
         _RemoveFromLru(user);
@@ -812,7 +814,7 @@ Int32 UserMgr::AuthRoleLogin(const RoleAuthConfig &config, KERNEL_NS::SmartPtr<P
     if(pendingUser->_sessionId)
     {
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_LOGIN);
-        ev->SetParam(Params::USER_OBJ, user);
+        ev->SetParam(EventParams::USER_OBJ, user);
         GetEventMgr()->FireEvent(ev);
     }
 
@@ -844,148 +846,150 @@ const RoleAuthConfig *UserMgr::CetAuthRoleConfig(const KERNEL_NS::LibString &acc
 
 bool UserMgr::IsPhoneNumberBinded(const IUser *operateUser, UInt64 phoneNubmer, const std::set<UInt64> &excludeUserIds, bool &hasBindPhone) const
 {
-    hasBindPhone = false;
-    for(auto &iter : _userIdRefUser)
-    {
-        auto user = iter.second;
-        if(excludeUserIds.find(user->GetUserId()) != excludeUserIds.end())
-            continue;
-
-        if(iter.second->GetUserBaseInfo()->bindphone() == phoneNubmer)
-        {
-            hasBindPhone = true;
-            return true;
-        }
-    }
-
-    // 查询用户
-    auto userStorage = GetComp<UserMgrStorage>();
-    auto service = ILogicSys::GetCurrentService();
-    auto mysqlMgr = service->GetComp<IMysqlMgr>();
-    auto descriptor = UserBaseInfo::descriptor();
-    const auto &bindPhnoneName = descriptor->FindFieldByNumber(UserBaseInfo::kBindPhoneFieldNumber)->name();
-    const auto &userIdName = descriptor->FindFieldByNumber(UserBaseInfo::kUserIdFieldNumber)->name();
-    const auto &excludeUserIdsStr = KERNEL_NS::StringUtil::ToString(excludeUserIds, ",");
-
-    KERNEL_NS::SelectSqlBuilder *builder = KERNEL_NS::SelectSqlBuilder::NewThreadLocal_SelectSqlBuilder();
-    builder->DB(mysqlMgr->GetCurrentServiceDbName()).From(userStorage->GetTableName())
-    .Where(KERNEL_NS::LibString().AppendFormat("`%s` = %llu and `%s` NOT IN (%s)"
-    , bindPhnoneName.c_str(), phoneNubmer, userIdName.c_str(), excludeUserIdsStr.c_str()));
-
-    UInt64 stub = 0;
-    Int32 err = Status::Success;
-    Int32 opId = operateUser ? operateUser->GetStorageOperatorId() : mysqlMgr->GetStorageOperatorId();
-    std::vector<KERNEL_NS::MysqlSqlBuilderInfo *> builders;
-    auto newMysqlBuilder = KERNEL_NS::MysqlSqlBuilderInfo::Create();
-    newMysqlBuilder->_builder = builder;
-    builders.push_back(newMysqlBuilder);
-    err = mysqlMgr->NewRequestAndWaitResponseBy2(stub, mysqlMgr->GetCurrentServiceDbName(), opId, builders,
-    [phoneNubmer, &err, &hasBindPhone](KERNEL_NS::MysqlResponse *res){
-        if(res->_errCode != Status::Success)
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(UserMgr, "NewRequestAndWaitResponseBy2 fail db name:%s res seqId:%llu, mysqlError:%u, bind phone:%llu")
-                    , res->_dbName.c_str(), res->_seqId, res->_mysqlErrno, phoneNubmer);
-            err = res->_errCode;
-            return;
-        }
-
-        hasBindPhone = !res->_datas.empty();
-    });
-
-    if(err != Status::Success)
-    {
-        g_Log->Warn(LOGFMT_NON_OBJ_TAG(UserMgr,"NewRequestBy fail err:%d"), err);
-        return false;
-    }
+    // hasBindPhone = false;
+    // for(auto &iter : _userIdRefUser)
+    // {
+    //     auto user = iter.second;
+    //     if(excludeUserIds.find(user->GetUserId()) != excludeUserIds.end())
+    //         continue;
+    //
+    //     if(iter.second->GetUserBaseInfo()->bindphone() == phoneNubmer)
+    //     {
+    //         hasBindPhone = true;
+    //         return true;
+    //     }
+    // }
+    //
+    // // 查询用户
+    // auto userStorage = GetComp<UserMgrStorage>();
+    // auto service = ILogicSys::GetCurrentService();
+    // auto mysqlMgr = service->GetComp<IMysqlMgr>();
+    // auto descriptor = UserBaseInfo::descriptor();
+    // const auto &bindPhnoneName = descriptor->FindFieldByNumber(UserBaseInfo::kBindPhoneFieldNumber)->name();
+    // const auto &userIdName = descriptor->FindFieldByNumber(UserBaseInfo::kUserIdFieldNumber)->name();
+    // const auto &excludeUserIdsStr = KERNEL_NS::StringUtil::ToString(excludeUserIds, ",");
+    //
+    // KERNEL_NS::SelectSqlBuilder *builder = KERNEL_NS::SelectSqlBuilder::NewThreadLocal_SelectSqlBuilder();
+    // builder->DB(mysqlMgr->GetCurrentServiceDbName()).From(userStorage->GetTableName())
+    // .Where(KERNEL_NS::LibString().AppendFormat("`%s` = %llu and `%s` NOT IN (%s)"
+    // , bindPhnoneName.c_str(), phoneNubmer, userIdName.c_str(), excludeUserIdsStr.c_str()));
+    //
+    // UInt64 stub = 0;
+    // Int32 err = Status::Success;
+    // Int32 opId = operateUser ? operateUser->GetStorageOperatorId() : mysqlMgr->GetStorageOperatorId();
+    // std::vector<KERNEL_NS::MysqlSqlBuilderInfo *> builders;
+    // auto newMysqlBuilder = KERNEL_NS::MysqlSqlBuilderInfo::Create();
+    // newMysqlBuilder->_builder = builder;
+    // builders.push_back(newMysqlBuilder);
+    // err = mysqlMgr->NewRequestAndWaitResponseBy2(stub, mysqlMgr->GetCurrentServiceDbName(), opId, builders,
+    // [phoneNubmer, &err, &hasBindPhone](KERNEL_NS::MysqlResponse *res){
+    //     if(res->_errCode != Status::Success)
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(UserMgr, "NewRequestAndWaitResponseBy2 fail db name:%s res seqId:%llu, mysqlError:%u, bind phone:%llu")
+    //                 , res->_dbName.c_str(), res->_seqId, res->_mysqlErrno, phoneNubmer);
+    //         err = res->_errCode;
+    //         return;
+    //     }
+    //
+    //     hasBindPhone = !res->_datas.empty();
+    // });
+    //
+    // if(err != Status::Success)
+    // {
+    //     g_Log->Warn(LOGFMT_NON_OBJ_TAG(UserMgr,"NewRequestBy fail err:%d"), err);
+    //     return false;
+    // }
 
     return true;
 }
 
 bool UserMgr::IsBindedPhone(UInt64 userId) const
 {
-    auto user = GetUser(userId);
-    if(user)
-    {
-        return user->HasBindPhone();
-    }
+    // auto user = GetUser(userId);
+    // if(user)
+    // {
+    //     return user->HasBindPhone();
+    // }
+    //
+    // // 查询用户
+    // auto userStorage = GetComp<UserMgrStorage>();
+    // auto service = ILogicSys::GetCurrentService();
+    // auto mysqlMgr = service->GetComp<IMysqlMgr>();
+    // auto descriptor = UserBaseInfo::descriptor();
+    // const auto &bindPhnoneName = descriptor->FindFieldByNumber(UserBaseInfo::kBindPhoneFieldNumber)->name();
+    // const auto &userIdName = descriptor->FindFieldByNumber(UserBaseInfo::kUserIdFieldNumber)->name();
+    //
+    // KERNEL_NS::SelectSqlBuilder *builder = KERNEL_NS::SelectSqlBuilder::NewThreadLocal_SelectSqlBuilder();
+    // builder->DB(mysqlMgr->GetCurrentServiceDbName()).From(userStorage->GetTableName())
+    // .Where(KERNEL_NS::LibString().AppendFormat("`%s` = ? and `%s` != ?"
+    // , userIdName.c_str(), bindPhnoneName.c_str()));
+    //
+    // std::vector<KERNEL_NS::Field *> fields;
+    // fields.resize(2);
+    // {
+    //     KERNEL_NS::Field *v = KERNEL_NS::Field::Create(userStorage->GetTableName(), userIdName, MYSQL_TYPE_LONGLONG, 0);
+    //     v->Write(&userId, static_cast<Int64>(sizeof(userId)));
+    //     fields[0] = v;
+    // }
+    // {
+    //     KERNEL_NS::Field *v = KERNEL_NS::Field::Create(userStorage->GetTableName(), bindPhnoneName, MYSQL_TYPE_LONGLONG, 0);
+    //     UInt64 value = 0;
+    //     v->Write(&value, static_cast<Int64>(sizeof(value)));
+    //     fields[1] = v;
+    // }
+    //
+    // UInt64 stub = 0;
+    // Int32 err = Status::Success;
+    // Int32 opId = mysqlMgr->GetStorageOperatorId();
+    // std::vector<KERNEL_NS::MysqlSqlBuilderInfo *> builders;
+    // auto newMysqlBuilder = KERNEL_NS::MysqlSqlBuilderInfo::Create();
+    // newMysqlBuilder->_builder = builder;
+    // newMysqlBuilder->_fields = fields;
+    // builders.push_back(newMysqlBuilder);
+    // bool hasBindPhone = false;
+    // err = mysqlMgr->NewRequestAndWaitResponseBy2(stub, mysqlMgr->GetCurrentServiceDbName(), opId, builders,
+    // [&err, &hasBindPhone](KERNEL_NS::MysqlResponse *res){
+    //     if(res->_errCode != Status::Success)
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(UserMgr, "NewRequestAndWaitResponseBy2 fail db name:%s res seqId:%llu, mysqlError:%u")
+    //                 , res->_dbName.c_str(), res->_seqId, res->_mysqlErrno);
+    //         err = res->_errCode;
+    //         return;
+    //     }
+    //
+    //     hasBindPhone = !res->_datas.empty();
+    // });
+    //
+    // if(err != Status::Success)
+    // {
+    //     g_Log->Warn(LOGFMT_OBJ_TAG("NewRequestBy fail err:%d"), err);
+    //     return false;
+    // }
+    //
+    // return hasBindPhone;
 
-    // 查询用户
-    auto userStorage = GetComp<UserMgrStorage>();
-    auto service = ILogicSys::GetCurrentService();
-    auto mysqlMgr = service->GetComp<IMysqlMgr>();
-    auto descriptor = UserBaseInfo::descriptor();
-    const auto &bindPhnoneName = descriptor->FindFieldByNumber(UserBaseInfo::kBindPhoneFieldNumber)->name();
-    const auto &userIdName = descriptor->FindFieldByNumber(UserBaseInfo::kUserIdFieldNumber)->name();
-
-    KERNEL_NS::SelectSqlBuilder *builder = KERNEL_NS::SelectSqlBuilder::NewThreadLocal_SelectSqlBuilder();
-    builder->DB(mysqlMgr->GetCurrentServiceDbName()).From(userStorage->GetTableName())
-    .Where(KERNEL_NS::LibString().AppendFormat("`%s` = ? and `%s` != ?"
-    , userIdName.c_str(), bindPhnoneName.c_str()));
-
-    std::vector<KERNEL_NS::Field *> fields;
-    fields.resize(2);
-    {
-        KERNEL_NS::Field *v = KERNEL_NS::Field::Create(userStorage->GetTableName(), userIdName, MYSQL_TYPE_LONGLONG, 0);
-        v->Write(&userId, static_cast<Int64>(sizeof(userId)));
-        fields[0] = v;
-    }
-    {
-        KERNEL_NS::Field *v = KERNEL_NS::Field::Create(userStorage->GetTableName(), bindPhnoneName, MYSQL_TYPE_LONGLONG, 0);
-        UInt64 value = 0;
-        v->Write(&value, static_cast<Int64>(sizeof(value)));
-        fields[1] = v;
-    }
-
-    UInt64 stub = 0;
-    Int32 err = Status::Success;
-    Int32 opId = mysqlMgr->GetStorageOperatorId();
-    std::vector<KERNEL_NS::MysqlSqlBuilderInfo *> builders;
-    auto newMysqlBuilder = KERNEL_NS::MysqlSqlBuilderInfo::Create();
-    newMysqlBuilder->_builder = builder;
-    newMysqlBuilder->_fields = fields;
-    builders.push_back(newMysqlBuilder);
-    bool hasBindPhone = false;
-    err = mysqlMgr->NewRequestAndWaitResponseBy2(stub, mysqlMgr->GetCurrentServiceDbName(), opId, builders,
-    [&err, &hasBindPhone](KERNEL_NS::MysqlResponse *res){
-        if(res->_errCode != Status::Success)
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(UserMgr, "NewRequestAndWaitResponseBy2 fail db name:%s res seqId:%llu, mysqlError:%u")
-                    , res->_dbName.c_str(), res->_seqId, res->_mysqlErrno);
-            err = res->_errCode;
-            return;
-        }
-
-        hasBindPhone = !res->_datas.empty();
-    });
-
-    if(err != Status::Success)
-    {
-        g_Log->Warn(LOGFMT_OBJ_TAG("NewRequestBy fail err:%d"), err);
-        return false;
-    }
-
-    return hasBindPhone;
+    return false;
 }
 
 void UserMgr::Purge()
 {
-    auto dbMgr = GetGlobalSys<IMysqlMgr>();
-    if(dbMgr)
-        dbMgr->Purge(this);
+    // auto dbMgr = GetGlobalSys<IMysqlMgr>();
+    // if(dbMgr)
+    //     dbMgr->Purge(this);
 }
 
 void UserMgr::PurgeAndWait()
 {
-    auto dbMgr = GetGlobalSys<IMysqlMgr>();
-    if(dbMgr)
-        dbMgr->PurgeAndWaitComplete(this);
+    // auto dbMgr = GetGlobalSys<IMysqlMgr>();
+    // if(dbMgr)
+    //     dbMgr->PurgeAndWaitComplete(this);
 }
 
 void UserMgr::PurgeEndWith(KERNEL_NS::IDelegate<void, Int32> *handler)
 {
-    auto dbMgr = GetGlobalSys<IMysqlMgr>();
-    if(dbMgr)
-        dbMgr->PurgeEndWith(handler);
+    // auto dbMgr = GetGlobalSys<IMysqlMgr>();
+    // if(dbMgr)
+    //     dbMgr->PurgeEndWith(handler);
 }
 
 void UserMgr::RemoveUserBySessionId(UInt64 sessionId)
@@ -1154,7 +1158,7 @@ KERNEL_NS::CoTask<IUser *> UserMgr::CreateUser(const KERNEL_NS::LibString accoun
     }
 
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_OBJ_CREATED);
-    ev->SetParam(Params::USER_OBJ, finalUser);
+    ev->SetParam(EventParams::USER_OBJ, finalUser);
     GetEventMgr()->FireEvent(ev);
         
     _RemoveFromLru(finalUser);
@@ -1215,9 +1219,9 @@ Int32 UserMgr::_OnGlobalSysInit()
 Int32 UserMgr::_OnGlobalSysCompsCreated()
 {
     // 用户不需要起服加载
-    auto storageInfo = GetStorageInfo();
-    if(LIKELY(storageInfo))
-        storageInfo->ClearFlags(StorageFlagType::LOAD_DATA_ON_STARTUP_FLAG);
+    // auto storageInfo = GetStorageInfo();
+    // if(LIKELY(storageInfo))
+    //     storageInfo->ClearFlags(StorageFlagType::LOAD_DATA_ON_STARTUP_FLAG);
         
     return Status::Success;
 }
@@ -1317,514 +1321,514 @@ void UserMgr::_AddToLru(IUser *user)
 
 void UserMgr::_LruPopUser()
 {
-    for(;static_cast<Int32>(_lru.size()) > _lruCapacityLimit;)
-    {
-        auto firstNode = _lru.begin();
-        auto expiredlUser = (*firstNode)->CastTo<User>();
-        _lru.erase(firstNode);
-
-        // 踢掉
-        if(expiredlUser->IsLogined())
-            expiredlUser->Logout(LogoutReason::USER_IDLE);
-
-        auto mysqlMgr = GetGlobalSys<IMysqlMgr>();
-        if(mysqlMgr)
-            mysqlMgr->PurgeAndWaitComplete(this);
-
-        // 即将移除user
-        auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_WILL_REMOVE);
-        ev->SetParam(Params::USER_ID, expiredlUser->GetUserId());
-        GetEventMgr()->FireEvent(ev);
-
-        _RemoveUser(expiredlUser);
-
-        expiredlUser->WillClose();
-        expiredlUser->Close();
-        User::DeleteThreadLocal_User(expiredlUser);
-    }
+    // for(;static_cast<Int32>(_lru.size()) > _lruCapacityLimit;)
+    // {
+    //     auto firstNode = _lru.begin();
+    //     auto expiredlUser = (*firstNode)->CastTo<User>();
+    //     _lru.erase(firstNode);
+    //
+    //     // 踢掉
+    //     if(expiredlUser->IsLogined())
+    //         expiredlUser->Logout(LogoutReason::USER_IDLE);
+    //
+    //     auto mysqlMgr = GetGlobalSys<IMysqlMgr>();
+    //     if(mysqlMgr)
+    //         mysqlMgr->PurgeAndWaitComplete(this);
+    //
+    //     // 即将移除user
+    //     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_WILL_REMOVE);
+    //     ev->SetParam(Params::USER_ID, expiredlUser->GetUserId());
+    //     GetEventMgr()->FireEvent(ev);
+    //
+    //     _RemoveUser(expiredlUser);
+    //
+    //     expiredlUser->WillClose();
+    //     expiredlUser->Close();
+    //     User::DeleteThreadLocal_User(expiredlUser);
+    // }
     
 }
 
 void UserMgr::_OnDbUserLoaded(KERNEL_NS::MysqlResponse *res)
 {
-    if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
-        g_Log->Info(LOGFMT_OBJ_TAG("mysql res:%s"), res->ToString().c_str());
-    const auto &curTime = KERNEL_NS::LibTime::Now(); 
-
-    // 可能之前有load过user导致pengding 一起处理
-    auto pendingUser = _GetPendingByStub(res->_stub);
-    if(!pendingUser)
-    {
-        g_Log->Warn(LOGFMT_OBJ_TAG("pending user is handled before get result stub:%llu, err:%d"), res->_stub, res->_errCode);
-        return;
-    }
-
-    // 判断session是否存在
-    if(GetGlobalSys<ISessionMgr>()->GetSession(pendingUser->_sessionId) == NULL)
-    {
-        g_Log->Warn(LOGFMT_OBJ_TAG("session is disconnected before user loaded session id:%llu, pending user:%s")
-        , pendingUser->_sessionId, pendingUser->ToString().c_str());
-        pendingUser->_sessionId = 0;
-    }
-
-    // 再次确认是否有User
-    IUser *user = NULL;
-    if(pendingUser->_byAccountName.empty())
-    {
-        user = GetUser(pendingUser->_byAccountName);
-    }
-    else
-    {
-        user = GetUser(pendingUser->_byUserId);
-    }
-
-    // user已经被提前load回来
-    if(user)
-    {
-        if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
-            g_Log->Info(LOGFMT_OBJ_TAG("user is already exists user:%s, pendingUser:%s"), user->ToString().c_str(), pendingUser->ToString().c_str());
-        
-        _RemoveFromLru(user);
-        user->UpdateLrtTime();
-        _AddToLru(user);
-
-        Int32 err = Status::Success;
-        if(pendingUser->_sessionId)
-        {
-            // 校验登录
-            auto loginMgr = user->GetComp<ILoginMgr>();
-            err = loginMgr->CheckLogin(pendingUser);
-            if(err != Status::Success)
-            {// 登录失败
-                g_Log->Warn(LOGFMT_OBJ_TAG("check login fail err:%d, pending info:%s, userId:%llu"), err, pendingUser->ToString().c_str(), user->GetUserId());
-                if(LIKELY(pendingUser->_cb))
-                    pendingUser->_cb->Invoke(err, pendingUser, user, pendingUser->_var);
-            }
-            else
-            {
-                // 顶号
-                if(user->IsLogined())
-                    user->Logout(LogoutReason::LOGIN_OTHER_PLACE, pendingUser->_sessionId != user->GetSessionId(), pendingUser->_sessionId);
-
-                user->BindSession(pendingUser->_sessionId);
-                user->OnLogin();
-                user->OnLoginFinish();
-
-                if(LIKELY(pendingUser->_cb))
-                    pendingUser->_cb->Invoke(err, pendingUser, user, pendingUser->_var);
-
-                auto loginInfo = pendingUser->_loginInfo;
-                auto baseInfo = user->GetUserBaseInfo();
-                auto addr = user->GetUserAddr();
-                baseInfo->set_lastlogintime(curTime.GetMilliTimestamp());
-                baseInfo->set_lastloginphoneimei(loginInfo->loginphoneimei());
-                baseInfo->set_lastloginip(addr->_ip.GetRaw());
-                user->MaskDirty();
-            }
-        }
-        else
-        {
-            if(LIKELY(pendingUser->_cb))
-                pendingUser->_cb->Invoke(err, pendingUser, user, pendingUser->_var);
-        }
-
-        if(!pendingUser->_byAccountName.empty())
-        {
-            _RemovePendingInfo(pendingUser->_byAccountName);
-        }
-        else
-        {
-            _RemovePendingInfo(pendingUser->_byUserId);
-        }
-
-        // 处理其他回调
-        {
-            auto pendingByAccount = _GetPendingByAccount(user->GetUserBaseInfo()->accountname());
-            if(UNLIKELY(pendingByAccount))
-            {
-                if(pendingByAccount->_cb)
-                    pendingByAccount->_cb->Invoke(Status::Success, pendingByAccount, user, pendingByAccount->_var);
-            
-                _RemovePendingInfo(user->GetUserBaseInfo()->accountname());
-            }
-        }
-        {
-            auto pendingByAccount = _GetPendingByUserId(user->GetUserId());
-            if(UNLIKELY(pendingByAccount))
-            {
-                if(pendingByAccount->_cb)
-                    pendingByAccount->_cb->Invoke(Status::Success, pendingByAccount, user, pendingByAccount->_var);
-            
-                _RemovePendingInfo(user->GetUserId());
-            }
-        }
-
-        return;
-    }
-
-    // load失败
-    if(res->_errCode != Status::Success)
-    {
-        g_Log->Warn(LOGFMT_OBJ_TAG("load user fail pendingUser:%s"), pendingUser->ToString().c_str());
-        if(LIKELY(pendingUser->_cb))
-        {
-            pendingUser->_cb->Invoke(res->_errCode, pendingUser, NULL, pendingUser->_var);
-        }
-
-        if(!pendingUser->_byAccountName.empty())
-        {
-            _RemovePendingInfo(pendingUser->_byAccountName);
-        }
-        else
-        {
-            _RemovePendingInfo(pendingUser->_byUserId);
-        }
-
-        return;
-    }
-
-    // 没有user, 判断是否是注册
-    Int32 err = Status::Success;
-    bool isAlreadyExists = false;
-    do
-    {
-        if(res->_datas.empty())
-        {
-            // 是否有登录信息
-            if(!pendingUser->_loginInfo)
-            {
-                g_Log->Warn(LOGFMT_OBJ_TAG("user is not created before pending info:%s"), pendingUser->ToString().c_str());
-                err = Status::UserNotCreatedBefore;
-                break;
-            }
-
-            // 不是注册则返回错误
-            if(pendingUser->_loginInfo->loginmode() != LoginMode::REGISTER)
-            {
-                g_Log->Warn(LOGFMT_OBJ_TAG("user is not created before pending info:%s"), pendingUser->ToString().c_str());
-                err = Status::UserNotCreatedBefore;
-                break;
-            }
-
-            // 没有注册信息报错
-            if(!pendingUser->_loginInfo->has_userregisterinfo())
-            {
-                g_Log->Warn(LOGFMT_OBJ_TAG("user have no register info pending info:%s"), pendingUser->ToString().c_str());
-                err = Status::HaveNoRegisterInfo;
-                break;
-            }
-
-            // 有昵称就urldecode
-            // if(!pendingUser->_loginInfo->userregisterinfo().nickname().empty())
-            // {
-            //     KERNEL_NS::LibString decodedName;
-            //     if(!KERNEL_NS::UrlCoder::Decode(pendingUser->_loginInfo->userregisterinfo().nickname(), decodedName))
-            //     {
-            //         g_Log->Warn(LOGFMT_OBJ_TAG("urldecoded fail login info:%s, pending user:%s"), pendingUser->_loginInfo->ToJsonString().c_str(), pendingUser->ToString().c_str());
-            //         err = Status::InvalidNickname;
-            //         break;
-            //     }
-            //     pendingUser->_loginInfo->mutable_userregisterinfo()->set_nickname(decodedName.GetRaw());
-            // }
-
-            // 校验注册信息
-            err = _CheckRegisterInfo(*(pendingUser->_loginInfo));
-            if(err != Status::Success)
-            {
-                g_Log->Warn(LOGFMT_OBJ_TAG("check regiseter info fail err:%d pending info:%s"), err, pendingUser->ToString().c_str());
-                break;
-            }
-
-            // 自动生成昵称
-            auto nicknameGlobal = GetGlobalSys<INicknameGlobal>();
-            if(pendingUser->_loginInfo->userregisterinfo().nickname().empty())
-            {
-                KERNEL_NS::LibString nickname;
-                nicknameGlobal->GenRandNickname(nickname);
-                pendingUser->_loginInfo->mutable_userregisterinfo()->set_nickname(nickname.GetRaw());
-            }
-            else
-            {
-                nicknameGlobal->AddUsedNickname(pendingUser->_loginInfo->userregisterinfo().nickname());
-            }
-            
-            // 是注册则创建user账号
-            KERNEL_NS::SmartPtr<User, KERNEL_NS::AutoDelMethods::CustomDelete> u = User::NewThreadLocal_User(this);
-            u.SetClosureDelegate([](void *p)
-            {
-                auto ptr = reinterpret_cast<User *>(p);
-
-                ptr->WillClose();
-                ptr->Close();
-
-                User::DeleteThreadLocal_User(ptr);
-            });
-
-            u->SetStorageOperatorId(pendingUser->_dbOperatorId);
-
-            // TODO:全球唯一id
-            auto &registerInfo = pendingUser->_loginInfo->userregisterinfo();
-            auto baseInfo = u->GetUserBaseInfo();
-            baseInfo->set_accountname(registerInfo.accountname());
-            baseInfo->set_nickname(registerInfo.nickname());
-            _BuildPwd(baseInfo, registerInfo.pwd());
-            baseInfo->set_createtime(curTime.GetMilliTimestamp());
-            baseInfo->set_createphoneimei(registerInfo.createphoneimei());
-
-            auto globalUidMgr = GetService()->GetComp<IGlobalUidMgr>();
-            baseInfo->set_userid(globalUidMgr->NewGuid());
-
-            // token = 收集imei + ip + userId
-            // baseInfo->set_logintoken()
-
-            // TODO:
-            // baseInfo->set_userid();
-            // baseInfo->set_lastloginip()
-            // baseInfo->set_createip()
-
-            u->SetUserStatus(UserStatus::USER_INITING);
-            err = u->Init();
-            if(err != Status::Success)
-            {
-                g_Log->Warn(LOGFMT_OBJ_TAG("user init fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
-                break;
-            }
-            u->SetUserStatus(UserStatus::USER_INITED);
-
-            u->SetUserStatus(UserStatus::USER_STARTING);
-            err = u->Start();
-            if(err != Status::Success)
-            {
-                g_Log->Warn(LOGFMT_OBJ_TAG("user init fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
-                break;
-            }
-            u->SetUserStatus(UserStatus::USER_STARTED);
-
-            _AddUser(u.AsSelf());
-            user = u.pop();
-            MaskNumberKeyAddDirty(user->GetUserId());
-
-            user->SetUserStatus(UserStatus::USER_ONLOADING);
-            auto dbMgr = GetGlobalSys<IMysqlMgr>();
-            if(dbMgr)
-                dbMgr->PurgeAndWaitComplete(this);
-
-            user->SetUserStatus(UserStatus::USER_ONLOADED);
-        }
-        else
-        {
-            isAlreadyExists = true;
-            KERNEL_NS::SmartPtr<User, KERNEL_NS::AutoDelMethods::CustomDelete> u = User::NewThreadLocal_User(this);
-            u.SetClosureDelegate([](void *p)
-            {
-                auto ptr = reinterpret_cast<User *>(p);
-
-                ptr->WillClose();
-                ptr->Close();
-
-                User::DeleteThreadLocal_User(ptr);
-            });
-
-            u->SetStorageOperatorId(pendingUser->_dbOperatorId);
-
-            u->SetUserStatus(UserStatus::USER_INITING);
-            err = u->Init();
-            if(err != Status::Success)
-            {
-                g_Log->Warn(LOGFMT_OBJ_TAG("user init fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
-                break;
-            }
-            u->SetUserStatus(UserStatus::USER_INITED);
-
-            u->SetUserStatus(UserStatus::USER_STARTING);
-            err = u->Start();
-            if(err != Status::Success)
-            {
-                g_Log->Warn(LOGFMT_OBJ_TAG("user init fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
-                break;
-            }
-            u->SetUserStatus(UserStatus::USER_STARTED);
-
-            auto &record = res->_datas[0];
-            auto userId = record->GetPrimaryKey()->GetUInt64();
-
-            u->SetUserStatus(UserStatus::USER_ONLOADING);
-            err =  u->OnLoaded(userId, record->GetFieldDatas());
-            if(err != Status::Success)
-            {
-                g_Log->Warn(LOGFMT_OBJ_TAG("user onloaded fail err:%d, pending info:%s, userId:%llu"), err, pendingUser->ToString().c_str(), userId);
-                break;
-            }
-            u->SetUserStatus(UserStatus::USER_ONLOADED);
-
-            _AddUser(u.AsSelf());
-            user = u.pop();
-
-            if(pendingUser->_sessionId)
-            {
-                // 校验登录
-                auto loginMgr = user->GetComp<ILoginMgr>();
-                err = loginMgr->CheckLogin(pendingUser);
-                if(err != Status::Success)
-                {
-                    g_Log->Warn(LOGFMT_OBJ_TAG("check login fail err:%d, pending info:%s, userId:%llu"), err, pendingUser->ToString().c_str(), userId);
-                    break;
-                }
-            }
-
-            // token = 收集imei + ip + userId
-            // baseInfo->set_logintoken()
-
-            // TODO:
-            // baseInfo->set_userid();
-            // baseInfo->set_lastloginip()
-            // baseInfo->set_createip()
-
-        }
-    } while (false);
-
-    if(LIKELY(user))
-    {
-        auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_OBJ_CREATED);
-        ev->SetParam(Params::USER_OBJ, user);
-        GetEventMgr()->FireEvent(ev);
-        
-        _RemoveFromLru(user);
-        user->UpdateLrtTime();
-        _AddToLru(user);
-    }
-
-    if(err != Status::Success)
-    {
-        g_Log->Warn(LOGFMT_OBJ_TAG("user fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
-
-        if(LIKELY(pendingUser->_cb))
-        {
-            pendingUser->_cb->Invoke(err, pendingUser, NULL, pendingUser->_var);
-        }
-
-        if(!pendingUser->_byAccountName.empty())
-        {
-            _RemovePendingInfo(pendingUser->_byAccountName);
-        }
-        else
-        {
-            _RemovePendingInfo(pendingUser->_byUserId);
-        }
-
-        return;
-    }
-
-    if(pendingUser->_sessionId)
-        user->BindSession(pendingUser->_sessionId);
-
-    // 创建user
-    if((!isAlreadyExists) && pendingUser->_loginInfo && (pendingUser->_loginInfo->loginmode() == LoginMode::REGISTER))
-    {
-        user->OnUserCreated();
-    }
-
-    // 创建对象时调用
-    user->OnUserObjCreated();
-
-    // 登录
-    if(pendingUser->_sessionId)
-    {
-        user->OnLogin();
-        user->OnLoginFinish();
-
-        // 处理回调
-        if(LIKELY(pendingUser->_cb))
-        {
-            if(isAlreadyExists && pendingUser->_loginInfo->loginmode() == LoginMode::REGISTER)
-            {
-                pendingUser->_cb->Invoke(Status::UserAllReadyExistsCantRegisterAgain, pendingUser, user, pendingUser->_var);
-            }
-            else
-            {
-                pendingUser->_cb->Invoke(Status::Success, pendingUser, user, pendingUser->_var);
-            }
-        }
-    }
-
-    auto baseInfo = user->GetUserBaseInfo();
-
-    // 最后登录信息
-    if(pendingUser->_sessionId)
-    {
-        auto loginInfo = pendingUser->_loginInfo;
-        auto addr = user->GetUserAddr();
-        baseInfo->set_lastlogintime(curTime.GetMilliTimestamp());
-        baseInfo->set_lastloginphoneimei(loginInfo->loginphoneimei());
-        baseInfo->set_lastloginip(addr->_ip.GetRaw());
-    }
-    
-    user->MaskDirty();
-
-    // 注册事件
-    if((!isAlreadyExists) && pendingUser->_loginInfo && (pendingUser->_loginInfo->loginmode() == LoginMode::REGISTER))
-    {
-        auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_CREATED);
-        ev->SetParam(Params::USER_OBJ, user);
-        GetEventMgr()->FireEvent(ev);
-    }
-
-    // 登录事件
-    if(pendingUser->_sessionId)
-    {
-        auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_LOGIN);
-        ev->SetParam(Params::USER_OBJ, user);
-        GetEventMgr()->FireEvent(ev);
-    }
-    else
-    {
-        // 处理回调
-        if(LIKELY(pendingUser->_cb))
-        {
-            if(isAlreadyExists && pendingUser->_loginInfo && (pendingUser->_loginInfo->loginmode() == LoginMode::REGISTER))
-            {
-                pendingUser->_cb->Invoke(Status::UserAllReadyExistsCantRegisterAgain, pendingUser, user, pendingUser->_var);
-            }
-            else
-            {
-                pendingUser->_cb->Invoke(Status::Success, pendingUser, user, pendingUser->_var);
-            }
-        }
-    }
-
-    if(!pendingUser->_byAccountName.empty())
-    {
-        _RemovePendingInfo(pendingUser->_byAccountName);
-    }
-    else
-    {
-        _RemovePendingInfo(pendingUser->_byUserId);
-    }
-
-    // 处理其他回调
-    {
-        auto pendingByAccount = _GetPendingByAccount(user->GetUserBaseInfo()->accountname());
-        if(UNLIKELY(pendingByAccount))
-        {
-            if(pendingByAccount->_cb)
-                pendingByAccount->_cb->Invoke(Status::Success, pendingByAccount, user, pendingByAccount->_var);
-        
-            _RemovePendingInfo(user->GetUserBaseInfo()->accountname());
-        }
-    }
-    {
-        auto pendingByAccount = _GetPendingByUserId(user->GetUserId());
-        if(UNLIKELY(pendingByAccount))
-        {
-            if(pendingByAccount->_cb)
-                pendingByAccount->_cb->Invoke(Status::Success, pendingByAccount, user, pendingByAccount->_var);
-        
-            _RemovePendingInfo(user->GetUserId());
-        }
-    }
-
-    // lru操作
-    _LruPopUser();
+    // if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
+    //     g_Log->Info(LOGFMT_OBJ_TAG("mysql res:%s"), res->ToString().c_str());
+    // const auto &curTime = KERNEL_NS::LibTime::Now(); 
+    //
+    // // 可能之前有load过user导致pengding 一起处理
+    // auto pendingUser = _GetPendingByStub(res->_stub);
+    // if(!pendingUser)
+    // {
+    //     g_Log->Warn(LOGFMT_OBJ_TAG("pending user is handled before get result stub:%llu, err:%d"), res->_stub, res->_errCode);
+    //     return;
+    // }
+    //
+    // // 判断session是否存在
+    // if(GetGlobalSys<ISessionMgr>()->GetSession(pendingUser->_sessionId) == NULL)
+    // {
+    //     g_Log->Warn(LOGFMT_OBJ_TAG("session is disconnected before user loaded session id:%llu, pending user:%s")
+    //     , pendingUser->_sessionId, pendingUser->ToString().c_str());
+    //     pendingUser->_sessionId = 0;
+    // }
+    //
+    // // 再次确认是否有User
+    // IUser *user = NULL;
+    // if(pendingUser->_byAccountName.empty())
+    // {
+    //     user = GetUser(pendingUser->_byAccountName);
+    // }
+    // else
+    // {
+    //     user = GetUser(pendingUser->_byUserId);
+    // }
+    //
+    // // user已经被提前load回来
+    // if(user)
+    // {
+    //     if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
+    //         g_Log->Info(LOGFMT_OBJ_TAG("user is already exists user:%s, pendingUser:%s"), user->ToString().c_str(), pendingUser->ToString().c_str());
+    //     
+    //     _RemoveFromLru(user);
+    //     user->UpdateLrtTime();
+    //     _AddToLru(user);
+    //
+    //     Int32 err = Status::Success;
+    //     if(pendingUser->_sessionId)
+    //     {
+    //         // 校验登录
+    //         auto loginMgr = user->GetComp<ILoginMgr>();
+    //         err = loginMgr->CheckLogin(pendingUser);
+    //         if(err != Status::Success)
+    //         {// 登录失败
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("check login fail err:%d, pending info:%s, userId:%llu"), err, pendingUser->ToString().c_str(), user->GetUserId());
+    //             if(LIKELY(pendingUser->_cb))
+    //                 pendingUser->_cb->Invoke(err, pendingUser, user, pendingUser->_var);
+    //         }
+    //         else
+    //         {
+    //             // 顶号
+    //             if(user->IsLogined())
+    //                 user->Logout(LogoutReason::LOGIN_OTHER_PLACE, pendingUser->_sessionId != user->GetSessionId(), pendingUser->_sessionId);
+    //
+    //             user->BindSession(pendingUser->_sessionId);
+    //             user->OnLogin();
+    //             user->OnLoginFinish();
+    //
+    //             if(LIKELY(pendingUser->_cb))
+    //                 pendingUser->_cb->Invoke(err, pendingUser, user, pendingUser->_var);
+    //
+    //             auto loginInfo = pendingUser->_loginInfo;
+    //             auto baseInfo = user->GetUserBaseInfo();
+    //             auto addr = user->GetUserAddr();
+    //             baseInfo->set_lastlogintime(curTime.GetMilliTimestamp());
+    //             baseInfo->set_lastloginphoneimei(loginInfo->loginphoneimei());
+    //             baseInfo->set_lastloginip(addr->_ip.GetRaw());
+    //             user->MaskDirty();
+    //         }
+    //     }
+    //     else
+    //     {
+    //         if(LIKELY(pendingUser->_cb))
+    //             pendingUser->_cb->Invoke(err, pendingUser, user, pendingUser->_var);
+    //     }
+    //
+    //     if(!pendingUser->_byAccountName.empty())
+    //     {
+    //         _RemovePendingInfo(pendingUser->_byAccountName);
+    //     }
+    //     else
+    //     {
+    //         _RemovePendingInfo(pendingUser->_byUserId);
+    //     }
+    //
+    //     // 处理其他回调
+    //     {
+    //         auto pendingByAccount = _GetPendingByAccount(user->GetUserBaseInfo()->accountname());
+    //         if(UNLIKELY(pendingByAccount))
+    //         {
+    //             if(pendingByAccount->_cb)
+    //                 pendingByAccount->_cb->Invoke(Status::Success, pendingByAccount, user, pendingByAccount->_var);
+    //         
+    //             _RemovePendingInfo(user->GetUserBaseInfo()->accountname());
+    //         }
+    //     }
+    //     {
+    //         auto pendingByAccount = _GetPendingByUserId(user->GetUserId());
+    //         if(UNLIKELY(pendingByAccount))
+    //         {
+    //             if(pendingByAccount->_cb)
+    //                 pendingByAccount->_cb->Invoke(Status::Success, pendingByAccount, user, pendingByAccount->_var);
+    //         
+    //             _RemovePendingInfo(user->GetUserId());
+    //         }
+    //     }
+    //
+    //     return;
+    // }
+    //
+    // // load失败
+    // if(res->_errCode != Status::Success)
+    // {
+    //     g_Log->Warn(LOGFMT_OBJ_TAG("load user fail pendingUser:%s"), pendingUser->ToString().c_str());
+    //     if(LIKELY(pendingUser->_cb))
+    //     {
+    //         pendingUser->_cb->Invoke(res->_errCode, pendingUser, NULL, pendingUser->_var);
+    //     }
+    //
+    //     if(!pendingUser->_byAccountName.empty())
+    //     {
+    //         _RemovePendingInfo(pendingUser->_byAccountName);
+    //     }
+    //     else
+    //     {
+    //         _RemovePendingInfo(pendingUser->_byUserId);
+    //     }
+    //
+    //     return;
+    // }
+    //
+    // // 没有user, 判断是否是注册
+    // Int32 err = Status::Success;
+    // bool isAlreadyExists = false;
+    // do
+    // {
+    //     if(res->_datas.empty())
+    //     {
+    //         // 是否有登录信息
+    //         if(!pendingUser->_loginInfo)
+    //         {
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("user is not created before pending info:%s"), pendingUser->ToString().c_str());
+    //             err = Status::UserNotCreatedBefore;
+    //             break;
+    //         }
+    //
+    //         // 不是注册则返回错误
+    //         if(pendingUser->_loginInfo->loginmode() != LoginMode::REGISTER)
+    //         {
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("user is not created before pending info:%s"), pendingUser->ToString().c_str());
+    //             err = Status::UserNotCreatedBefore;
+    //             break;
+    //         }
+    //
+    //         // 没有注册信息报错
+    //         if(!pendingUser->_loginInfo->has_userregisterinfo())
+    //         {
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("user have no register info pending info:%s"), pendingUser->ToString().c_str());
+    //             err = Status::HaveNoRegisterInfo;
+    //             break;
+    //         }
+    //
+    //         // 有昵称就urldecode
+    //         // if(!pendingUser->_loginInfo->userregisterinfo().nickname().empty())
+    //         // {
+    //         //     KERNEL_NS::LibString decodedName;
+    //         //     if(!KERNEL_NS::UrlCoder::Decode(pendingUser->_loginInfo->userregisterinfo().nickname(), decodedName))
+    //         //     {
+    //         //         g_Log->Warn(LOGFMT_OBJ_TAG("urldecoded fail login info:%s, pending user:%s"), pendingUser->_loginInfo->ToJsonString().c_str(), pendingUser->ToString().c_str());
+    //         //         err = Status::InvalidNickname;
+    //         //         break;
+    //         //     }
+    //         //     pendingUser->_loginInfo->mutable_userregisterinfo()->set_nickname(decodedName.GetRaw());
+    //         // }
+    //
+    //         // 校验注册信息
+    //         err = _CheckRegisterInfo(*(pendingUser->_loginInfo));
+    //         if(err != Status::Success)
+    //         {
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("check regiseter info fail err:%d pending info:%s"), err, pendingUser->ToString().c_str());
+    //             break;
+    //         }
+    //
+    //         // 自动生成昵称
+    //         auto nicknameGlobal = GetGlobalSys<INicknameGlobal>();
+    //         if(pendingUser->_loginInfo->userregisterinfo().nickname().empty())
+    //         {
+    //             KERNEL_NS::LibString nickname;
+    //             nicknameGlobal->GenRandNickname(nickname);
+    //             pendingUser->_loginInfo->mutable_userregisterinfo()->set_nickname(nickname.GetRaw());
+    //         }
+    //         else
+    //         {
+    //             nicknameGlobal->AddUsedNickname(pendingUser->_loginInfo->userregisterinfo().nickname());
+    //         }
+    //         
+    //         // 是注册则创建user账号
+    //         KERNEL_NS::SmartPtr<User, KERNEL_NS::AutoDelMethods::CustomDelete> u = User::NewThreadLocal_User(this);
+    //         u.SetClosureDelegate([](void *p)
+    //         {
+    //             auto ptr = reinterpret_cast<User *>(p);
+    //
+    //             ptr->WillClose();
+    //             ptr->Close();
+    //
+    //             User::DeleteThreadLocal_User(ptr);
+    //         });
+    //
+    //         u->SetStorageOperatorId(pendingUser->_dbOperatorId);
+    //
+    //         // TODO:全球唯一id
+    //         auto &registerInfo = pendingUser->_loginInfo->userregisterinfo();
+    //         auto baseInfo = u->GetUserBaseInfo();
+    //         baseInfo->set_accountname(registerInfo.accountname());
+    //         baseInfo->set_nickname(registerInfo.nickname());
+    //         _BuildPwd(baseInfo, registerInfo.pwd());
+    //         baseInfo->set_createtime(curTime.GetMilliTimestamp());
+    //         baseInfo->set_createphoneimei(registerInfo.createphoneimei());
+    //
+    //         auto globalUidMgr = GetService()->GetComp<IGlobalUidMgr>();
+    //         baseInfo->set_userid(globalUidMgr->NewGuid());
+    //
+    //         // token = 收集imei + ip + userId
+    //         // baseInfo->set_logintoken()
+    //
+    //         // TODO:
+    //         // baseInfo->set_userid();
+    //         // baseInfo->set_lastloginip()
+    //         // baseInfo->set_createip()
+    //
+    //         u->SetUserStatus(UserStatus::USER_INITING);
+    //         err = u->Init();
+    //         if(err != Status::Success)
+    //         {
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("user init fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
+    //             break;
+    //         }
+    //         u->SetUserStatus(UserStatus::USER_INITED);
+    //
+    //         u->SetUserStatus(UserStatus::USER_STARTING);
+    //         err = u->Start();
+    //         if(err != Status::Success)
+    //         {
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("user init fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
+    //             break;
+    //         }
+    //         u->SetUserStatus(UserStatus::USER_STARTED);
+    //
+    //         _AddUser(u.AsSelf());
+    //         user = u.pop();
+    //         MaskNumberKeyAddDirty(user->GetUserId());
+    //
+    //         user->SetUserStatus(UserStatus::USER_ONLOADING);
+    //         auto dbMgr = GetGlobalSys<IMysqlMgr>();
+    //         if(dbMgr)
+    //             dbMgr->PurgeAndWaitComplete(this);
+    //
+    //         user->SetUserStatus(UserStatus::USER_ONLOADED);
+    //     }
+    //     else
+    //     {
+    //         isAlreadyExists = true;
+    //         KERNEL_NS::SmartPtr<User, KERNEL_NS::AutoDelMethods::CustomDelete> u = User::NewThreadLocal_User(this);
+    //         u.SetClosureDelegate([](void *p)
+    //         {
+    //             auto ptr = reinterpret_cast<User *>(p);
+    //
+    //             ptr->WillClose();
+    //             ptr->Close();
+    //
+    //             User::DeleteThreadLocal_User(ptr);
+    //         });
+    //
+    //         u->SetStorageOperatorId(pendingUser->_dbOperatorId);
+    //
+    //         u->SetUserStatus(UserStatus::USER_INITING);
+    //         err = u->Init();
+    //         if(err != Status::Success)
+    //         {
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("user init fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
+    //             break;
+    //         }
+    //         u->SetUserStatus(UserStatus::USER_INITED);
+    //
+    //         u->SetUserStatus(UserStatus::USER_STARTING);
+    //         err = u->Start();
+    //         if(err != Status::Success)
+    //         {
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("user init fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
+    //             break;
+    //         }
+    //         u->SetUserStatus(UserStatus::USER_STARTED);
+    //
+    //         auto &record = res->_datas[0];
+    //         auto userId = record->GetPrimaryKey()->GetUInt64();
+    //
+    //         u->SetUserStatus(UserStatus::USER_ONLOADING);
+    //         err =  u->OnLoaded(userId, record->GetFieldDatas());
+    //         if(err != Status::Success)
+    //         {
+    //             g_Log->Warn(LOGFMT_OBJ_TAG("user onloaded fail err:%d, pending info:%s, userId:%llu"), err, pendingUser->ToString().c_str(), userId);
+    //             break;
+    //         }
+    //         u->SetUserStatus(UserStatus::USER_ONLOADED);
+    //
+    //         _AddUser(u.AsSelf());
+    //         user = u.pop();
+    //
+    //         if(pendingUser->_sessionId)
+    //         {
+    //             // 校验登录
+    //             auto loginMgr = user->GetComp<ILoginMgr>();
+    //             err = loginMgr->CheckLogin(pendingUser);
+    //             if(err != Status::Success)
+    //             {
+    //                 g_Log->Warn(LOGFMT_OBJ_TAG("check login fail err:%d, pending info:%s, userId:%llu"), err, pendingUser->ToString().c_str(), userId);
+    //                 break;
+    //             }
+    //         }
+    //
+    //         // token = 收集imei + ip + userId
+    //         // baseInfo->set_logintoken()
+    //
+    //         // TODO:
+    //         // baseInfo->set_userid();
+    //         // baseInfo->set_lastloginip()
+    //         // baseInfo->set_createip()
+    //
+    //     }
+    // } while (false);
+    //
+    // if(LIKELY(user))
+    // {
+    //     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_OBJ_CREATED);
+    //     ev->SetParam(Params::USER_OBJ, user);
+    //     GetEventMgr()->FireEvent(ev);
+    //     
+    //     _RemoveFromLru(user);
+    //     user->UpdateLrtTime();
+    //     _AddToLru(user);
+    // }
+    //
+    // if(err != Status::Success)
+    // {
+    //     g_Log->Warn(LOGFMT_OBJ_TAG("user fail err:%d, pending info:%s"), err, pendingUser->ToString().c_str());
+    //
+    //     if(LIKELY(pendingUser->_cb))
+    //     {
+    //         pendingUser->_cb->Invoke(err, pendingUser, NULL, pendingUser->_var);
+    //     }
+    //
+    //     if(!pendingUser->_byAccountName.empty())
+    //     {
+    //         _RemovePendingInfo(pendingUser->_byAccountName);
+    //     }
+    //     else
+    //     {
+    //         _RemovePendingInfo(pendingUser->_byUserId);
+    //     }
+    //
+    //     return;
+    // }
+    //
+    // if(pendingUser->_sessionId)
+    //     user->BindSession(pendingUser->_sessionId);
+    //
+    // // 创建user
+    // if((!isAlreadyExists) && pendingUser->_loginInfo && (pendingUser->_loginInfo->loginmode() == LoginMode::REGISTER))
+    // {
+    //     user->OnUserCreated();
+    // }
+    //
+    // // 创建对象时调用
+    // user->OnUserObjCreated();
+    //
+    // // 登录
+    // if(pendingUser->_sessionId)
+    // {
+    //     user->OnLogin();
+    //     user->OnLoginFinish();
+    //
+    //     // 处理回调
+    //     if(LIKELY(pendingUser->_cb))
+    //     {
+    //         if(isAlreadyExists && pendingUser->_loginInfo->loginmode() == LoginMode::REGISTER)
+    //         {
+    //             pendingUser->_cb->Invoke(Status::UserAllReadyExistsCantRegisterAgain, pendingUser, user, pendingUser->_var);
+    //         }
+    //         else
+    //         {
+    //             pendingUser->_cb->Invoke(Status::Success, pendingUser, user, pendingUser->_var);
+    //         }
+    //     }
+    // }
+    //
+    // auto baseInfo = user->GetUserBaseInfo();
+    //
+    // // 最后登录信息
+    // if(pendingUser->_sessionId)
+    // {
+    //     auto loginInfo = pendingUser->_loginInfo;
+    //     auto addr = user->GetUserAddr();
+    //     baseInfo->set_lastlogintime(curTime.GetMilliTimestamp());
+    //     baseInfo->set_lastloginphoneimei(loginInfo->loginphoneimei());
+    //     baseInfo->set_lastloginip(addr->_ip.GetRaw());
+    // }
+    //
+    // user->MaskDirty();
+    //
+    // // 注册事件
+    // if((!isAlreadyExists) && pendingUser->_loginInfo && (pendingUser->_loginInfo->loginmode() == LoginMode::REGISTER))
+    // {
+    //     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_CREATED);
+    //     ev->SetParam(Params::USER_OBJ, user);
+    //     GetEventMgr()->FireEvent(ev);
+    // }
+    //
+    // // 登录事件
+    // if(pendingUser->_sessionId)
+    // {
+    //     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_LOGIN);
+    //     ev->SetParam(Params::USER_OBJ, user);
+    //     GetEventMgr()->FireEvent(ev);
+    // }
+    // else
+    // {
+    //     // 处理回调
+    //     if(LIKELY(pendingUser->_cb))
+    //     {
+    //         if(isAlreadyExists && pendingUser->_loginInfo && (pendingUser->_loginInfo->loginmode() == LoginMode::REGISTER))
+    //         {
+    //             pendingUser->_cb->Invoke(Status::UserAllReadyExistsCantRegisterAgain, pendingUser, user, pendingUser->_var);
+    //         }
+    //         else
+    //         {
+    //             pendingUser->_cb->Invoke(Status::Success, pendingUser, user, pendingUser->_var);
+    //         }
+    //     }
+    // }
+    //
+    // if(!pendingUser->_byAccountName.empty())
+    // {
+    //     _RemovePendingInfo(pendingUser->_byAccountName);
+    // }
+    // else
+    // {
+    //     _RemovePendingInfo(pendingUser->_byUserId);
+    // }
+    //
+    // // 处理其他回调
+    // {
+    //     auto pendingByAccount = _GetPendingByAccount(user->GetUserBaseInfo()->accountname());
+    //     if(UNLIKELY(pendingByAccount))
+    //     {
+    //         if(pendingByAccount->_cb)
+    //             pendingByAccount->_cb->Invoke(Status::Success, pendingByAccount, user, pendingByAccount->_var);
+    //     
+    //         _RemovePendingInfo(user->GetUserBaseInfo()->accountname());
+    //     }
+    // }
+    // {
+    //     auto pendingByAccount = _GetPendingByUserId(user->GetUserId());
+    //     if(UNLIKELY(pendingByAccount))
+    //     {
+    //         if(pendingByAccount->_cb)
+    //             pendingByAccount->_cb->Invoke(Status::Success, pendingByAccount, user, pendingByAccount->_var);
+    //     
+    //         _RemovePendingInfo(user->GetUserId());
+    //     }
+    // }
+    //
+    // // lru操作
+    // _LruPopUser();
 }
 
 Int32 UserMgr::_CheckRegisterInfo(const LoginInfo &loginInfo) const
@@ -2027,7 +2031,7 @@ void UserMgr::_OnLoginFinishReq(KERNEL_NS::LibPacket *&packet)
         user->OnClientLoginFinish();
         
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::CLIENT_USER_LOGIN_FINISH);
-        ev->SetParam(Params::USER_OBJ, user);
+        ev->SetParam(EventParams::USER_OBJ, user);
         user->FireEvent(ev);
 
         if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))

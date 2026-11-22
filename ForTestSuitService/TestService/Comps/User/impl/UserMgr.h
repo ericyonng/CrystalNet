@@ -32,7 +32,7 @@
 #include <Comps/User/impl/UserLruCompare.h>
 #include <protocols/protocols.h>
 #include <kernel/kernel.h>
-#include <service/TestService/Comps/User/impl/UserOptions.h>
+#include <TestService/Comps/User/impl/UserOptions.h>
 
 KERNEL_BEGIN
 
@@ -60,7 +60,7 @@ public:
     virtual void OnWillStartup() override;
     virtual void OnStartup() override;
 
-   virtual Int32 OnLoaded(UInt64 key, const std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb) override;
+   // virtual Int32 OnLoaded(UInt64 key, const std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb) override;
    virtual Int32 OnSave(Int64 key, std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb) const;
 
     virtual IUser *GetUser(UInt64 userId) override;
@@ -72,7 +72,7 @@ public:
     virtual IUser *GetLoginedUserBySessionId(UInt64 sessionId) override;
     virtual std::map<KERNEL_NS::LibString, IUser *> &GetAllUsers() override;
 
-    virtual void MaskNumberKeyAddDirty(UInt64 key) override;
+    virtual void MaskNumberKeyAddDirty(Int64 key) override;
 
     /* 登录
     * @param(loginInfo):登录信息

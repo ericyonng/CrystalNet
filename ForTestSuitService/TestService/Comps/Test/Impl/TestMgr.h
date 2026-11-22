@@ -28,9 +28,9 @@
 
 #pragma once
 
-#include <service/TestService/ServiceCompHeader.h>
+#include <TestService/ServiceCompHeader.h>
 #include <kernel/kernel.h>
-#include <service/TestService/Comps/Test/Interface/ITestMgr.h>
+#include <TestService/Comps/Test/Interface/ITestMgr.h>
 #include <protocols/protocols.h>
 #include <unordered_map>
 #include <service/common/ServiceConfig.h>
@@ -51,8 +51,8 @@ public:
 
     void Release() override;
 
-   virtual Int32 OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) override;
-   virtual Int32 OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const override;
+   // virtual Int32 OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) override;
+   // virtual Int32 OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const override;
     virtual void OnWillStartup() override;
     virtual void OnStartup() override;
 

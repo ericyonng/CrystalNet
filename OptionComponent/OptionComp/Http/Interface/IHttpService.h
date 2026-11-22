@@ -1,0 +1,60 @@
+/*!
+ * MIT License
+ *
+ * Copyright (c) 2020 ericyonng<120453674@qq.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Date: 2026-11-22
+ * Author: CrystalNet
+ * Description: HTTP服务器组件接口
+*/
+
+#ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_INTERFACE_IHTTP_SERVICE_H__
+#define __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_INTERFACE_IHTTP_SERVICE_H__
+
+#pragma once
+
+#include <OptionComp/Http/HttpResult.h>
+#include <OptionComp/Http/HttpRequest.h>
+#include <kernel/comp/CompObject/CompObject.h>
+#include <kernel/comp/Coroutines/CoTask.h>
+#include <kernel/comp/Delegate/IDelegate.h>
+
+KERNEL_BEGIN
+
+class IHttpService : public CompObject
+{
+public:
+    explicit IHttpService(UInt64 objTypeId) : CompObject(objTypeId) {}
+    ~IHttpService() override = default;
+
+    using Handler = IDelegate<CoTask<void>, HttpRequest *, HttpResponse *>;
+
+    virtual CoTask<HttpListenResult> AddListen(const LibString &url) = 0;
+    virtual void Route(Int32 method, const LibString &path, Handler *handler) = 0;
+    virtual void SetNotFoundHandler(Handler *handler) = 0;
+    virtual void SetTlsCert(const LibString &certFile, const LibString &keyFile) = 0;
+    virtual void SetMaxBodyBytes(UInt64 maxBodyBytes) = 0;
+    virtual void Shutdown() = 0;
+};
+
+KERNEL_END
+
+#endif

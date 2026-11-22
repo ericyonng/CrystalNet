@@ -40,7 +40,7 @@
 #include "OptionComp/storage/MongoDB/Interface/IMongoDbMgr.h"
 
 #ifdef ENABLE_TEST_SERVICE
- #include <service/TestService/service.h>
+ #include <ForTestSuitService/TestService/service.h>
 #include <OptionComp/Command/Command.h>
 #include <OptionComp/GlobalParam/GlobalParam.h>
 #include <OptionComp/GlobalId/GlobalId.h>

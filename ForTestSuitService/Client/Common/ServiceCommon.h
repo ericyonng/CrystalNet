@@ -28,7 +28,7 @@
 
 #pragma once
 
-#include <service/Client/Common/DirtyType.h>
-#include <service/Client/Common/EventEnums.h>
-#include <service/Client/Common/ServicePollerEvent.h>
+#include <Client/Common/DirtyType.h>
+#include <Client/Common/EventEnums.h>
+#include <Client/Common/ServicePollerEvent.h>
 

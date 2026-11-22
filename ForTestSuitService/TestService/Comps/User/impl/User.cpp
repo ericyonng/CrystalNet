@@ -29,7 +29,7 @@
 #include <pch.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/User/impl/User.h>
 #include <Comps/User/interface/IUserSys.h>
@@ -39,6 +39,7 @@
 #include <protocols/protocols.h>
 #include <Comps/config/config.h>
 #include <Comps/User/impl/UserMgrMongoStorage.h>
+#include <TestService/Common/EventEnums.h>
 
 SERVICE_BEGIN
 
@@ -105,221 +106,221 @@ void User::OnRegisterComps()
     // RegisterComp<BookBagMgrFactory>();
     // RegisterComp<NotifyMgrFactory>();
 }
-
-Int32 User::OnLoaded(UInt64 key, const std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb)
-{
-    _userBaseInfo->set_userid(key);
-
-    // 基础信息的先
-    auto descriptor = UserBaseInfo::descriptor();
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kAccountNameFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter == fieldRefdb.end())
-        {
-            g_Log->Error(LOGFMT_OBJ_TAG("account name field data not found fieldName:%s, key:%llu"), fieldName.c_str(), key);
-            return Status::NotFound;
-        }
-
-        auto data = iter->second;
-        if(data->GetReadableSize())
-           _userBaseInfo->set_accountname(std::string(data->GetReadBegin(), data->GetReadableSize()));
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kNameFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            if(data->GetReadableSize())
-                _userBaseInfo->set_name(std::string(data->GetReadBegin(), data->GetReadableSize()));
-        }
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kNicknameFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            if(data->GetReadableSize())
-            {
-                _userBaseInfo->set_nickname(data->GetReadBegin(), static_cast<size_t>(data->GetReadableSize()));
-                _userBaseInfo->set_nickname(KERNEL_NS::UrlCoder::Encode(_userBaseInfo->nickname()).GetRaw());
-            }
-        }
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kPwdFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            if(data->GetReadableSize())
-                _userBaseInfo->set_pwd(std::string(data->GetReadBegin(), data->GetReadableSize()));
-        }
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kBindPhoneFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            UInt64 value = 0;
-            if(data->GetReadableSize())
-                data->Read(&value, data->GetReadableSize());
-            _userBaseInfo->set_bindphone(value);
-        }
-
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kLastLoginTimeFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            UInt64 value = 0;
-            if(data->GetReadableSize())
-                data->Read(&value, data->GetReadableSize());
-            _userBaseInfo->set_lastlogintime(value);
-        }
-
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kLastLoginIpFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            if(data->GetReadableSize())
-                _userBaseInfo->set_lastloginip(std::string(data->GetReadBegin(), data->GetReadableSize())); 
-        }
-
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kLastLoginPhoneImeiFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            if(data->GetReadableSize())
-                _userBaseInfo->set_lastloginphoneimei(std::string(data->GetReadBegin(), data->GetReadableSize())); 
-        }
-
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kCreateIpFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            if(data->GetReadableSize())
-                _userBaseInfo->set_createip(std::string(data->GetReadBegin(), data->GetReadableSize()));
-        }
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kCreateTimeFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            UInt64 value = 0;
-            if(data->GetReadableSize())
-                data->Read(&value, data->GetReadableSize());
-            _userBaseInfo->set_createtime(value);
-        }
-
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kCreatePhoneImeiFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            if(data->GetReadableSize())
-                _userBaseInfo->set_createphoneimei(std::string(data->GetReadBegin(), data->GetReadableSize()));
-        }
-    }
-
-    {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kBindMailAddrFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            if(data->GetReadableSize())
-                _userBaseInfo->set_bindmailaddr(std::string(data->GetReadBegin(), data->GetReadableSize()));
-        }
-    }
-
-   {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kPwdSaltFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            if(data->GetReadableSize())
-                _userBaseInfo->set_pwdsalt(std::string(data->GetReadBegin(), data->GetReadableSize()));
-        }
-    }
-
-   {
-        const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kLastPassDayTimeFieldNumber)->name();
-        auto iter = fieldRefdb.find(fieldName);
-        if(iter != fieldRefdb.end())
-        {
-            auto data = iter->second;
-            Int64 value = 0;
-            if(data->GetReadableSize())
-                data->Read(&value, data->GetReadableSize());
-            _userBaseInfo->set_lastpassdaytime(value);
-        }
-    }
-
-    for(auto iter : _fieldNameRefUserSys)
-    {
-        auto &fieldName = iter.first;
-        auto userSys = iter.second;
-        auto iterData = fieldRefdb.find(fieldName);
-        if(iterData == fieldRefdb.end())
-        {
-            CLOG_DEBUG("user sys have no data key:%llu field name:%s, system name:%s", key, fieldName.c_str(), userSys->GetObjName().c_str());
-            continue;
-        }
-
-        auto data = iterData->second;
-        if(data->GetReadableSize() != 0)
-        {
-            auto err = userSys->OnLoaded(*data);
-            if(err != Status::Success)
-            {
-                g_Log->Error(LOGFMT_OBJ_TAG("user sys load fail err:%d, key:%llu, field name:%s, system name:%s"), err, key, fieldName.c_str(), userSys->GetObjName().c_str());
-                return err;
-            }
-        }
-
-        g_Log->Info(LOGFMT_OBJ_TAG("[User Sys Loaded]user id:%llu, field name:%s, system name:%s, data loaded."), key, fieldName.c_str(), userSys->GetObjName().c_str());
-    }
-
-    auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_LOADED);
-    ev->SetParam(Params::USER_OBJ, this);
-    GetService()->GetEventMgr()->FireEvent(ev);
-
-    ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::AFTER_USER_LOADED);
-    ev->SetParam(Params::USER_OBJ, this);
-    GetService()->GetEventMgr()->FireEvent(ev);
-    return Status::Success;
-}
+//
+// Int32 User::OnLoaded(UInt64 key, const std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb)
+// {
+//     _userBaseInfo->set_userid(key);
+//
+//     // 基础信息的先
+//     auto descriptor = UserBaseInfo::descriptor();
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kAccountNameFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter == fieldRefdb.end())
+//         {
+//             g_Log->Error(LOGFMT_OBJ_TAG("account name field data not found fieldName:%s, key:%llu"), fieldName.c_str(), key);
+//             return Status::NotFound;
+//         }
+//
+//         auto data = iter->second;
+//         if(data->GetReadableSize())
+//            _userBaseInfo->set_accountname(std::string(data->GetReadBegin(), data->GetReadableSize()));
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kNameFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             if(data->GetReadableSize())
+//                 _userBaseInfo->set_name(std::string(data->GetReadBegin(), data->GetReadableSize()));
+//         }
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kNicknameFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             if(data->GetReadableSize())
+//             {
+//                 _userBaseInfo->set_nickname(data->GetReadBegin(), static_cast<size_t>(data->GetReadableSize()));
+//                 _userBaseInfo->set_nickname(KERNEL_NS::UrlCoder::Encode(_userBaseInfo->nickname()).GetRaw());
+//             }
+//         }
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kPwdFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             if(data->GetReadableSize())
+//                 _userBaseInfo->set_pwd(std::string(data->GetReadBegin(), data->GetReadableSize()));
+//         }
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kBindPhoneFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             UInt64 value = 0;
+//             if(data->GetReadableSize())
+//                 data->Read(&value, data->GetReadableSize());
+//             _userBaseInfo->set_bindphone(value);
+//         }
+//
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kLastLoginTimeFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             UInt64 value = 0;
+//             if(data->GetReadableSize())
+//                 data->Read(&value, data->GetReadableSize());
+//             _userBaseInfo->set_lastlogintime(value);
+//         }
+//
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kLastLoginIpFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             if(data->GetReadableSize())
+//                 _userBaseInfo->set_lastloginip(std::string(data->GetReadBegin(), data->GetReadableSize())); 
+//         }
+//
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kLastLoginPhoneImeiFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             if(data->GetReadableSize())
+//                 _userBaseInfo->set_lastloginphoneimei(std::string(data->GetReadBegin(), data->GetReadableSize())); 
+//         }
+//
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kCreateIpFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             if(data->GetReadableSize())
+//                 _userBaseInfo->set_createip(std::string(data->GetReadBegin(), data->GetReadableSize()));
+//         }
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kCreateTimeFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             UInt64 value = 0;
+//             if(data->GetReadableSize())
+//                 data->Read(&value, data->GetReadableSize());
+//             _userBaseInfo->set_createtime(value);
+//         }
+//
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kCreatePhoneImeiFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             if(data->GetReadableSize())
+//                 _userBaseInfo->set_createphoneimei(std::string(data->GetReadBegin(), data->GetReadableSize()));
+//         }
+//     }
+//
+//     {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kBindMailAddrFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             if(data->GetReadableSize())
+//                 _userBaseInfo->set_bindmailaddr(std::string(data->GetReadBegin(), data->GetReadableSize()));
+//         }
+//     }
+//
+//    {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kPwdSaltFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             if(data->GetReadableSize())
+//                 _userBaseInfo->set_pwdsalt(std::string(data->GetReadBegin(), data->GetReadableSize()));
+//         }
+//     }
+//
+//    {
+//         const auto &fieldName = descriptor->FindFieldByNumber(UserBaseInfo::kLastPassDayTimeFieldNumber)->name();
+//         auto iter = fieldRefdb.find(fieldName);
+//         if(iter != fieldRefdb.end())
+//         {
+//             auto data = iter->second;
+//             Int64 value = 0;
+//             if(data->GetReadableSize())
+//                 data->Read(&value, data->GetReadableSize());
+//             _userBaseInfo->set_lastpassdaytime(value);
+//         }
+//     }
+//
+//     for(auto iter : _fieldNameRefUserSys)
+//     {
+//         auto &fieldName = iter.first;
+//         auto userSys = iter.second;
+//         auto iterData = fieldRefdb.find(fieldName);
+//         if(iterData == fieldRefdb.end())
+//         {
+//             CLOG_DEBUG("user sys have no data key:%llu field name:%s, system name:%s", key, fieldName.c_str(), userSys->GetObjName().c_str());
+//             continue;
+//         }
+//
+//         auto data = iterData->second;
+//         if(data->GetReadableSize() != 0)
+//         {
+//             auto err = userSys->OnLoaded(*data);
+//             if(err != Status::Success)
+//             {
+//                 g_Log->Error(LOGFMT_OBJ_TAG("user sys load fail err:%d, key:%llu, field name:%s, system name:%s"), err, key, fieldName.c_str(), userSys->GetObjName().c_str());
+//                 return err;
+//             }
+//         }
+//
+//         g_Log->Info(LOGFMT_OBJ_TAG("[User Sys Loaded]user id:%llu, field name:%s, system name:%s, data loaded."), key, fieldName.c_str(), userSys->GetObjName().c_str());
+//     }
+//
+//     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_LOADED);
+//     ev->SetParam(EventParams::USER_OBJ, this);
+//     GetService()->GetEventMgr()->FireEvent(ev);
+//
+//     ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::AFTER_USER_LOADED);
+//     ev->SetParam(Params::USER_OBJ, this);
+//     GetService()->GetEventMgr()->FireEvent(ev);
+//     return Status::Success;
+// }
 
 Int32 User::OnSave(Int64 key, std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb) const
 {
@@ -770,9 +771,9 @@ void User::PurgeAndWaitComplete()
 
 void User::PurgeEndWith(KERNEL_NS::IDelegate<void, Int32> *handler)
 {
-    auto dbMgr = _userMgr->GetGlobalSys<IMysqlMgr>();
-    if(dbMgr)
-        dbMgr->PurgeEndWith(handler);
+    // auto dbMgr = _userMgr->GetGlobalSys<IMysqlMgr>();
+    // if(dbMgr)
+    //     dbMgr->PurgeEndWith(handler);
 }
 
 UserBaseInfo *User::GetUserBaseInfo()
@@ -832,7 +833,7 @@ void User::Logout(Int32 logoutReason, bool disconnect, UInt64 willLoginSessionId
 
     // 事件
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_WILL_LOGOUT);
-    ev->SetParam(Params::USER_OBJ, this);
+    ev->SetParam(EventParams::USER_OBJ, this);
     _userMgr->GetEventMgr()->FireEvent(ev);
 
     // 执行OnLogout

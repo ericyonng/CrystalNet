@@ -1,6 +1,6 @@
 #pragma once
 
-#include <service/Client/Comps/SendLog/Interface/ISendLog.h>
+#include <Client/Comps/SendLog/Interface/ISendLog.h>
 #include <kernel/comp/TimeSlice.h>
 #include <protocols/protocols.h>
 

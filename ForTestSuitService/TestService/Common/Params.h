@@ -29,18 +29,15 @@
 #pragma once
 
 #include <service/common/macro.h>
-#include <service/common/Params.h>
+#include <service/common/EventParams.h>
 
-SERVICE_BEGIN
-
-namespace Params
+namespace EventParams
 {
     enum : Int32
     {
-        SERVICE_PARAMS_BEGIN = Params::COMMON_MAX_ENUM,
+        SERVICE_PARAMS_BEGIN = EventParams::COMMON_MAX_ENUM,
 
         LIBRARY_ID,         // 图书馆id
     };
 }
 
-SERVICE_END

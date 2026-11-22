@@ -27,13 +27,13 @@
 */
 
 #include <pch.h>
-#include <service/Client/Comps/Test/Impl/TestMgrFactory.h>
+#include <Client/Comps/Test/Impl/TestMgrFactory.h>
 
-#include <service/Client/MyTestService.h>
-#include <service/Client/Comps/Test/Defs/TestDefs.h>
+#include <Client/MyTestService.h>
+#include <Client/Comps/Test/Defs/TestDefs.h>
 #include <service/common/BaseComps/SysLogic/SysLogic.h>
 
-#include <service/Client/Comps/Test/Impl/TestMgr.h>
+#include <Client/Comps/Test/Impl/TestMgr.h>
 
 SERVICE_BEGIN
 
@@ -209,7 +209,7 @@ void TestMgr::_OnSessionCreated(KERNEL_NS::LibEvent *ev)
     if(!_enableStartLink)
         return;
 
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     _sessionIdRefAnalyzeInfo.insert(std::make_pair(sessionId, SessionAnalyzeInfo::NewThreadLocal_SessionAnalyzeInfo(sessionId)));
 
     // 会话数量还没达到指定目标会话数量
@@ -314,7 +314,7 @@ void TestMgr::_OnSessionCreated(KERNEL_NS::LibEvent *ev)
 
 void TestMgr::_OnWillSessionDestroy(KERNEL_NS::LibEvent *ev)
 {
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     auto iter = _sessionIdRefAnalyzeInfo.find(sessionId);
     if(iter == _sessionIdRefAnalyzeInfo.end())
         return;

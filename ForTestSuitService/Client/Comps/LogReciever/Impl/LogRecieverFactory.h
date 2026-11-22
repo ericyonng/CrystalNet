@@ -26,7 +26,7 @@
 
 #pragma once
 
-#include <service/Client/ServiceCompFactoryHeader.h>
+#include <Client/ServiceCompFactoryHeader.h>
 
 SERVICE_BEGIN
 

@@ -28,8 +28,8 @@
 
 #include <pch.h>
 #include <kernel/kernel.h>
-#include <service/TestService/Comps/Test/Impl/TestMgr.h>
-#include <service/TestService/Comps/Test/Impl/TestMgrFactory.h>
+#include <TestService/Comps/Test/Impl/TestMgr.h>
+#include <TestService/Comps/Test/Impl/TestMgrFactory.h>
 
 SERVICE_BEGIN
 

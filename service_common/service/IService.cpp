@@ -277,9 +277,6 @@ Int32 IService::_OnHostInit()
     _pollerMgr = GetApp()->GetComp<KERNEL_NS::IPollerMgr>();
     _tcpPollerMgr = _pollerMgr->GetComp<KERNEL_NS::TcpPollerMgr>();
 
-    // todo:
-    InitPollerEventHandler();
-
     auto errCode = _OnServiceInit();
     if(errCode != Status::Success)
     {

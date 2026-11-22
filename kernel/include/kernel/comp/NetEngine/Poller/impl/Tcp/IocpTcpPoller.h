@@ -98,7 +98,7 @@ public:
     void PostNewSession(BuildSessionInfo *buildSessionInfo);
     bool PostAddlisten(LibListenInfo *listenInfo);
     void PostAddlistenList(std::vector<LibListenInfo *> &listenInfoList);
-    void PostConnect(LibConnectInfo *connectInfo);
+    bool PostConnect(LibConnectInfo *connectInfo);
     void PostCloseSession(UInt64 fromServiceId,KERNEL_NS::ISessionBridge *sessionBridge, UInt64 sessionId, Int64 closeMillisecondTimeDelay, bool forbidRead, bool forbidWrite);
     void PostIpControl(const std::list<IpControlInfo *> &controlList);
     void PostQuitServiceSessionsEvent(UInt64 serviceId);

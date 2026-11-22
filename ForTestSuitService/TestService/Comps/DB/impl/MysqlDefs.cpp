@@ -28,12 +28,12 @@
 
 #include <pch.h>
 #include <kernel/kernel.h>
-#include <service/TestService/ServiceCompHeader.h>
+#include <ForTestSuitService/TestService/ServiceCompHeader.h>
 #ifdef CRYSTAL_STORAGE_ENABLE
  #include <mysql.h>
 #endif
 
-#include <service/TestService/Comps/DB/impl/MysqlDefs.h>
+#include <ForTestSuitService/TestService/Comps/DB/impl/MysqlDefs.h>
 #include <OptionComp/storage/mysql/mysqlcomp.h>
 
 SERVICE_BEGIN
@@ -242,468 +242,472 @@ bool MysqlFieldTypeHelper::GetStringDataTypeBySize(UInt64 sz, bool onlyText, boo
 
 bool MysqlFieldTypeHelper::MakeFieldDescribe(const IStorageInfo *fieldDefine, KERNEL_NS::LibString &fieldDesc, bool isChangeColumnDescribe)
 {
-    if(!isChangeColumnDescribe)
-        fieldDesc.AppendFormat("%s ", fieldDefine->GetFieldName().c_str());
-
-    if(fieldDefine->IsPrimaryField())
-    {
-        if(fieldDefine->IsStringField())
-        {
-            if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
-            {
-                g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
-                return false;
-            }
-
-            KERNEL_NS::LibString dataType;
-            if(UNLIKELY(!GetStringPrimaryDataTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
-            {
-                g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetPrimaryDataTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
-                return false;
-            }
-
-            fieldDesc.AppendFormat("%s NOT NULL COMMENT '%s'", dataType.c_str(), fieldDefine->GetComment().c_str());
-            return true;
-        }
-
-        if(fieldDefine->IsNumberField())
-        {
-            if(fieldDefine->IsInt8NumberField())
-            {
-                fieldDesc.AppendFormat("TINYINT ");
-            }
-            if(fieldDefine->IsInt16NumberField())
-            {
-                fieldDesc.AppendFormat("SMALLINT ");
-            }
-            if(fieldDefine->IsInt32NumberField())
-            {
-                fieldDesc.AppendFormat("INT ");
-            }
-            else if(fieldDefine->IsInt64NumberField())
-            {
-                fieldDesc.AppendFormat("BIGINT ");
-            }
-            else
-            {
-                g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
-                return false;
-            }
-
-            if(fieldDefine->IsUnsignedField())
-            {
-                fieldDesc.AppendFormat("UNSIGNED ");
-            }
-
-            fieldDesc.AppendFormat("NOT NULL AUTO_INCREMENT COMMENT '%s'", fieldDefine->GetComment().c_str());
-            return true;
-        }
-
-        g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "primary key not number nor string, bad field type field define:%s"), fieldDefine->ToString().c_str());
-        return false;
-    }
-
-    if(fieldDefine->IsBinaryField())
-    {
-        if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        KERNEL_NS::LibString dataType;
-        if(UNLIKELY(!GetFieldTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
-        {
-            g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetFieldTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        fieldDesc.AppendFormat("%s COMMENT '%s'", dataType.c_str(), fieldDefine->GetComment().c_str());
-        return true;
-    }
-
-    if(fieldDefine->IsNumberField())
-    {
-        if(fieldDefine->IsInt8NumberField())
-        {
-            fieldDesc.AppendFormat("TINYINT ");
-        }
-        if(fieldDefine->IsInt16NumberField())
-        {
-            fieldDesc.AppendFormat("SMALLINT ");
-        }
-        if(fieldDefine->IsInt32NumberField())
-        {
-            fieldDesc.AppendFormat("INT ");
-        }
-        else if(fieldDefine->IsInt64NumberField())
-        {
-            fieldDesc.AppendFormat("BIGINT ");
-        }
-        else if(fieldDefine->IsFloatNumberField())
-        {
-            fieldDesc.AppendFormat("FLOAT");
-        }
-        else if(fieldDefine->IsDoubleNumberField())
-        {
-            fieldDesc.AppendFormat("DOUBLE");
-        }
-        else
-        {
-            g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        if(fieldDefine->IsUnsignedField())
-        {
-            fieldDesc.AppendFormat("UNSIGNED ");
-        }
-
-        fieldDesc.AppendFormat("NOT NULL DEFAULT 0 COMMENT '%s'", fieldDefine->GetComment().c_str());
-        return true;
-    }
-
-    if(fieldDefine->IsStringField())
-    {
-        if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        KERNEL_NS::LibString dataType;
-        if(UNLIKELY(!GetStringDataTypeBySize(fieldDefine->GetCapacitySize(), fieldDefine->IsTextField(), false, dataType)))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetStringDataTypeBySize fail field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        if(fieldDefine->IsTextField())
-        {
-            fieldDesc.AppendFormat("%s COMMENT '%s'", dataType.c_str(), fieldDefine->GetComment().c_str());
-        }
-        else
-        {
-            fieldDesc.AppendFormat("%s NOT NULL DEFAULT '' COMMENT '%s'", dataType.c_str(), fieldDefine->GetComment().c_str());
-        }
-
-        return true;
-    }
-
-    g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "not number, string, binary, bad field type field define:%s"), fieldDefine->ToString().c_str());
+    // if(!isChangeColumnDescribe)
+    //     fieldDesc.AppendFormat("%s ", fieldDefine->GetFieldName().c_str());
+    //
+    // if(fieldDefine->IsPrimaryField())
+    // {
+    //     if(fieldDefine->IsStringField())
+    //     {
+    //         if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
+    //         {
+    //             g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
+    //             return false;
+    //         }
+    //
+    //         KERNEL_NS::LibString dataType;
+    //         if(UNLIKELY(!GetStringPrimaryDataTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
+    //         {
+    //             g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetPrimaryDataTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
+    //             return false;
+    //         }
+    //
+    //         fieldDesc.AppendFormat("%s NOT NULL COMMENT '%s'", dataType.c_str(), fieldDefine->GetComment().c_str());
+    //         return true;
+    //     }
+    //
+    //     if(fieldDefine->IsNumberField())
+    //     {
+    //         if(fieldDefine->IsInt8NumberField())
+    //         {
+    //             fieldDesc.AppendFormat("TINYINT ");
+    //         }
+    //         if(fieldDefine->IsInt16NumberField())
+    //         {
+    //             fieldDesc.AppendFormat("SMALLINT ");
+    //         }
+    //         if(fieldDefine->IsInt32NumberField())
+    //         {
+    //             fieldDesc.AppendFormat("INT ");
+    //         }
+    //         else if(fieldDefine->IsInt64NumberField())
+    //         {
+    //             fieldDesc.AppendFormat("BIGINT ");
+    //         }
+    //         else
+    //         {
+    //             g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
+    //             return false;
+    //         }
+    //
+    //         if(fieldDefine->IsUnsignedField())
+    //         {
+    //             fieldDesc.AppendFormat("UNSIGNED ");
+    //         }
+    //
+    //         fieldDesc.AppendFormat("NOT NULL AUTO_INCREMENT COMMENT '%s'", fieldDefine->GetComment().c_str());
+    //         return true;
+    //     }
+    //
+    //     g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "primary key not number nor string, bad field type field define:%s"), fieldDefine->ToString().c_str());
+    //     return false;
+    // }
+    //
+    // if(fieldDefine->IsBinaryField())
+    // {
+    //     if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     KERNEL_NS::LibString dataType;
+    //     if(UNLIKELY(!GetFieldTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
+    //     {
+    //         g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetFieldTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     fieldDesc.AppendFormat("%s COMMENT '%s'", dataType.c_str(), fieldDefine->GetComment().c_str());
+    //     return true;
+    // }
+    //
+    // if(fieldDefine->IsNumberField())
+    // {
+    //     if(fieldDefine->IsInt8NumberField())
+    //     {
+    //         fieldDesc.AppendFormat("TINYINT ");
+    //     }
+    //     if(fieldDefine->IsInt16NumberField())
+    //     {
+    //         fieldDesc.AppendFormat("SMALLINT ");
+    //     }
+    //     if(fieldDefine->IsInt32NumberField())
+    //     {
+    //         fieldDesc.AppendFormat("INT ");
+    //     }
+    //     else if(fieldDefine->IsInt64NumberField())
+    //     {
+    //         fieldDesc.AppendFormat("BIGINT ");
+    //     }
+    //     else if(fieldDefine->IsFloatNumberField())
+    //     {
+    //         fieldDesc.AppendFormat("FLOAT");
+    //     }
+    //     else if(fieldDefine->IsDoubleNumberField())
+    //     {
+    //         fieldDesc.AppendFormat("DOUBLE");
+    //     }
+    //     else
+    //     {
+    //         g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     if(fieldDefine->IsUnsignedField())
+    //     {
+    //         fieldDesc.AppendFormat("UNSIGNED ");
+    //     }
+    //
+    //     fieldDesc.AppendFormat("NOT NULL DEFAULT 0 COMMENT '%s'", fieldDefine->GetComment().c_str());
+    //     return true;
+    // }
+    //
+    // if(fieldDefine->IsStringField())
+    // {
+    //     if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     KERNEL_NS::LibString dataType;
+    //     if(UNLIKELY(!GetStringDataTypeBySize(fieldDefine->GetCapacitySize(), fieldDefine->IsTextField(), false, dataType)))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetStringDataTypeBySize fail field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     if(fieldDefine->IsTextField())
+    //     {
+    //         fieldDesc.AppendFormat("%s COMMENT '%s'", dataType.c_str(), fieldDefine->GetComment().c_str());
+    //     }
+    //     else
+    //     {
+    //         fieldDesc.AppendFormat("%s NOT NULL DEFAULT '' COMMENT '%s'", dataType.c_str(), fieldDefine->GetComment().c_str());
+    //     }
+    //
+    //     return true;
+    // }
+    //
+    // g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "not number, string, binary, bad field type field define:%s"), fieldDefine->ToString().c_str());
     return false;
 }
 
 bool MysqlFieldTypeHelper::MakeFieldDataType(const IStorageInfo *fieldDefine, KERNEL_NS::LibString &dataType)
 {
-    if(fieldDefine->IsPrimaryField())
-    {
-        if(fieldDefine->IsStringField())
-        {
-            if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
-            {
-                g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
-                return false;
-            }
-
-            if(UNLIKELY(!GetStringPrimaryDataTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
-            {
-                g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetPrimaryDataTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
-                return false;
-            }
-
-            return true;
-        }
-
-        if(fieldDefine->IsNumberField())
-        {
-            if(fieldDefine->IsInt8NumberField())
-            {
-                dataType.AppendFormat("TINYINT");
-            }
-            if(fieldDefine->IsInt16NumberField())
-            {
-                dataType.AppendFormat("SMALLINT");
-            }
-            if(fieldDefine->IsInt32NumberField())
-            {
-                dataType.AppendFormat("INT");
-            }
-            else if(fieldDefine->IsInt64NumberField())
-            {
-                dataType.AppendFormat("BIGINT");
-            }
-            else
-            {
-                g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
-                return false;
-            }
-
-            if(fieldDefine->IsUnsignedField())
-            {
-                dataType.AppendFormat(" UNSIGNED");
-            }
-
-            return true;
-        }
-
-        g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "primary key not number nor string, bad field type field define:%s"), fieldDefine->ToString().c_str());
-        return false;
-    }
-
-    if(fieldDefine->IsBinaryField())
-    {
-        if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define sz cant be zero field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        if(UNLIKELY(!GetFieldTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
-        {
-            g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetFieldTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        return true;
-    }
-
-    if(fieldDefine->IsNumberField())
-    {
-        if(fieldDefine->IsInt8NumberField())
-        {
-            dataType.AppendFormat("TINYINT");
-        }
-        if(fieldDefine->IsInt16NumberField())
-        {
-            dataType.AppendFormat("SMALLINT");
-        }
-        if(fieldDefine->IsInt32NumberField())
-        {
-            dataType.AppendFormat("INT");
-        }
-        else if(fieldDefine->IsInt64NumberField())
-        {
-            dataType.AppendFormat("BIGINT");
-        }
-        else if(fieldDefine->IsFloatNumberField())
-        {
-            dataType.AppendFormat("FLOAT");
-        }
-        else if(fieldDefine->IsDoubleNumberField())
-        {
-            dataType.AppendFormat("DOUBLE");
-        }
-        else
-        {
-            g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        if(fieldDefine->IsUnsignedField())
-        {
-            dataType.AppendFormat(" UNSIGNED");
-        }
-
-        return true;
-    }
-
-    if(fieldDefine->IsStringField())
-    {
-        if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-        
-        if(UNLIKELY(!GetStringDataTypeBySize(fieldDefine->GetCapacitySize(), fieldDefine->IsTextField(), false, dataType)))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetStringDataTypeBySize fail field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        return true;
-    }
-
-    g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "not number, string, binary, bad field type field define:%s"), fieldDefine->ToString().c_str());
+    // if(fieldDefine->IsPrimaryField())
+    // {
+    //     if(fieldDefine->IsStringField())
+    //     {
+    //         if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
+    //         {
+    //             g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
+    //             return false;
+    //         }
+    //
+    //         if(UNLIKELY(!GetStringPrimaryDataTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
+    //         {
+    //             g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetPrimaryDataTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
+    //             return false;
+    //         }
+    //
+    //         return true;
+    //     }
+    //
+    //     if(fieldDefine->IsNumberField())
+    //     {
+    //         if(fieldDefine->IsInt8NumberField())
+    //         {
+    //             dataType.AppendFormat("TINYINT");
+    //         }
+    //         if(fieldDefine->IsInt16NumberField())
+    //         {
+    //             dataType.AppendFormat("SMALLINT");
+    //         }
+    //         if(fieldDefine->IsInt32NumberField())
+    //         {
+    //             dataType.AppendFormat("INT");
+    //         }
+    //         else if(fieldDefine->IsInt64NumberField())
+    //         {
+    //             dataType.AppendFormat("BIGINT");
+    //         }
+    //         else
+    //         {
+    //             g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
+    //             return false;
+    //         }
+    //
+    //         if(fieldDefine->IsUnsignedField())
+    //         {
+    //             dataType.AppendFormat(" UNSIGNED");
+    //         }
+    //
+    //         return true;
+    //     }
+    //
+    //     g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "primary key not number nor string, bad field type field define:%s"), fieldDefine->ToString().c_str());
+    //     return false;
+    // }
+    //
+    // if(fieldDefine->IsBinaryField())
+    // {
+    //     if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define sz cant be zero field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     if(UNLIKELY(!GetFieldTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
+    //     {
+    //         g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetFieldTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     return true;
+    // }
+    //
+    // if(fieldDefine->IsNumberField())
+    // {
+    //     if(fieldDefine->IsInt8NumberField())
+    //     {
+    //         dataType.AppendFormat("TINYINT");
+    //     }
+    //     if(fieldDefine->IsInt16NumberField())
+    //     {
+    //         dataType.AppendFormat("SMALLINT");
+    //     }
+    //     if(fieldDefine->IsInt32NumberField())
+    //     {
+    //         dataType.AppendFormat("INT");
+    //     }
+    //     else if(fieldDefine->IsInt64NumberField())
+    //     {
+    //         dataType.AppendFormat("BIGINT");
+    //     }
+    //     else if(fieldDefine->IsFloatNumberField())
+    //     {
+    //         dataType.AppendFormat("FLOAT");
+    //     }
+    //     else if(fieldDefine->IsDoubleNumberField())
+    //     {
+    //         dataType.AppendFormat("DOUBLE");
+    //     }
+    //     else
+    //     {
+    //         g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     if(fieldDefine->IsUnsignedField())
+    //     {
+    //         dataType.AppendFormat(" UNSIGNED");
+    //     }
+    //
+    //     return true;
+    // }
+    //
+    // if(fieldDefine->IsStringField())
+    // {
+    //     if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //     
+    //     if(UNLIKELY(!GetStringDataTypeBySize(fieldDefine->GetCapacitySize(), fieldDefine->IsTextField(), false, dataType)))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetStringDataTypeBySize fail field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     return true;
+    // }
+    //
+    // g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "not number, string, binary, bad field type field define:%s"), fieldDefine->ToString().c_str());
     return false;
 }
 
 bool MysqlFieldTypeHelper::TurnToMysqlDataType(const IStorageInfo *fieldDefine, KERNEL_NS::LibString &dataType)
 {
-    if(fieldDefine->IsPrimaryField())
-    {
-        if(fieldDefine->IsStringField())
-        {
-            if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
-            {
-                g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
-                return false;
-            }
-
-            if(UNLIKELY(!GetStringPrimaryDataTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
-            {
-                g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetPrimaryDataTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
-                return false;
-            }
-
-            if(dataType.Contain("("))
-                dataType = dataType.DragBefore("(");
-
-            return true;
-        }
-
-        if(fieldDefine->IsNumberField())
-        {
-            if(fieldDefine->IsInt8NumberField())
-            {
-                dataType.AppendFormat("TINYINT");
-            }
-            if(fieldDefine->IsInt16NumberField())
-            {
-                dataType.AppendFormat("SMALLINT");
-            }
-            if(fieldDefine->IsInt32NumberField())
-            {
-                dataType.AppendFormat("INT");
-            }
-            else if(fieldDefine->IsInt64NumberField())
-            {
-                dataType.AppendFormat("BIGINT");
-            }
-            else
-            {
-                g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
-                return false;
-            }
-
-            return true;
-        }
-
-        g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "primary key not number nor string, bad field type field define:%s"), fieldDefine->ToString().c_str());
-        return false;
-    }
-
-    if(fieldDefine->IsBinaryField())
-    {
-        if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define sz cant be zero field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        if(UNLIKELY(!GetFieldTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
-        {
-            g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetFieldTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        if(dataType.Contain("("))
-            dataType = dataType.DragBefore("(");
-
-        return true;
-    }
-
-    if(fieldDefine->IsNumberField())
-    {
-        if(fieldDefine->IsInt8NumberField())
-        {
-            dataType.AppendFormat("TINYINT");
-        }
-        if(fieldDefine->IsInt16NumberField())
-        {
-            dataType.AppendFormat("SMALLINT");
-        }
-        if(fieldDefine->IsInt32NumberField())
-        {
-            dataType.AppendFormat("INT");
-        }
-        else if(fieldDefine->IsInt64NumberField())
-        {
-            dataType.AppendFormat("BIGINT");
-        }
-        else if(fieldDefine->IsFloatNumberField())
-        {
-            dataType.AppendFormat("FLOAT");
-        }
-        else if(fieldDefine->IsDoubleNumberField())
-        {
-            dataType.AppendFormat("DOUBLE");
-        }
-        else
-        {
-            g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        return true;
-    }
-
-    if(fieldDefine->IsStringField())
-    {
-        if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-        
-        if(UNLIKELY(!GetStringDataTypeBySize(fieldDefine->GetCapacitySize(), fieldDefine->IsTextField(), false, dataType)))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetStringDataTypeBySize fail field define:%s"), fieldDefine->ToString().c_str());
-            return false;
-        }
-
-        if(dataType.Contain("("))
-            dataType = dataType.DragBefore("(");
-
-        return true;
-    }
-
-    g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "not number, string, binary, bad field type field define:%s"), fieldDefine->ToString().c_str());
+    return false;
+    
+    // if(fieldDefine->IsPrimaryField())
+    // {
+    //     if(fieldDefine->IsStringField())
+    //     {
+    //         if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
+    //         {
+    //             g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
+    //             return false;
+    //         }
+    //
+    //         if(UNLIKELY(!GetStringPrimaryDataTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
+    //         {
+    //             g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetPrimaryDataTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
+    //             return false;
+    //         }
+    //
+    //         if(dataType.Contain("("))
+    //             dataType = dataType.DragBefore("(");
+    //
+    //         return true;
+    //     }
+    //
+    //     if(fieldDefine->IsNumberField())
+    //     {
+    //         if(fieldDefine->IsInt8NumberField())
+    //         {
+    //             dataType.AppendFormat("TINYINT");
+    //         }
+    //         if(fieldDefine->IsInt16NumberField())
+    //         {
+    //             dataType.AppendFormat("SMALLINT");
+    //         }
+    //         if(fieldDefine->IsInt32NumberField())
+    //         {
+    //             dataType.AppendFormat("INT");
+    //         }
+    //         else if(fieldDefine->IsInt64NumberField())
+    //         {
+    //             dataType.AppendFormat("BIGINT");
+    //         }
+    //         else
+    //         {
+    //             g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
+    //             return false;
+    //         }
+    //
+    //         return true;
+    //     }
+    //
+    //     g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "primary key not number nor string, bad field type field define:%s"), fieldDefine->ToString().c_str());
+    //     return false;
+    // }
+    //
+    // if(fieldDefine->IsBinaryField())
+    // {
+    //     if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define sz cant be zero field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     if(UNLIKELY(!GetFieldTypeBySize(fieldDefine->GetCapacitySize(), dataType)))
+    //     {
+    //         g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetFieldTypeBySize fail, field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     if(dataType.Contain("("))
+    //         dataType = dataType.DragBefore("(");
+    //
+    //     return true;
+    // }
+    //
+    // if(fieldDefine->IsNumberField())
+    // {
+    //     if(fieldDefine->IsInt8NumberField())
+    //     {
+    //         dataType.AppendFormat("TINYINT");
+    //     }
+    //     if(fieldDefine->IsInt16NumberField())
+    //     {
+    //         dataType.AppendFormat("SMALLINT");
+    //     }
+    //     if(fieldDefine->IsInt32NumberField())
+    //     {
+    //         dataType.AppendFormat("INT");
+    //     }
+    //     else if(fieldDefine->IsInt64NumberField())
+    //     {
+    //         dataType.AppendFormat("BIGINT");
+    //     }
+    //     else if(fieldDefine->IsFloatNumberField())
+    //     {
+    //         dataType.AppendFormat("FLOAT");
+    //     }
+    //     else if(fieldDefine->IsDoubleNumberField())
+    //     {
+    //         dataType.AppendFormat("DOUBLE");
+    //     }
+    //     else
+    //     {
+    //         g_Log->Warn(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "unknown number, field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     return true;
+    // }
+    //
+    // if(fieldDefine->IsStringField())
+    // {
+    //     if(UNLIKELY(fieldDefine->GetCapacitySize() == 0))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "field define capacity cant be zero field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //     
+    //     if(UNLIKELY(!GetStringDataTypeBySize(fieldDefine->GetCapacitySize(), fieldDefine->IsTextField(), false, dataType)))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "GetStringDataTypeBySize fail field define:%s"), fieldDefine->ToString().c_str());
+    //         return false;
+    //     }
+    //
+    //     if(dataType.Contain("("))
+    //         dataType = dataType.DragBefore("(");
+    //
+    //     return true;
+    // }
+    //
+    // g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "not number, string, binary, bad field type field define:%s"), fieldDefine->ToString().c_str());
     return false;
 }
 
 KERNEL_NS::CreateTableSqlBuilder *MysqlFieldTypeHelper::NewCreateTableSqlBuilder(const KERNEL_NS::LibString &dbName, const IStorageInfo *storageInfo)
 {
-    const auto &tableName = storageInfo->GetTableName();
-    KERNEL_NS::SmartPtr<KERNEL_NS::CreateTableSqlBuilder, KERNEL_NS::AutoDelMethods::CustomDelete> createBuilder = KERNEL_NS::CreateTableSqlBuilder::NewThreadLocal_CreateTableSqlBuilder();
-    createBuilder.SetClosureDelegate([](void *p){
-        auto ptr = reinterpret_cast<KERNEL_NS::CreateTableSqlBuilder *>(p);
-        KERNEL_NS::CreateTableSqlBuilder::DeleteThreadLocal_CreateTableSqlBuilder(ptr);
-    });
+    return NULL;
+    // const auto &tableName = storageInfo->GetTableName();
+    // KERNEL_NS::SmartPtr<KERNEL_NS::CreateTableSqlBuilder, KERNEL_NS::AutoDelMethods::CustomDelete> createBuilder = KERNEL_NS::CreateTableSqlBuilder::NewThreadLocal_CreateTableSqlBuilder();
+    // createBuilder.SetClosureDelegate([](void *p){
+    //     auto ptr = reinterpret_cast<KERNEL_NS::CreateTableSqlBuilder *>(p);
+    //     KERNEL_NS::CreateTableSqlBuilder::DeleteThreadLocal_CreateTableSqlBuilder(ptr);
+    // });
+    //
+    // createBuilder->DB(dbName).Table(tableName);
+    // auto &fieldInfos = storageInfo->GetSubStorageInfos();
+    // for(auto subStorageInfo : fieldInfos)
+    // {
+    //     KERNEL_NS::LibString dataType;
+    //     if(UNLIKELY(!MysqlFieldTypeHelper::MakeFieldDescribe(subStorageInfo, dataType)))
+    //     {
+    //         g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "MakeFieldDescribe fail storage info :%s"), storageInfo->ToString().c_str());
+    //         return NULL;
+    //     }
+    //
+    //     createBuilder->Field(dataType);
+    //
+    //     if(subStorageInfo->IsPrimaryField())
+    //         createBuilder->PrimaryKey(subStorageInfo->GetFieldName());
+    //     if(subStorageInfo->IsUniqueKeyField())
+    //     {
+    //         createBuilder->Unique(KERNEL_NS::LibString("uni_") + subStorageInfo->GetFieldName(), {subStorageInfo->GetFieldName()});
+    //     }
+    //     if(subStorageInfo->IsIndexField())
+    //     {
+    //         createBuilder->Index(KERNEL_NS::LibString("index_") + subStorageInfo->GetFieldName(), {subStorageInfo->GetFieldName()});
+    //     }
+    // }
+    // createBuilder->Comment(storageInfo->GetComment());
 
-    createBuilder->DB(dbName).Table(tableName);
-    auto &fieldInfos = storageInfo->GetSubStorageInfos();
-    for(auto subStorageInfo : fieldInfos)
-    {
-        KERNEL_NS::LibString dataType;
-        if(UNLIKELY(!MysqlFieldTypeHelper::MakeFieldDescribe(subStorageInfo, dataType)))
-        {
-            g_Log->Error(LOGFMT_NON_OBJ_TAG(MysqlFieldTypeHelper, "MakeFieldDescribe fail storage info :%s"), storageInfo->ToString().c_str());
-            return NULL;
-        }
-
-        createBuilder->Field(dataType);
-
-        if(subStorageInfo->IsPrimaryField())
-            createBuilder->PrimaryKey(subStorageInfo->GetFieldName());
-        if(subStorageInfo->IsUniqueKeyField())
-        {
-            createBuilder->Unique(KERNEL_NS::LibString("uni_") + subStorageInfo->GetFieldName(), {subStorageInfo->GetFieldName()});
-        }
-        if(subStorageInfo->IsIndexField())
-        {
-            createBuilder->Index(KERNEL_NS::LibString("index_") + subStorageInfo->GetFieldName(), {subStorageInfo->GetFieldName()});
-        }
-    }
-    createBuilder->Comment(storageInfo->GetComment());
-
-    return createBuilder.pop();
+    // return createBuilder.pop();
 }
 
 bool MysqlFieldTypeHelper::CheckCanSupportMysqlDataType(const KERNEL_NS::LibString &dataType)
 {
-    return StorageFlagType::CheckCanSupportMysqlDataType(dataType);
+    return false;
+    //return StorageFlagType::CheckCanSupportMysqlDataType(dataType);
 }
 
 SERVICE_END

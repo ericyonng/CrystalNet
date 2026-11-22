@@ -1,0 +1,96 @@
+/*!
+ * MIT License
+ *
+ * Copyright (c) 2020 ericyonng<120453674@qq.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Date: 2026-11-22
+ * Author: CrystalNet
+ * Description: HTTP/1.1增量解析器
+*/
+
+#ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_PARSER_H__
+#define __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_PARSER_H__
+
+#pragma once
+
+#include <OptionComp/Http/HttpRequest.h>
+#include <OptionComp/Http/HttpResponse.h>
+#include <kernel/common/status.h>
+
+KERNEL_BEGIN
+
+class HttpParser
+{
+public:
+    explicit HttpParser(Int32 mode, UInt64 maxHeaderBytes = HttpDefaultLimit::MAX_HEADER_BYTES, UInt64 maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES);
+    ~HttpParser();
+
+    HttpParser(const HttpParser &) = delete;
+    HttpParser &operator=(const HttpParser &) = delete;
+
+    Int32 Append(const Byte8 *data, UInt64 len);
+    Int32 ParseNext(HttpMessage *&message);
+    Int32 FinishEof(HttpMessage *&message);
+    void SetHeadResponse(bool isHead);
+    bool ConsumeExpect100Continue();
+    bool IsEofBody() const;
+
+private:
+    enum Stage : Int32
+    {
+        Start = 0,
+        FixedBody,
+        ChunkSize,
+        ChunkData,
+        ChunkDataEnd,
+        ChunkTrailer,
+        EofBody,
+        Error,
+    };
+
+    Int32 _ParseStart(HttpMessage *&message);
+    Int32 _ParseFixedBody(HttpMessage *&message);
+    Int32 _ParseChunkSize();
+    Int32 _ParseChunkData();
+    Int32 _ParseChunkDataEnd();
+    Int32 _ParseChunkTrailer(HttpMessage *&message);
+    Int32 _Complete(HttpMessage *&message);
+    Int32 _Fail(Int32 errCode);
+    void _ResetMessage();
+
+private:
+    Int32 _mode;
+    UInt64 _maxHeaderBytes;
+    UInt64 _maxBodyBytes;
+    LibString _buffer;
+    HttpMessage *_current;
+    Stage _stage;
+    Int32 _errCode;
+    UInt64 _bodyRemaining;
+    UInt64 _chunkRemaining;
+    UInt64 _trailerBytes;
+    bool _headResponse;
+    bool _expect100Continue;
+};
+
+KERNEL_END
+
+#endif

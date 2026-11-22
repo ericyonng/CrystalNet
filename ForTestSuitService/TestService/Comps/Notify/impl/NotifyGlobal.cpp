@@ -30,7 +30,7 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/Notify/impl/NotifyGlobal.h>
 #include <Comps/Notify/impl/NotifyGlobalFactory.h>
@@ -63,11 +63,10 @@ void NotifyGlobal::SendNotify(UInt64 userId, const KERNEL_NS::LibString &titleId
 , const KERNEL_NS::LibString &contentId
 , const std::vector<VariantParam> &contentParams)
 {
-    auto guidMgr = GetGlobalSys<IGlobalUidMgr>();
     const auto &nowTime = KERNEL_NS::LibTime::Now();
     UserNotifyDataItem item;
     item.set_createtime(nowTime.GetMilliTimestamp());
-    item.set_notifyid(guidMgr->NewGuid());
+    item.set_notifyid(0);
     item.set_notifytitlewordid(titleId.GetRaw());
     
     for(auto &titleParam : titleParams)

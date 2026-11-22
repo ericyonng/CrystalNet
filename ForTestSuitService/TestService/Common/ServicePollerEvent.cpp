@@ -26,7 +26,7 @@
  * Description: TestService 的消息
 */
 #include <pch.h>
-#include <service/TestService/Common/ServicePollerEvent.h>
+#include <ForTestSuitService/TestService/Common/ServicePollerEvent.h>
 
 SERVICE_BEGIN
 

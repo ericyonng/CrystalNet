@@ -28,7 +28,7 @@
 #include <kernel/kernel.h>
 #include <service_common/ServiceCommon.h>
 #include <service/common/common.h>
-#include <service/TestService/Common/ServiceCommon.h>
+#include <TestService/Common/ServiceCommon.h>
 
 #include <Comps/Plugin/Impl/PluginMgr.h>
 #include <Comps/Plugin/Impl/PluginMgrFactory.h>
@@ -157,8 +157,8 @@ void PluginMgr::_OnGlobalSysClose()
 void PluginMgr::_OnHotfixPlugin(KERNEL_NS::PollerEvent *ev)
 {
     auto hotfixEv = ev->CastTo<KERNEL_NS::HotfixShareLibraryEvent>();
-    if(!hotfixEv->_hotfixKey.Contain(_hotfixKey))
-        return;
+    // if(!hotfixEv->_hotfixKey.Contain(_hotfixKey))
+    //     return;
 
     CLOG_INFO("a hot fix event come in, hotfix library:%p, service id:%llu", hotfixEv->_shareLib->GetLibrary(), GetService()->GetServiceId());
     
@@ -867,7 +867,6 @@ void PluginMgr::_WindowsAddCmd()
         }
 
         auto ev = KERNEL_NS::HotfixShareLibraryEvent::New_HotfixShareLibraryEvent();
-        ev->_hotfixKey = hotfixKey;
         ev->_shareLib = std::move(newShareLibrary);
         app->GetComp<KERNEL_NS::IServiceProxy>()->PostMsg(serviceId, ev);
     });
@@ -973,7 +972,6 @@ void PluginMgr::_LinuxAddCmd()
         CLOG_INFO("plugin hotfix message post to service:%llu, file name:%s, loaded lib:%p", serviceId, path.c_str(), newShareLibrary->GetLibrary());
 
         auto ev = KERNEL_NS::HotfixShareLibraryEvent::New_HotfixShareLibraryEvent();
-        ev->_hotfixKey = hotfixKey;
         ev->_shareLib = std::move(newShareLibrary);
         app->GetComp<KERNEL_NS::IServiceProxy>()->PostMsg(serviceId, ev);
     });

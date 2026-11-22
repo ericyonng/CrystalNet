@@ -55,7 +55,7 @@ void LibraryMgrMongoStorage::Release()
 Int32 LibraryMgrMongoStorage::_OnHostInit()
 {
     // 设置持久化回调
-    SetOnSaveCb<LibraryMgr>(&LibraryMgr::OnSave);
+    // SetOnSaveCb<LibraryMgr>(&LibraryMgr::OnSave);
     return Status::Success;
 }
 

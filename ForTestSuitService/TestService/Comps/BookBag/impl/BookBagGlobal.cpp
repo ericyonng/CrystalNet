@@ -33,7 +33,6 @@
 
 #include <Comps/BookBag/impl/BookBagGlobal.h>
 #include <Comps/BookBag/impl/BookBagGlobalFactory.h>
-#include <Comps/BookBag/impl/BookBagGlobalStorageFactory.h>
 #include <protocols/protocols.h>
 #include <Comps/User/User.h>
 #include <Comps/UserSys/UserSys.h>
@@ -59,18 +58,17 @@ void BookBagGlobal::Release()
 
 void BookBagGlobal::OnRegisterComps()
 {
-    RegisterComp<BookBagGlobalStorageFactory>();
 }
-
-Int32 BookBagGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
-{
-    return Status::Success;
-}
-
-Int32 BookBagGlobal::OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
-{
-    return Status::Success;
-}
+//
+// Int32 BookBagGlobal::OnLoaded(UInt64 key, const KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db)
+// {
+//     return Status::Success;
+// }
+//
+// Int32 BookBagGlobal::OnSave(UInt64 key, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> &db) const
+// {
+//     return Status::Success;
+// }
     
 Int32 BookBagGlobal::_OnGlobalSysInit()
 {

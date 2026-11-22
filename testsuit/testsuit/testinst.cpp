@@ -28,7 +28,7 @@
 */
 
 #include <pch.h>
-#include <service/TestService/service.h>
+#include <TestService/service.h>
 #include <testsuit/testinst.h>
 #include <service_common/common/KernelForService.h>
 

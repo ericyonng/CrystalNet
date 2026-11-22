@@ -1,6 +1,6 @@
 #include <pch.h>
-#include <service/Client/Comps/SendLog/Impl/SendLog.h>
-#include <service/Client/Comps/SendLog/Impl/SendLogFactory.h>
+#include <Client/Comps/SendLog/Impl/SendLog.h>
+#include <Client/Comps/SendLog/Impl/SendLogFactory.h>
 #include <protocols/protocols.h>
 #include <Comps/User/user.h>
 
