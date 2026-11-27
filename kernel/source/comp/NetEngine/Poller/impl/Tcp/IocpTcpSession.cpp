@@ -126,6 +126,10 @@ void IocpTcpSession::OnSend(IoEvent &io)
         {
             _MaskClose(CloseSessionInfo::SEND_ERROR);
             ForbidSend();
+
+            // 网络异常断开确认所有的
+            ConfirmSendingBytes(_sendingBytes);
+            
             _dirtyHelper->Clear(this, PollerDirty::WRITE);
             g_Log->NetWarn(LOGFMT_OBJ_TAG("send completion with bytes trans below equal zero! session:%s"), ToString().c_str());
             return;
@@ -138,6 +142,14 @@ void IocpTcpSession::OnSend(IoEvent &io)
 
         _pollerMgr->AddSendBytes(io._bytesTrans);
         ioData->_tlStream->ShiftReadPos(io._bytesTrans);
+
+        // 确认传输字节数
+        ConfirmSendingBytes(io._bytesTrans);
+
+        // 可能只发了部分, 剩余的会重新提交, 避免重复计算, 应该回滚
+        auto rollbackBytes = static_cast<Int64>( ioData->_wsaBuff.len - io._bytesTrans);
+        if(rollbackBytes > 0)
+            RollbackSendingBytes(rollbackBytes);
 
         // 重用
         if(!ioData->_tlStream->IsReadFull())
@@ -212,13 +224,19 @@ void IocpTcpSession::OnSend(IoEvent &io)
             }
 
             if(LIKELY(totalSendBytes))
+            {
+                // 提交发送字节数, 由于是同步发送, 所以没有完成通知,在windows下没所谓, 超时之后数据大概率也发送完了, 毕竟windows不是生产环境不需要太准确
+                AddSendingBytes(static_cast<Int64>(totalSendBytes));
+
                 _pollerMgr->AddSendBytes(totalSendBytes);
+            }
 
             if(ret != Status::Success && ret != Status::SockError_EAGAIN_OR_EWOULDBLOCK)
             {
                 _MaskClose(CloseSessionInfo::SEND_ERROR);
                 _dirtyHelper->Clear(this, PollerDirty::WRITE);
                 ForbidSend();
+
                 g_Log->NetWarn(LOGFMT_OBJ_TAG("zero wsasend iocp completiong back and call SyncSend with a error ret:%d, session:%s"), ret, ToString().c_str());
                 return;
             }
@@ -632,7 +650,13 @@ void IocpTcpSession::_PostSendStream(LibStreamTL *&newStream)
     newIo->_sock = GetSock()->GetSock();
     newIo->_tlStream = newStream;
     newIo->_wsaBuff.buf = KernelCastTo<Byte8>(newStream->GetReadBegin());
-    newIo->_wsaBuff.len = static_cast<ULONG>(newStream->GetReadableSize());
+
+    auto len = newStream->GetReadableSize();
+    newIo->_wsaBuff.len = static_cast<ULONG>(len);
+
+    // 提交给内核但还没确认的字节数
+    AddSendingBytes(len);
+    
     auto errCode = SocketUtil::PostSend(newIo);
     if(errCode != Status::Success)
     {
@@ -659,10 +683,16 @@ void IocpTcpSession::_PostSendStream(LibStreamTL *&newStream)
                 newStream =  NULL;
             }
 
+            // 回退字节数
+            RollbackSendingBytes(len);
+
             errCode = SocketUtil::PostSend(newIo);
         }
         else if(errCode != Status::SockError_Pending)
         {// 其他错误
+            // 回退字节数
+            RollbackSendingBytes(len);
+            
             auto err = SystemUtil::GetErrNo(true);
             const auto &errStr = SystemUtil::GetErrString(err);
             g_Log->NetError(LOGFMT_OBJ_TAG("PostSend with a error errCode:%d, errInfo:%d,%s session:%s"), errCode, err, errStr.c_str(), ToString().c_str());

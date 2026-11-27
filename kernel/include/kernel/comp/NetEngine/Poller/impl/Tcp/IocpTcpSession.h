@@ -36,8 +36,6 @@
 #if CRYSTAL_TARGET_PLATFORM_WINDOWS
 
 #include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
-#include <kernel/comp/LibList.h>
-#include <kernel/comp/LibStream.h>
 
 KERNEL_BEGIN
 
@@ -67,9 +65,6 @@ public:
     void OnSend(IoEvent &io);
     void OnRecv(IoEvent &io);
     void ContinueRecv();
-
-    bool HasDataToRecv() const;
-    bool HasDataToSend() const;
 
     virtual LibString ToString() const;
 
@@ -104,25 +99,6 @@ ALWAYS_INLINE void IocpTcpSession::SetServiceProxy(IServiceProxy *serviceProxy)
 ALWAYS_INLINE void IocpTcpSession::SetPollerMgr(IPollerMgr *pollerMgr)
 {
     _pollerMgr = pollerMgr;
-}
-
-ALWAYS_INLINE bool IocpTcpSession::HasDataToRecv() const
-{
-    if(_recvBuffers && !_recvBuffers->IsEmpty())
-        return true;
-
-    return false;
-}
-
-ALWAYS_INLINE bool IocpTcpSession::HasDataToSend() const
-{
-    if(_lastSendLeft && !_lastSendLeft->IsReadFull())
-        return true;
-
-    if(_sendPacketList && !_sendPacketList->IsEmpty())
-        return true;
-
-    return false;
 }
 
 KERNEL_END

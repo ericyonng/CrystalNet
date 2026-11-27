@@ -207,8 +207,6 @@ void EpollTcpPoller::Release()
 
 void EpollTcpPoller::OnRegisterComps()
 {
-    // 注册poller组件
-    RegisterComp<PollerFactory>();
     RegisterComp<IpRuleMgrFactory>();
 }
 
@@ -1035,6 +1033,8 @@ void EpollTcpPoller::_OnMonitor(PollerEvent *ev)
             if(!session->HasDataToRecv())
                 session->ForbidRecv();
             session->ForbidSend();
+            // 确认所有字节数
+            session->ConfirmAllSendingBytes();
 
             g_Log->NetWarn(LOGFMT_OBJ_TAG("session:%s epollhup or epollerr happen."), session->ToString().c_str());
             

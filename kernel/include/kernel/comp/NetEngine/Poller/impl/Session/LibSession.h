@@ -40,6 +40,7 @@
 #include <kernel/comp/NetEngine/Poller/Defs/CloseSessionInfo.h>
 #include <kernel/comp/Cpu/LibCpuCounter.h>
 #include <kernel/comp/LibList.h>
+#include <kernel/comp/LibStream.h>
 
 KERNEL_BEGIN
 
@@ -88,6 +89,9 @@ class KERNEL_EXPORT LibSession
     POOL_CREATE_OBJ_DEFAULT(LibSession);
 
 public:
+    // 发送待确认超时时间
+    static constexpr Int64 SendingTimeoutIntervalMs = 10000;
+    
     LibSession(UInt64 sessionId, bool isLinker, bool isConnectToRemote);
     virtual ~LibSession();
 
@@ -164,6 +168,23 @@ public:
 
     bool CheckUpdateRecvSpeed();
 
+    bool HasDataToRecv() const;
+    bool HasDataToSend() const;
+
+    // 已发送的字节数(内部有超时确认, 为了避免发送了网络很差长时间不确认的情况)
+    Int64 GetAlreadySendBytes() const;
+    // 还有待确认的正在发送的数据
+    bool HasSendBytesWaitConfirm() const;
+
+    // 回退提交的字节数
+    void RollbackSendingBytes(Int64 bytes) const;
+    // 提交未确认的字节数
+    void AddSendingBytes(Int64 bytes) const;
+    void SetSendingBytes(Int64 bytes) const;
+    // 确认字节数
+    void ConfirmSendingBytes(Int64 bytes) const;
+    void ConfirmAllSendingBytes() const;
+    
 private:
     void _Destroy();
 
@@ -199,6 +220,13 @@ protected:
     LibCpuCounter _recvLastCpuTime;
     Int64 _currentTokenNumber;
     ISessionBridge *_bridge;
+
+    // 已发送的数据(内核回调确认发送的总字节数)
+    mutable Int64 _alreadySendBytes;
+    // 正在发送的字节数(提交到内核待确认的字节数)
+    mutable Int64 _sendingBytes;
+    // 正在发送中的数据过期时间, 过期后正在发送的数据在判断已发送的数据接口时自动算到已发送, 并清零sendingBytes, 下次即使内核回调确认时也不会将正在发送的字节数合到alreadySend(超时每次叠加10秒, 当内核确认完整后移除超时时间)
+    mutable Int64 _sendingTimeout;
 };
 
 ALWAYS_INLINE LibSocket *LibSession::GetSock()
@@ -465,6 +493,29 @@ ALWAYS_INLINE bool LibSession::CheckUpdateRecvSpeed()
     }
 
     return (--_currentTokenNumber) >= 0;
+}
+
+
+ALWAYS_INLINE bool LibSession::HasDataToRecv() const
+{
+    if(_recvBuffers && !_recvBuffers->IsEmpty())
+        return true;
+
+    return false;
+}
+
+ALWAYS_INLINE bool LibSession::HasDataToSend() const
+{
+    if(_lastSendLeft && !_lastSendLeft->IsReadFull())
+        return true;
+
+    if(_sendPacketList && !_sendPacketList->IsEmpty())
+        return true;
+
+    if(HasSendBytesWaitConfirm())
+        return true;
+
+    return false;
 }
 
 KERNEL_END

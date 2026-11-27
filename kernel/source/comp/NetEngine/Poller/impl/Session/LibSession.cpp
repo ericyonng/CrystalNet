@@ -64,6 +64,9 @@ LibSession::LibSession(UInt64 sessionId, bool isLinker, bool isConnectToRemote)
 ,_streamCtrlMask(0)
 ,_currentTokenNumber(0)
 ,_bridge(NULL)
+,_alreadySendBytes(0)
+,_sendingBytes(0)
+,_sendingTimeout(0)
 {
 
 }
@@ -187,6 +190,112 @@ void LibSession::_Destroy()
     }
 
     _streamCtrlMask = 0;
+}
+
+
+Int64 LibSession::GetAlreadySendBytes() const
+{
+    // 过期了就汇总到已发送
+    if(_sendingBytes)
+    {
+        auto now = LibTime::NowMilliTimestamp();
+        if(now >= _sendingTimeout)
+        {
+            _alreadySendBytes += _sendingBytes;
+            _sendingBytes = 0;
+            _sendingTimeout = 0;
+        }
+    }
+
+    return _alreadySendBytes;
+}
+
+bool LibSession::HasSendBytesWaitConfirm() const
+{
+    UNUSED(GetAlreadySendBytes());
+    return _sendingBytes != 0;
+}
+
+void LibSession::RollbackSendingBytes(Int64 bytes) const
+{
+    if(UNLIKELY(bytes < 0))
+        return;
+    
+    _sendingBytes -= bytes;
+    if(UNLIKELY(_sendingBytes <= 0))
+    {
+        _sendingTimeout = 0;
+        _sendingBytes = 0;
+    }
+}
+
+
+void LibSession::AddSendingBytes(Int64 bytes) const
+{
+    _sendingBytes += bytes;
+
+    auto nowTime = LibTime::NowMilliTimestamp();
+    if(UNLIKELY(_sendingTimeout < nowTime))
+    {
+        _sendingTimeout = nowTime;
+    }
+
+    // 最大不超过1分钟,避免未知的意外
+    if(LIKELY(_sendingTimeout - nowTime <= 60000))
+    {
+        // 每次递增 SendingTimeoutIntervalMs
+        _sendingTimeout += SendingTimeoutIntervalMs;
+    }
+}
+
+void LibSession::SetSendingBytes(Int64 bytes) const
+{
+    if(UNLIKELY(_sendingBytes == bytes))
+        return;
+
+    // 缓冲区待发送的增加了
+    if(bytes > _sendingBytes)
+    {
+        AddSendingBytes(bytes - _sendingBytes);
+        return;
+    }
+
+    // 待发送的减少了, 则需要确认已发送的数据
+    ConfirmSendingBytes(_sendingBytes - bytes);
+}
+
+
+void LibSession::ConfirmSendingBytes(Int64 bytes) const
+{
+    _alreadySendBytes += bytes;
+    _sendingBytes -= bytes;
+    if(UNLIKELY(_sendingBytes <= 0))
+    {
+        // 过量了回调
+        _alreadySendBytes += _sendingBytes;
+        
+        _sendingBytes = 0;
+        _sendingTimeout = 0;
+        return;
+    }
+
+    auto nowTime = LibTime::NowMilliTimestamp();
+    if(UNLIKELY(_sendingTimeout < nowTime))
+    {
+        _sendingTimeout = nowTime;
+    }
+
+    // 最大不超过1分钟,避免未知的意外
+    if(LIKELY(_sendingTimeout - nowTime <= 60000))
+    {
+        // 每次递增10秒
+        _sendingTimeout += SendingTimeoutIntervalMs;
+    }
+}
+
+void LibSession::ConfirmAllSendingBytes() const
+{
+    ConfirmSendingBytes(_sendingBytes);
 }
 
 KERNEL_END

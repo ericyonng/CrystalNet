@@ -206,7 +206,7 @@ void TestInst::Run(int argc, char const *argv[])
     // 安装loghook
     // g_Log->InstallBeforeLogHookFunc(KERNEL_NS::LogLevel::Debug, &DebugLogHookBefore);
 
-    KERNEL_NS::KernelUtil::Start();
+    SERVICE_COMMON_NS::KernelForService::Start();
 
     // // TODO:analyze argv参数 使用lua分析
     KERNEL_NS::LibString testInstInfo;
@@ -364,7 +364,7 @@ void TestInst::Run(int argc, char const *argv[])
     // pool->Start(true, 4);
 
     KERNEL_NS::SystemUtil::ThreadSleep(5000);
-    KERNEL_NS::KernelUtil::Destroy();
+    SERVICE_COMMON_NS::KernelForService::Destroy();
     
     printf("\ntest case finish.\n");
     getchar();

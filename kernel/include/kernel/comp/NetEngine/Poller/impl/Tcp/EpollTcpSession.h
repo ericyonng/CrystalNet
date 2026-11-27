@@ -36,8 +36,6 @@
 #if CRYSTAL_TARGET_PLATFORM_LINUX
 
 #include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
-#include <kernel/comp/LibList.h>
-#include <kernel/comp/LibStream.h>
 
 KERNEL_BEGIN
 
@@ -67,14 +65,14 @@ public:
     void ContinueSend();
     void OnRecv();
 
-    bool HasDataToRecv() const;
-    bool HasDataToSend() const;
-
 private:
     // return:continue to send packets
     bool _SendStream(LibStream<_Build::TL> *&stream, UInt64 &handledBytes);
     Int32 _DoSend(const Byte8 *buffer, Int64 bufferSize, UInt64 &handledBytes);
     void _SendPackets(UInt64 &handledBytes);
+
+    // 获取socket发送缓冲区待发送字节数
+    Int64 _GetKernelPendingSendBuffBytes() const;
 
     void _OnRecved();
 
@@ -100,24 +98,6 @@ ALWAYS_INLINE void EpollTcpSession::SetPollerMgr(IPollerMgr *pollerMgr)
     _pollerMgr = pollerMgr;
 }
 
-ALWAYS_INLINE bool EpollTcpSession::HasDataToRecv() const
-{
-    if(_recvBuffers && !_recvBuffers->IsEmpty())
-        return true;
-
-    return false;
-}
-
-ALWAYS_INLINE bool EpollTcpSession::HasDataToSend() const
-{
-    if(_lastSendLeft && !_lastSendLeft->IsReadFull())
-        return true;
-
-    if(_sendPacketList && !_sendPacketList->IsEmpty())
-        return true;
-
-    return false;
-}
 
 KERNEL_END
 
