@@ -22,8 +22,8 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
- * Description: 多监听协程HTTP服务器
+ * Author: Eric Yonng
+ * Description: 外部网络环境驱动的多监听协程HTTP服务器
 */
 
 #ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_SERVICE_H__
@@ -33,10 +33,6 @@
 
 #include <OptionComp/Http/Interface/IHttpService.h>
 #include <OptionComp/Http/Impl/HttpRuntime.h>
-#include <OptionComp/Http/Impl/HttpSessionContext.h>
-#include <map>
-#include <unordered_map>
-#include <unordered_set>
 
 KERNEL_BEGIN
 
@@ -47,11 +43,15 @@ public:
     ~HttpService() override;
     void Release() override;
 
+    void SetNetworkEnv(Poller *poller, IPollerMgr *pollerMgr) override;
     CoTask<HttpListenResult> AddListen(const LibString &url) override;
     void Route(Int32 method, const LibString &path, Handler *handler) override;
     void SetNotFoundHandler(Handler *handler) override;
     void SetTlsCert(const LibString &certFile, const LibString &keyFile) override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
+#ifdef ENABLE_TEST_SERVICE
+    void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs);
+#endif
     void Shutdown() override;
 
     template<typename LambdaType>
@@ -73,26 +73,7 @@ public:
     }
 
 private:
-    CoTask<HttpListenResult> _WaitListen(HttpListenRef pendingRef);
-    static CoTask<void> _DriveListen(HttpRuntime *runtime, HttpPendingListen *pending);
-    CoTask<void> _HandleRequest(HttpSessionContext *context, HttpRequest *request, HttpResponse *response);
-    void _EnsureHandlers();
-    void _OnSessionCreated(SessionCreatedEvent *created);
-    void _OnSessionDestroy(UInt64 sessionId, Int32 closeReason);
-    void _OnRequest(UInt64 sessionId, HttpRequest *request);
-    void _StartNext(HttpSessionContext *context);
-    void _FinishRequest(HttpSessionContext *context);
-    LibString _MakeRouteKey(Int32 method, const LibString &path) const;
-
-private:
     HttpRuntime *_runtime;
-    bool _handlersReady;
-    std::atomic_bool _closing;
-    std::unordered_map<LibString, Handler *> _routes;
-    Handler *_notFoundHandler;
-    std::unordered_map<UInt64, HttpSessionContext *> _sessions;
-    std::unordered_set<UInt64> _listenSessionIds;
-    std::unordered_set<HttpPendingListen *> _pendingListens;
 };
 
 KERNEL_END

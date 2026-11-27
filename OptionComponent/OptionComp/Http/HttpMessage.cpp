@@ -22,7 +22,7 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
+ * Author: Eric Yonng
  * Description: HTTP报文公共基类实现
 */
 

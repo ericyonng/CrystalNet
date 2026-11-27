@@ -22,7 +22,7 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
+ * Author: Eric Yonng
  * Description: HTTP客户端组件工厂
 */
 

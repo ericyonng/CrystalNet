@@ -22,22 +22,26 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
- * Description: HTTP客户端Pending实现
+ * Author: Eric Yonng
+ * Description: HTTP运行时请求上下文与CoLocker结果等待实现
 */
 
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpPendingRequest.h>
+#include <OptionComp/Http/Impl/HttpRuntime.h>
 #include <kernel/common/macro.h>
 
 KERNEL_BEGIN
 
-HttpPendingRequest::HttpPendingRequest()
-    :_timeout(TimeSlice::FromSeconds(30))
+HttpPendingRequest::HttpPendingRequest(HttpRuntime *runtime)
+    :_runtime(runtime)
+    ,_timeout(TimeSlice::FromSeconds(30))
     ,_refs(1)
-    ,_completionClaimed(false)
     ,_completed(false)
 {
+    _resultLocker = CoLocker::NewThreadLocal_CoLocker();
+    if(_runtime)
+        _runtime->Retain();
 }
 
 HttpPendingRequest::~HttpPendingRequest()
@@ -45,74 +49,58 @@ HttpPendingRequest::~HttpPendingRequest()
     if(_request)
         _request->Release();
     _request = NULL;
+    if(_timer)
+    {
+        _timer->Cancel();
+        LibTimer::DeleteThreadLocal_LibTimer(_timer);
+        _timer = NULL;
+    }
+    if(_handshakeLocker)
+    {
+        _handshakeLocker->Release();
+        _handshakeLocker = NULL;
+    }
+    if(_resultLocker)
+    {
+        _resultLocker->Release();
+        _resultLocker = NULL;
+    }
+    if(_runtime)
+    {
+        _runtime->Release();
+        _runtime = NULL;
+    }
 }
 
 void HttpPendingRequest::AddRef()
 {
-    _refs.fetch_add(1, std::memory_order_acq_rel);
+    ++_refs;
 }
 
 void HttpPendingRequest::Release()
 {
-    if(_refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    if(--_refs == 0)
         CRYSTAL_DELETE(this);
 }
 
 bool HttpPendingRequest::Complete(Int32 errCode, const HttpResponse *response)
 {
-    if(_completionClaimed.exchange(true, std::memory_order_acq_rel))
+    if(_completed)
         return false;
 
     _result._errCode = errCode;
     _result._hasResponse = response != NULL;
     if(response)
         _result._response = *response;
-    _completed.store(true, std::memory_order_release);
-
-    _waitLck.Lock();
-    auto *locker = _waitLocker;
-    if(locker)
-        locker->Sinal();
-    _waitLck.Unlock();
+    _completed = true;
+    if(_resultLocker)
+        _resultLocker->Sinal();
     return true;
 }
 
 bool HttpPendingRequest::IsCompleted() const
 {
-    return _completed.load(std::memory_order_acquire);
+    return _completed;
 }
-
-HttpPendingRef::HttpPendingRef(HttpPendingRequest *pending)
-    :_pending(pending)
-{
-    if(_pending)
-        _pending->AddRef();
-}
-
-HttpPendingRef::~HttpPendingRef()
-{
-    if(_pending)
-        _pending->Release();
-    _pending = NULL;
-}
-
-HttpPendingRef::HttpPendingRef(HttpPendingRef &&other) noexcept
-    :_pending(other._pending)
-{
-    other._pending = NULL;
-}
-
-HttpPendingRef &HttpPendingRef::operator=(HttpPendingRef &&other) noexcept
-{
-    if(this == &other)
-        return *this;
-    if(_pending)
-        _pending->Release();
-    _pending = other._pending;
-    other._pending = NULL;
-    return *this;
-}
-
-HttpPendingRequest *HttpPendingRef::Get() const { return _pending; }
 
 KERNEL_END

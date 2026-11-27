@@ -22,7 +22,7 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
+ * Author: Eric Yonng
  * Description: HTTP服务器组件接口
 */
 
@@ -39,6 +39,9 @@
 
 KERNEL_BEGIN
 
+class Poller;
+class IPollerMgr;
+
 class IHttpService : public CompObject
 {
 public:
@@ -47,6 +50,8 @@ public:
 
     using Handler = IDelegate<CoTask<void>, HttpRequest *, HttpResponse *>;
 
+    // 注入外部持有的网络环境，HTTP 不创建线程或 PollerMgr
+    virtual void SetNetworkEnv(Poller *poller, IPollerMgr *pollerMgr) = 0;
     virtual CoTask<HttpListenResult> AddListen(const LibString &url) = 0;
     virtual void Route(Int32 method, const LibString &path, Handler *handler) = 0;
     virtual void SetNotFoundHandler(Handler *handler) = 0;

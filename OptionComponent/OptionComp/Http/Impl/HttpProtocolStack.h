@@ -22,8 +22,8 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
- * Description: HTTP/1.1与TLS Session协议栈
+ * Author: Eric Yonng
+ * Description: HTTP/1.1与TLS共享协议栈
 */
 
 #ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_PROTOCOL_STACK_H__
@@ -38,6 +38,9 @@
 #include <kernel/comp/NetEngine/LibPacket.h>
 #include <kernel/comp/Delegate/IDelegate.h>
 #include <openssl/ssl.h>
+#include <unordered_map>
+#include <vector>
+#include <atomic>
 
 KERNEL_BEGIN
 
@@ -49,7 +52,7 @@ public:
     using PacketHandler = IDelegate<void, LibPacket *>;
     using CloseHandler = IDelegate<void, UInt64, Int32>;
 
-    HttpProtocolStack(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+    explicit HttpProtocolStack(Int32 mode);
     ~HttpProtocolStack() override;
 
     void Release() override;
@@ -58,36 +61,37 @@ public:
     ICoderFactory *GetCoderFactory(Int32 opcode) override;
     void RegisterCoderFactory(Int32 opcode, ICoderFactory *factory) override;
 
-    Int32 StartTlsClient(const LibString &host);
-    void FinishEof(Int32 closeReason);
+    void Init(const std::vector<UInt64> &pollerIds);
+    void SetTlsContext(HttpTlsContext *tlsContext);
+    void SetMaxBodyBytes(UInt64 maxBodyBytes);
+    Int32 StartTlsClient(UInt64 pollerId, UInt64 sessionId, const LibString &host);
+    void FinishEof(UInt64 pollerId, UInt64 sessionId, Int32 closeReason);
+    void CloseAllSessions();
     void SetRawSendHandler(RawSendHandler *handler);
     void SetTlsHandshakeHandler(TlsHandshakeHandler *handler);
     void SetPacketHandler(PacketHandler *handler);
     void SetCloseHandler(CloseHandler *handler);
-    bool IsHandshaked() const;
 
 private:
-    Int32 _DriveHandshake();
-    Int32 _ConsumePlain(const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
-    Int32 _WriteApplicationData(const LibString &data, LibStream<_Build::TL> *stream, UInt64 &handledBytes);
-    void _PushMessage(HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
-    void _FlushWbio(LibStream<_Build::TL> *stream);
-    void _SendRaw(const Byte8 *data, UInt64 len, Int32 opcode);
-    void _NotifyHandshake(Int32 errCode);
+    struct SessionState;
+    using SessionMap = std::unordered_map<UInt64, SessionState *>;
+
+    SessionState *_GetOrCreateState(LibSession *session);
+    SessionState *_GetOrCreateState(UInt64 pollerId, UInt64 sessionId, bool useTls);
+    SessionState *_FindState(UInt64 pollerId, UInt64 sessionId) const;
+    Int32 _DriveHandshake(SessionState &state);
+    Int32 _ConsumePlain(SessionState &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
+    Int32 _WriteApplicationData(SessionState &state, const LibString &data, LibStream<_Build::TL> *stream, UInt64 &handledBytes);
+    void _PushMessage(SessionState &state, HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
+    void _FlushWbio(SessionState &state, LibStream<_Build::TL> *stream);
+    void _SendRaw(SessionState &state, const Byte8 *data, UInt64 len, Int32 opcode);
+    void _NotifyHandshake(SessionState &state, Int32 errCode);
 
 private:
-    Int32 _mode;
-    bool _useTls;
-    UInt64 _sessionId;
-    UInt64 _pollerId;
-    HttpTlsContext *_tlsContext;
-    HttpParser _parser;
-    SSL *_ssl;
-    BIO *_rbio;
-    BIO *_wbio;
-    bool _handshakeStarted;
-    bool _handshaked;
-    bool _handshakeNotified;
+    const Int32 _mode;
+    std::atomic<HttpTlsContext *> _tlsContext;
+    std::atomic<UInt64> _maxBodyBytes;
+    std::unordered_map<UInt64, SessionMap> _ioSessions;
     RawSendHandler *_rawSendHandler;
     TlsHandshakeHandler *_tlsHandshakeHandler;
     PacketHandler *_packetHandler;

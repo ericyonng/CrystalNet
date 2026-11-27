@@ -22,70 +22,85 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
- * Description: HTTP服务器Session上下文与监听Pending实现
+ * Author: Eric Yonng
+ * Description: HTTP服务端Session上下文与监听运行时状态实现
 */
 
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpSessionContext.h>
+#include <OptionComp/Http/Impl/HttpRuntime.h>
 #include <kernel/common/macro.h>
 
 KERNEL_BEGIN
+
+HttpSessionContext::HttpSessionContext(HttpRuntime *runtime)
+    :_runtime(runtime)
+{
+    if(_runtime)
+        _runtime->Retain();
+}
 
 HttpSessionContext::~HttpSessionContext()
 {
     for(auto *request : _requests)
         request->Release();
     _requests.clear();
+    if(_runtime)
+    {
+        _runtime->Release();
+        _runtime = NULL;
+    }
 }
 
-HttpPendingListen::HttpPendingListen() = default;
+HttpPendingListen::HttpPendingListen(HttpRuntime *runtime)
+    :_runtime(runtime)
+{
+    _resultLocker = CoLocker::NewThreadLocal_CoLocker();
+    if(_runtime)
+        _runtime->Retain();
+}
 
-void HttpPendingListen::AddRef() { _refs.fetch_add(1, std::memory_order_acq_rel); }
+HttpPendingListen::~HttpPendingListen()
+{
+    if(_resultLocker)
+    {
+        _resultLocker->Release();
+        _resultLocker = NULL;
+    }
+    if(_runtime)
+    {
+        _runtime->Release();
+        _runtime = NULL;
+    }
+}
+
+void HttpPendingListen::AddRef()
+{
+    ++_refs;
+}
 
 void HttpPendingListen::Release()
 {
-    if(_refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    if(--_refs == 0)
         CRYSTAL_DELETE(this);
 }
 
 bool HttpPendingListen::Complete(Int32 errCode, const std::vector<UInt64> &sessionIds)
 {
-    if(_claimed.exchange(true, std::memory_order_acq_rel))
+    if(_completed)
         return false;
+
     _result._errCode = errCode;
     _result._sessionIds = sessionIds;
-    _completed.store(true, std::memory_order_release);
-    _waitLck.Lock();
-    auto *locker = _waitLocker;
-    if(locker)
-        locker->Sinal();
-    _waitLck.Unlock();
+    _completed = true;
+    if(_resultLocker)
+        _resultLocker->Sinal();
     return true;
 }
 
-bool HttpPendingListen::IsCompleted() const { return _completed.load(std::memory_order_acquire); }
-
-HttpListenRef::HttpListenRef(HttpPendingListen *pending)
-    :_pending(pending)
+bool HttpPendingListen::IsCompleted() const
 {
-    if(_pending)
-        _pending->AddRef();
+    return _completed;
 }
-
-HttpListenRef::~HttpListenRef()
-{
-    if(_pending)
-        _pending->Release();
-    _pending = NULL;
-}
-
-HttpListenRef::HttpListenRef(HttpListenRef &&other) noexcept
-    :_pending(other._pending)
-{
-    other._pending = NULL;
-}
-
-HttpPendingListen *HttpListenRef::Get() const { return _pending; }
 
 KERNEL_END

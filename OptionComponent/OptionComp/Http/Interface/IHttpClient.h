@@ -22,7 +22,7 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
+ * Author: Eric Yonng
  * Description: HTTP客户端组件接口
 */
 
@@ -39,12 +39,17 @@
 
 KERNEL_BEGIN
 
+class Poller;
+class IPollerMgr;
+
 class IHttpClient : public CompObject
 {
 public:
     explicit IHttpClient(UInt64 objTypeId) : CompObject(objTypeId) {}
     ~IHttpClient() override = default;
 
+    // 注入外部持有的网络环境，HTTP 不创建线程或 PollerMgr
+    virtual void SetNetworkEnv(Poller *poller, IPollerMgr *pollerMgr) = 0;
     virtual void SetBaseUrl(const LibString &url) = 0;
     virtual void SetTimeout(const TimeSlice &timeout) = 0;
     virtual void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") = 0;

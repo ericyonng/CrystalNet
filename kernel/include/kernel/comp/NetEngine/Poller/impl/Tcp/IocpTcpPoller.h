@@ -104,6 +104,12 @@ public:
     void PostQuitServiceSessionsEvent(UInt64 serviceId);
     const Poller *GetPoller() const;
     Poller *GetPoller();
+    // 仅供 owning TCP Poller 的 Action/Timer 做只读查询
+    const IocpTcpSession *GetSession(UInt64 sessionId) const
+    {
+        auto iter = _sessionIdRefSession.find(sessionId);
+        return iter == _sessionIdRefSession.end() ? NULL : iter->second;
+    }
 
 private:
     IocpTcpSession *_GetSession(UInt64 sessionId);

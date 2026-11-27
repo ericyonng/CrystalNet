@@ -31,6 +31,7 @@
 #include <TestService/service.h>
 #include <testsuit/testinst.h>
 #include <service_common/common/KernelForService.h>
+#include <cstring>
 
 #include <testsuit/testinst/TestMemoryAlloctor.h>
 #include <testsuit/testinst/TestMemoryPool.h>
@@ -279,6 +280,8 @@ void TestInst::Run(int argc, char const *argv[])
     // TestPoller::Run();
     // TestMemoryAssist::Run();
     TestHttp::Run();
+    if((argc > 1) && (std::strcmp(argv[1], "--http-only") == 0))
+        return;
     TestService::Run(argc, argv);
     // TestInlineStatic::Run();
     // TestList::Run();

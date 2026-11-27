@@ -19,13 +19,16 @@
 
 ## 1. 线程与协程原理
 
-每个 `HttpClient` 或 `HttpService` 内部持有一个 `HttpRuntime`：
+每个 `HttpClient` 或 `HttpService` 内部持有一个 `HttpRuntime`，但不创建任何线程、`PollerMgr` 或 `TcpPollerMgr`。使用前必须把外部已有的 `Poller` 和 `IPollerMgr` 注入实例：
 
-1. Runtime 创建 Bridge 事件循环线程和 `TcpPollerMgr`，后者使用 Windows IOCP 或 Linux epoll。
-2. `HttpSessionBridge` 接管 `AsyncConnect`、`AddTcpListen`、Session 创建/销毁以及网络消息。
-3. 每个非监听 Session 有独立的 `HttpProtocolStack`、增量 Parser 和可选 `SSL` 状态，解析热路径不使用互斥锁。
-4. 调用 `Request` 时，请求所有权立即转给 Pending，启动动作被 Push 到 Runtime 线程。网络协程执行连接、TLS 握手和发送。
-5. 响应或错误完成 Pending 后，通过 `CoLocker::Sinal` 将唤醒动作投回等待协程所属 Poller。
+1. `SetNetworkEnv(ownerPoller, pollerMgr)` 在 owner Poller 上调用，且必须先于首次 `Request`/`AddListen`；`IApplication` 已创建的 PollerMgr 可直接复用。
+2. `HttpSessionBridge` 在同一个 owner Poller 上接管 `AsyncConnect`、`AddTcpListen`、Session 创建/销毁以及网络消息，实际 I/O 使用外部 PollerMgr 已有的 DataTransfer 线程。
+3. Bridge 初始化时只创建一个共享 `HttpProtocolStack`，`GetProtocolStack` 直接返回该对象。每个非监听 Session 仅有独立的增量 Parser、可选 `SSL` 状态等 `SessionState`，并按所属 I/O Poller 分片，解析和序列化热路径不使用互斥锁。
+4. 调用 `Request` 时，请求所有权立即转给 Runtime Pending，并在 owner 上启动连接、TLS 握手和发送协程，不向私有 Runtime 线程投递。
+5. 请求/监听最终结果由 Pending 内的 `CoLocker` 和 `Waiting` 完成协程等待；owner 与 Runtime 是同一个 Poller，不跨线程传递 Pending。
+6. TLS 握手以及 `AsyncConnect`/`AddTcpListen` 内部同样使用 `CoLocker` 等待异步流程回执，它们是协程续接设施，不承担共享 Stack 的同步。
+
+同一实例采用单 owner Poller 契约：网络环境注入、配置、请求/监听、Shutdown 和析构均由该 owner 串行执行；其他线程必须先投递到 owner，不能直接并发调用同一实例。外部 Poller 与 PollerMgr 的生命周期必须覆盖 HTTP 延迟关闭和 Runtime 最终释放。
 
 `Request` 返回的 `CoTask` 只承担“可选等待”职责。网络请求在 `Request` 调用时已经启动，因此忽略返回值不会取消请求。
 
@@ -33,10 +36,11 @@
 
 ### 2.1 协程 GET/POST
 
-以下代码需要运行在具有 Poller 的协程上下文中：
+以下代码需要运行在具有 Poller 的协程上下文中。示例中的 `ownerPoller` 是当前 Poller，`pollerMgr` 是应用已创建并持有的 `IPollerMgr`：
 
 ```cpp
 auto *httpClient = new KERNEL_NS::HttpClient("http://127.0.0.1:18080");
+httpClient->SetNetworkEnv(ownerPoller, pollerMgr);
 
 auto *req = new KERNEL_NS::HttpPost("/echo");
 req->AddParam("name", "crystal net");
@@ -67,6 +71,7 @@ GET 的 `AddParam` 参数进入 Query；POST/PUT/PATCH 在未设置原始 Body �
 
 ```cpp
 KERNEL_NS::HttpClient client("http://127.0.0.1:18080/api");
+client.SetNetworkEnv(ownerPoller, pollerMgr);
 auto res = co_await client.Request(new KERNEL_NS::HttpGet("health")); // /api/health
 ```
 
@@ -76,6 +81,7 @@ auto res = co_await client.Request(new KERNEL_NS::HttpGet("health")); // /api/he
 
 ```cpp
 auto *client = new KERNEL_NS::HttpClient("http://127.0.0.1:18080");
+client->SetNetworkEnv(ownerPoller, pollerMgr);
 client->Request(new KERNEL_NS::HttpPost("/fire-and-forget"));
 
 // 程序退出前仍应调用 Shutdown，让在途请求按关闭流程结束。
@@ -106,6 +112,7 @@ client->SetTlsVerifyPeer(true, "test-ca.pem");
 
 ```cpp
 auto *server = new KERNEL_NS::HttpService();
+server->SetNetworkEnv(ownerPoller, pollerMgr);
 
 server->Get("/hello", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
 {
@@ -141,6 +148,7 @@ CRYSTAL_DELETE(server);
 
 ```cpp
 auto *server = new KERNEL_NS::HttpService();
+server->SetNetworkEnv(ownerPoller, pollerMgr);
 server->SetTlsCert("server.crt", "server.key"); // PEM 证书链与私钥
 auto listenResult = co_await server->AddListen("https://127.0.0.1:18443");
 ```
@@ -152,7 +160,10 @@ auto listenResult = co_await server->AddListen("https://127.0.0.1:18443");
 - `Request(req)` 调用后立即取得 `req` 所有权；成功、失败或即发即弃都不要再释放或访问该请求。
 - `HttpResult` 是值对象，响应保存在 `_response` 中，协程返回后可安全使用。
 - `AddListen` 返回 `HttpListenResult`，包含传输/监听错误码和监听 Session ID。
-- `Shutdown()` 是幂等关闭接口；对象析构也会调用。可以使用 `delete`/`CRYSTAL_DELETE`，或使用 `Release()`。
+- `Shutdown()` 是幂等、非阻塞关闭接口；对象析构也会调用。可以使用 `delete`/`CRYSTAL_DELETE`，或使用 `Release()`。
+- Shutdown 和析构必须在 owner Poller 所在线程执行。门面析构后，Pending、Session 和关闭 Timer 会通过引用计数维持内部 Runtime，最终在 owner 上延迟释放；门面析构不等于网络资源已同步释放。
+- 普通 Session 优雅关闭只在 HTTP Bridge 中向 owning I/O Poller 投递一次 Action，由该 Action 创建周期 `LibTimer`：默认每 5 秒检查 `HasDataToSend()`，无内核可见待发送数据后走现有 `CloseSession`，最长等待 120 秒后禁止继续写入并关闭；不扩展 `TcpPollerMgr`、IOCP/epoll 的关闭流程。已被其他路径标记为 `WillSessionClose` 的 Session 交还原有关闭流程，不重复接管。
+- 外部 owner Poller 与 PollerMgr 必须先于 HTTP 启动、后于所有 HTTP 延迟清理结束而销毁。应用退出时应先 Shutdown HTTP，继续驱动外部 Poller 直至连接和关闭 Timer 清理完成，再关闭 PollerMgr。
 - 配置接口（路由、TLS、Body 上限、基础 URL）应在首次请求或监听前完成，不要在运行中并发修改。
 
 ## 5. 工厂与宿主组件
@@ -167,7 +178,7 @@ void MyHost::OnRegisterComps()
 }
 ```
 
-然后按接口获取 `IHttpService` / `IHttpClient`。工厂创建的空 URL 客户端需要先调用 `SetBaseUrl`。
+然后按接口获取 `IHttpService` / `IHttpClient`，并在 owner Poller 上调用 `SetNetworkEnv`。工厂创建的空 URL 客户端还需要先调用 `SetBaseUrl`。
 
 ## 6. 当前边界
 
@@ -177,4 +188,4 @@ void MyHost::OnRegisterComps()
 - 报文默认上限：Header 64KB、Body 16MB，可通过 `SetMaxBodyBytes` 调整 Body 上限。
 - 本组件不抛业务异常，错误通过 `Status` 和结果对象返回。
 
-测试入口位于 `testsuit/testsuit/testinst/TestHttp.cpp`。
+测试入口位于 `testsuit/testsuit/testinst/TestHttp.cpp`。Windows 构建后可在输出目录执行 `testsuit_debug.exe --http-only`，独立运行 HTTP/HTTPS、64 路并发、CoLocker 结果等待、即发即弃、优雅关闭及 Runtime 延迟释放回归。

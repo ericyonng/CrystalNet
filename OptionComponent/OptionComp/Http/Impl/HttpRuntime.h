@@ -22,8 +22,8 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
- * Description: HTTP网络运行时
+ * Author: Eric Yonng
+ * Description: HTTP外部网络环境与延迟存活上下文
 */
 
 #ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_RUNTIME_H__
@@ -32,100 +32,106 @@
 #pragma once
 
 #include <OptionComp/Http/Impl/HttpSessionBridge.h>
-#include <kernel/comp/NetEngine/Poller/impl/PollerMgr.h>
-#include <kernel/comp/thread/LibEventLoopThread.h>
-#include <kernel/comp/Lock/Impl/SpinLock.h>
-#include <kernel/comp/Utils/SystemUtil.h>
-#include <kernel/comp/Utils/TlsUtil.h>
+#include <OptionComp/Http/Impl/HttpSessionContext.h>
+#include <kernel/comp/NetEngine/Poller/interface/IPollerMgr.h>
+#include <kernel/comp/Poller/Poller.h>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
 
 KERNEL_BEGIN
 
 class HttpRuntime
 {
 public:
+    using RouteHandler = IDelegate<CoTask<void>, HttpRequest *, HttpResponse *>;
+
     explicit HttpRuntime(Int32 mode);
     ~HttpRuntime();
 
-    Int32 Start();
-    void Close();
-    Int32 EnsureTlsReady();
+    void SetNetworkEnv(Poller *poller, IPollerMgr *pollerMgr);
+    bool IsOwnerThread() const;
+    bool IsClosing() const;
+    HttpSessionBridge *GetBridge() const;
+    TcpPollerMgr *GetTcpPollerMgr() const;
+
+    void Retain();
+    void Release();
+    void ReleaseFromIo();
+
+#ifdef ENABLE_TEST_SERVICE
+    static Int32 GetLiveCountForTest();
+    void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs);
+#endif
+
+    void SetBaseUrl(const LibString &url);
+    void SetTimeout(const TimeSlice &timeout);
     void ConfigureClientTls(bool verifyPeer, const LibString &caFile);
     void ConfigureServerTls(const LibString &certFile, const LibString &keyFile);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
 
-    bool IsOnRuntimeThread() const;
-    bool IsClosing() const;
-    Poller *GetBridgePoller() const;
-    HttpSessionBridge *GetBridge() const;
-    TcpPollerMgr *GetTcpPollerMgr() const;
-    IPollerMgr *GetPollerMgr() const;
-
-    template<typename LambdaType>
-    bool Post(LambdaType &&lambda)
-    {
-        auto poller = _poller;
-        if(!poller || IsClosing())
-        {
-            auto action = KERNEL_CREATE_CLOSURE_DELEGATE(lambda, void);
-            action->Release();
-            return false;
-        }
-        auto action = KERNEL_CREATE_CLOSURE_DELEGATE(lambda, void);
-        auto *event = ActionPollerEvent::New_ActionPollerEvent();
-        event->_action = action;
-        return poller->Push(event);
-    }
-
-    template<typename LambdaType>
-    Int32 InvokeSync(LambdaType &&lambda)
-    {
-        if(IsOnRuntimeThread())
-        {
-            lambda();
-            return Status::Success;
-        }
-
-        auto poller = _poller;
-        if(!poller)
-            return Status::NotStart;
-        std::atomic_bool done{false};
-        auto action = KERNEL_CREATE_CLOSURE_DELEGATE(lambda, void);
-        auto wrapper = [action, &done]() mutable
-        {
-            action->Invoke();
-            action->Release();
-            done.store(true, std::memory_order_release);
-        };
-        auto wrapperAction = KERNEL_CREATE_CLOSURE_DELEGATE(wrapper, void);
-        auto *event = ActionPollerEvent::New_ActionPollerEvent();
-        event->_action = wrapperAction;
-        if(!poller->Push(event))
-        {
-            action->Release();
-            return Status::PollerFail;
-        }
-        while(!done.load(std::memory_order_acquire))
-            SystemUtil::ThreadSleep(1);
-        return Status::Success;
-    }
+    CoTask<HttpResult> Request(HttpRequest *req);
+    CoTask<HttpListenResult> AddListen(const LibString &url);
+    void Route(Int32 method, const LibString &path, RouteHandler *handler);
+    void SetNotFoundHandler(RouteHandler *handler);
+    void Shutdown();
 
 private:
-    Int32 _mode;
-    LibEventLoopThread *_thread;
-    Poller *_poller;
-    PollerMgr *_pollerMgr;
-    TcpPollerMgr *_tcpPollerMgr;
-    HttpSessionBridge *_bridge;
-    HttpTlsContext *_tlsContext;
-    NetConfig _netConfig;
-    UInt64 _maxBodyBytes;
-    bool _verifyPeer;
+    Int32 Start();
+    Int32 EnsureTlsReady();
+    void _EnsureHandlers();
+    void _Destroy();
+
+    static CoTask<void> _DriveRequest(HttpRuntime *runtime, HttpPendingRequest *pending);
+    void _CompleteRequest(HttpPendingRequest *pending, Int32 errCode, const HttpResponse *response = NULL);
+    void _OnClientSessionDestroy(UInt64 sessionId, Int32 closeReason);
+    void _OnResponse(UInt64 sessionId, HttpResponse *response);
+    void _OnTlsResult(UInt64 sessionId, Int32 errCode);
+    void _OnStackClosed(UInt64 sessionId, Int32 errCode);
+    Int32 _ResolveRequestUrl(HttpRequest *request, HttpUrl &out);
+
+    static CoTask<void> _DriveListen(HttpRuntime *runtime, HttpPendingListen *pending);
+    void _CompleteListen(HttpPendingListen *pending, Int32 errCode, const std::vector<UInt64> &sessionIds);
+    CoTask<void> _HandleRequest(HttpSessionContext *context, HttpRequest *request, HttpResponse *response);
+    void _OnServiceSessionCreated(SessionCreatedEvent *created);
+    void _OnServiceSessionDestroy(UInt64 sessionId, Int32 closeReason);
+    void _OnRequest(UInt64 sessionId, HttpRequest *request);
+    void _StartNext(HttpSessionContext *context);
+    void _FinishRequest(HttpSessionContext *context);
+    LibString _MakeRouteKey(Int32 method, const LibString &path) const;
+
+private:
+    const Int32 _mode;
+    Poller *_ownerPoller = NULL;
+    IPollerMgr *_pollerMgr = NULL;
+    TcpPollerMgr *_tcpPollerMgr = NULL;
+    HttpSessionBridge *_bridge = NULL;
+    HttpTlsContext *_tlsContext = NULL;
+    bool _started = false;
+    bool _closing = false;
+    bool _handlersReady = false;
+    bool _destroyScheduled = false;
+    Int32 _refs = 1;
+
+    UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
+    bool _verifyPeer = true;
     LibString _caFile;
     LibString _certFile;
     LibString _keyFile;
-    std::atomic_bool _closing;
-    bool _started;
-    SpinLock _lifecycleLck;
+    Int64 _closeCheckIntervalMs = 5000;
+    Int64 _closeMaxWaitMs = 120000;
+
+    HttpUrl _baseUrl;
+    Int32 _baseUrlErr = Status::Http_BadUrl;
+    TimeSlice _timeout = TimeSlice::FromSeconds(30);
+    std::unordered_set<HttpPendingRequest *> _active;
+    std::unordered_map<UInt64, HttpPendingRequest *> _sessionRefPending;
+
+    std::unordered_map<LibString, RouteHandler *> _routes;
+    RouteHandler *_notFoundHandler = NULL;
+    std::unordered_map<UInt64, HttpSessionContext *> _sessions;
+    std::unordered_set<UInt64> _listenSessionIds;
+    std::unordered_set<HttpPendingListen *> _pendingListens;
 };
 
 KERNEL_END

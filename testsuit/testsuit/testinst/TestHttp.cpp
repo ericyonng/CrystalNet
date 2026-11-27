@@ -22,7 +22,7 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
+ * Author: Eric Yonng
  * Description: OptionComp/Http协议、协程、即发即弃、Keep-Alive及HTTPS回环测试
 */
 
@@ -33,7 +33,10 @@
 #include <kernel/comp/Coroutines/Runner.h>
 #include <kernel/comp/Coroutines/CoDelay.h>
 #include <kernel/comp/thread/LibEventLoopThread.h>
+#include <kernel/comp/NetEngine/Poller/impl/PollerMgrFactory.h>
+#include <kernel/comp/NetEngine/Poller/interface/IPollerMgr.h>
 #include <kernel/comp/Utils/SystemUtil.h>
+#include <kernel/comp/Utils/SocketUtil.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -43,6 +46,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <thread>
 
 #if CRYSTAL_TARGET_PLATFORM_WINDOWS
 #include <winsock2.h>
@@ -71,12 +75,18 @@ namespace
 
     static bool GenSelfSignedCert(const char *certFile, const char *keyFile)
     {
-        FILE *exists = std::fopen(certFile, "rb");
-        if(exists)
+        FILE *certExists = std::fopen(certFile, "rb");
+        FILE *keyExists = std::fopen(keyFile, "rb");
+        if(certExists && keyExists)
         {
-            std::fclose(exists);
+            std::fclose(certExists);
+            std::fclose(keyExists);
             return true;
         }
+        if(certExists)
+            std::fclose(certExists);
+        if(keyExists)
+            std::fclose(keyExists);
 
         RSA *rsa = RSA_generate_key(2048, RSA_F4, NULL, NULL);
         EVP_PKEY *key = EVP_PKEY_new();
@@ -240,14 +250,25 @@ namespace
         return (sent == static_cast<Int32>(sizeof(request) - 1)) && (first != std::string::npos) && (second != std::string::npos) && (first < second);
     }
 
-    static KERNEL_NS::CoTask<void> RunNetworkTests()
+    static KERNEL_NS::CoTask<void> RunNetworkTests(KERNEL_NS::Poller *owner, KERNEL_NS::IPollerMgr *pollerMgr)
     {
+        constexpr Int32 concurrentCount = 64;
+        {
+            auto *noEnv = new KERNEL_NS::HttpClient("http://127.0.0.1:18080");
+            auto res = co_await noEnv->Request(new KERNEL_NS::HttpGet("/hello"));
+            CheckTrue(res._errCode == Status::ConfigError, "request without injected network env fails without creating threads");
+            CRYSTAL_DELETE(noEnv);
+        }
+
         std::atomic<Int32> fireCount{0};
+        std::atomic_bool largeStarted{false};
         const char certFile[] = "test_http_v2_cert.pem";
         const char keyFile[] = "test_http_v2_key.pem";
         CheckTrue(GenSelfSignedCert(certFile, keyFile), "https generate self-signed certificate");
 
         auto *server = new KERNEL_NS::HttpService();
+        server->SetNetworkEnv(owner, pollerMgr);
+        server->SetGracefulCloseTimingForTest(20, 100);
         server->SetTlsCert(certFile, keyFile);
         server->Get("/hello", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
         {
@@ -269,6 +290,15 @@ namespace
         {
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(200));
             res->SetBody("slow");
+            co_return;
+        });
+        server->Get("/large", [&largeStarted](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            largeStarted.store(true, std::memory_order_release);
+            KERNEL_NS::LibString body;
+            body.resize(32 * 1024 * 1024, 'x');
+            res->SetKeepAlive(true);
+            res->SetBody(body);
             co_return;
         });
         server->Post("/echo", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
@@ -297,6 +327,7 @@ namespace
         }
 
         auto *client = new KERNEL_NS::HttpClient("http://127.0.0.1:18080");
+        client->SetNetworkEnv(owner, pollerMgr);
         client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
         {
             auto res = co_await client->Request(new KERNEL_NS::HttpGet("/hello"));
@@ -326,6 +357,7 @@ namespace
         }
         {
             auto *second = new KERNEL_NS::HttpClient("http://127.0.0.1:18081");
+            second->SetNetworkEnv(owner, pollerMgr);
             auto res = co_await second->Request(new KERNEL_NS::HttpGet("/hello"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "server multiple http listeners");
             second->Shutdown();
@@ -338,13 +370,16 @@ namespace
 
         {
             std::vector<KERNEL_NS::CoTask<KERNEL_NS::HttpResult>> tasks;
-            for(Int32 idx = 0; idx < 12; ++idx)
+            for(Int32 idx = 0; idx < concurrentCount; ++idx)
                 tasks.push_back(client->Request(new KERNEL_NS::HttpGet("/hello")));
             bool allOk = true;
-            for(auto &task : tasks)
+            for(Int32 idx = 0; idx < static_cast<Int32>(tasks.size()); ++idx)
             {
-                auto res = co_await task;
-                allOk = allOk && (res._errCode == Status::Success) && (res.GetBody() == "hello");
+                auto res = co_await tasks[idx];
+                const bool ok = (res._errCode == Status::Success) && (res.GetBody() == "hello");
+                if(!ok)
+                    std::printf("[FAIL] concurrent request idx:%d, err:%d, status:%d\n", idx, res._errCode, res.GetStatusCode());
+                allOk = allOk && ok;
             }
             CheckTrue(allOk, "concurrent short-connection requests");
         }
@@ -354,12 +389,35 @@ namespace
             auto res = co_await client->Request(new KERNEL_NS::HttpGet("/slow"));
             CheckTrue(res._errCode != Status::Success, "request total timeout");
         }
-        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(300));
+        {
+            client->SetTimeout(KERNEL_NS::TimeSlice::FromMilliSeconds(500));
+            auto earlyTask = client->Request(new KERNEL_NS::HttpGet("/slow"));
+            earlyTask.SetTimeout(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
+            auto res = co_await earlyTask;
+            CheckTrue(res._errCode != Status::Success, "caller wait can finish before runtime pending without UAF");
+        }
         client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
-        CheckTrue(TestKeepAlivePipeline(), "server keep-alive and pipelined response order");
+        {
+            auto res = co_await client->Request(new KERNEL_NS::HttpGet("/hello"));
+            if(res._errCode != Status::Success || res.GetBody() != "hello")
+                std::printf("[FAIL] request after timeout err:%d, status:%d, body:%s\n", res._errCode, res.GetStatusCode(), res.GetBody().c_str());
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "request after caller timeout keeps independent CoLocker pending");
+        }
+        bool pipelineOk = false;
+        std::atomic_bool pipelineDone{false};
+        std::thread pipelineThread([&]()
+        {
+            pipelineOk = TestKeepAlivePipeline();
+            pipelineDone.store(true, std::memory_order_release);
+        });
+        while(!pipelineDone.load(std::memory_order_acquire))
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
+        pipelineThread.join();
+        CheckTrue(pipelineOk, "server keep-alive and pipelined response order");
 
         {
             auto *bad = new KERNEL_NS::HttpClient("http://127.0.0.1:65534");
+            bad->SetNetworkEnv(owner, pollerMgr);
             bad->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
             auto res = co_await bad->Request(new KERNEL_NS::HttpGet("/"));
             CheckTrue(res._errCode != Status::Success, "client connection failure result");
@@ -367,19 +425,92 @@ namespace
             CRYSTAL_DELETE(bad);
         }
         {
+            auto *untrusted = new KERNEL_NS::HttpClient("https://127.0.0.1:18443");
+            untrusted->SetNetworkEnv(owner, pollerMgr);
+            untrusted->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            auto res = co_await untrusted->Request(new KERNEL_NS::HttpGet("/hello"));
+            CheckTrue(res._errCode != Status::Success, "https untrusted certificate wakes handshake waiter");
+            untrusted->Shutdown();
+            CRYSTAL_DELETE(untrusted);
+        }
+        {
             auto *https = new KERNEL_NS::HttpClient("https://127.0.0.1:18443");
+            https->SetNetworkEnv(owner, pollerMgr);
             https->SetTlsVerifyPeer(true, certFile);
             https->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(5));
             auto res = co_await https->Request(new KERNEL_NS::HttpGet("/hello"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "https trusted CA and hostname verification");
+
+            auto httpTask = client->Request(new KERNEL_NS::HttpGet("/slow"));
+            auto httpsTask = https->Request(new KERNEL_NS::HttpGet("/hello"));
+            auto httpsMixedRes = co_await httpsTask;
+            auto httpMixedRes = co_await httpTask;
+            CheckTrue(httpsMixedRes._errCode == Status::Success && httpsMixedRes.GetBody() == "hello"
+                && httpMixedRes._errCode == Status::Success && httpMixedRes.GetBody() == "slow"
+                , "shared stack isolates concurrent http and https sessions");
             https->Shutdown();
             CRYSTAL_DELETE(https);
         }
+        {
+            const Int32 before = KERNEL_NS::HttpRuntime::GetLiveCountForTest();
+            auto *closing = new KERNEL_NS::HttpClient("http://127.0.0.1:18080");
+            closing->SetNetworkEnv(owner, pollerMgr);
+            closing->SetGracefulCloseTimingForTest(20, 100);
+            closing->Request(new KERNEL_NS::HttpGet("/slow"));
+            closing->Shutdown();
+            CRYSTAL_DELETE(closing);
+            CheckTrue(KERNEL_NS::HttpRuntime::GetLiveCountForTest() > before, "runtime survives fire-and-forget client destruction");
+            for(Int32 idx = 0; idx < 100 && KERNEL_NS::HttpRuntime::GetLiveCountForTest() != before; ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+            CheckTrue(KERNEL_NS::HttpRuntime::GetLiveCountForTest() == before, "ignored CoTask and graceful close release runtime");
+        }
 
+        client->Request(new KERNEL_NS::HttpGet("/slow"));
+        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(50));
         client->Shutdown();
         CRYSTAL_DELETE(client);
+
+        bool pendingResponseReady = false;
+        SOCKET largeSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        do
+        {
+            if(largeSock == INVALID_SOCKET)
+                break;
+            sockaddr_in addr = {};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(18080);
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            if(::connect(largeSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+                break;
+            int recvBuffer = 1024;
+            setsockopt(largeSock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&recvBuffer), sizeof(recvBuffer));
+            const char request[] = "GET /large HTTP/1.1\r\nHost:127.0.0.1\r\nConnection:keep-alive\r\n\r\n";
+            if(::send(largeSock, request, static_cast<Int32>(sizeof(request) - 1), 0) != static_cast<Int32>(sizeof(request) - 1))
+                break;
+            for(Int32 idx = 0; idx < 100 && !largeStarted.load(std::memory_order_acquire); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+            pendingResponseReady = largeStarted.load(std::memory_order_acquire);
+        } while(false);
+        CheckTrue(pendingResponseReady, "large response started before service shutdown");
+        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
+        const Int32 forceBefore = KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest();
         server->Shutdown();
         CRYSTAL_DELETE(server);
+#if CRYSTAL_TARGET_PLATFORM_NON_WINDOWS
+        for(Int32 idx = 0; idx < 100 && KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest() == forceBefore; ++idx)
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+        CheckTrue(KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest() > forceBefore, "expired pending epoll session enters forced close path");
+#else
+        (void)forceBefore;
+#endif
+        if(largeSock != INVALID_SOCKET)
+        {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+            closesocket(largeSock);
+#else
+            ::close(largeSock);
+#endif
+        }
         co_return;
     }
 }
@@ -403,11 +534,38 @@ void TestHttp::Run()
     std::atomic_bool done{false};
     if(poller)
     {
-        poller->Push([&done]()
+        poller->Push([&done, poller]()
         {
-            KERNEL_NS::RunRightNow([&done]() -> KERNEL_NS::CoTask<void>
+            KERNEL_NS::SocketUtil::InitSocketEnv();
+            auto *factory = KERNEL_NS::PollerMgrFactory::FactoryCreate();
+            auto *pollerMgr = factory->Create()->CastTo<KERNEL_NS::IPollerMgr>();
+            factory->Release();
+            KERNEL_NS::NetConfig netConfig;
+            netConfig.Linker.Count = 1;
+            netConfig.DataTransfer.Count = 2;
+            netConfig.MaxSendBytesPerFrame = 1024;
+            pollerMgr->SetConfig(netConfig);
+            Int32 err = pollerMgr->OnCreated();
+            if(err == Status::Success)
+                err = pollerMgr->Init();
+            if(err == Status::Success)
+                err = pollerMgr->Start();
+            if(err != Status::Success)
             {
-                co_await RunNetworkTests();
+                CheckTrue(false, "create external test poller manager");
+                pollerMgr->Release();
+                done.store(true, std::memory_order_release);
+                return;
+            }
+
+            KERNEL_NS::RunRightNow([poller, pollerMgr, &done]() -> KERNEL_NS::CoTask<void>
+            {
+                co_await RunNetworkTests(poller, pollerMgr);
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5200));
+                CheckTrue(KERNEL_NS::HttpRuntime::GetLiveCountForTest() == 0, "all http runtimes release before external network teardown");
+                pollerMgr->WillClose();
+                pollerMgr->Close();
+                pollerMgr->Release();
                 done.store(true, std::memory_order_release);
             });
         });

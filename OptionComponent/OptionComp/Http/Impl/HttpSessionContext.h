@@ -22,8 +22,8 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
- * Description: HTTP服务器Session上下文与监听Pending
+ * Author: Eric Yonng
+ * Description: HTTP服务端Session上下文与监听运行时状态
 */
 
 #ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_SESSION_CONTEXT_H__
@@ -36,53 +36,38 @@
 
 KERNEL_BEGIN
 
-class HttpService;
-
 struct HttpSessionContext
 {
+    explicit HttpSessionContext(HttpRuntime *runtime);
+    ~HttpSessionContext();
+
+    HttpRuntime *_runtime = NULL;
     UInt64 _sessionId = 0;
     UInt64 _pollerId = 0;
     bool _handling = false;
     bool _closed = false;
     std::deque<HttpRequest *> _requests;
-
-    ~HttpSessionContext();
 };
 
 class HttpPendingListen
 {
 public:
-    HttpPendingListen();
+    explicit HttpPendingListen(HttpRuntime *runtime);
+    ~HttpPendingListen();
     void AddRef();
     void Release();
     bool Complete(Int32 errCode, const std::vector<UInt64> &sessionIds);
     bool IsCompleted() const;
 
 public:
-    HttpService *_owner = NULL;
+    HttpRuntime *_runtime = NULL;
     HttpUrl _url;
+    CoLocker *_resultLocker = NULL;
     HttpListenResult _result;
-    CoLocker *_waitLocker = NULL;
-    SpinLock _waitLck;
 
 private:
-    std::atomic<Int32> _refs{1};
-    std::atomic_bool _claimed{false};
-    std::atomic_bool _completed{false};
-};
-
-class HttpListenRef
-{
-public:
-    explicit HttpListenRef(HttpPendingListen *pending = NULL);
-    ~HttpListenRef();
-    HttpListenRef(const HttpListenRef &) = delete;
-    HttpListenRef &operator=(const HttpListenRef &) = delete;
-    HttpListenRef(HttpListenRef &&other) noexcept;
-    HttpPendingListen *Get() const;
-
-private:
-    HttpPendingListen *_pending;
+    Int32 _refs = 1;
+    bool _completed = false;
 };
 
 KERNEL_END

@@ -22,8 +22,8 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
- * Description: HTTP/1.1与TLS Session协议栈实现
+ * Author: Eric Yonng
+ * Description: HTTP/1.1与TLS共享协议栈实现
 */
 
 #include <pch.h>
@@ -37,51 +37,94 @@
 
 KERNEL_BEGIN
 
-HttpProtocolStack::HttpProtocolStack(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes)
+struct HttpProtocolStack::SessionState
+{
+    SessionState(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes)
+        :_useTls(useTls)
+        ,_sessionId(sessionId)
+        ,_pollerId(pollerId)
+        ,_tlsContext(tlsContext)
+        ,_parser(mode, HttpDefaultLimit::MAX_HEADER_BYTES, maxBodyBytes)
+        ,_ssl(NULL)
+        ,_rbio(NULL)
+        ,_wbio(NULL)
+        ,_handshakeStarted(false)
+        ,_handshaked(false)
+        ,_handshakeNotified(false)
+    {
+        if(!_useTls)
+            return;
+
+        if(_tlsContext)
+            _ssl = _tlsContext->CreateSsl();
+        if(_ssl)
+        {
+            _rbio = BIO_new(BIO_s_mem());
+            _wbio = BIO_new(BIO_s_mem());
+        }
+        if(_ssl && _rbio && _wbio)
+        {
+            SSL_set_bio(_ssl, _rbio, _wbio);
+            SSL_set_mode(_ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+            if(mode == HttpStackMode::Server)
+                SSL_set_accept_state(_ssl);
+            else
+                SSL_set_connect_state(_ssl);
+            return;
+        }
+
+        if(_ssl)
+            SSL_free(_ssl);
+        if(_rbio)
+            BIO_free(_rbio);
+        if(_wbio)
+            BIO_free(_wbio);
+        _ssl = NULL;
+        _rbio = NULL;
+        _wbio = NULL;
+    }
+
+    ~SessionState()
+    {
+        if(_ssl)
+            SSL_free(_ssl);
+        _ssl = NULL;
+        _rbio = NULL;
+        _wbio = NULL;
+    }
+
+    bool IsValid() const
+    {
+        return !_useTls || (_ssl && _rbio && _wbio);
+    }
+
+    const bool _useTls;
+    const UInt64 _sessionId;
+    const UInt64 _pollerId;
+    HttpTlsContext *_tlsContext;
+    HttpParser _parser;
+    SSL *_ssl;
+    BIO *_rbio;
+    BIO *_wbio;
+    bool _handshakeStarted;
+    bool _handshaked;
+    bool _handshakeNotified;
+};
+
+HttpProtocolStack::HttpProtocolStack(Int32 mode)
     :_mode(mode)
-    ,_useTls(useTls)
-    ,_sessionId(sessionId)
-    ,_pollerId(pollerId)
-    ,_tlsContext(tlsContext)
-    ,_parser(mode, HttpDefaultLimit::MAX_HEADER_BYTES, maxBodyBytes)
-    ,_ssl(NULL)
-    ,_rbio(NULL)
-    ,_wbio(NULL)
-    ,_handshakeStarted(false)
-    ,_handshaked(false)
-    ,_handshakeNotified(false)
+    ,_tlsContext(NULL)
+    ,_maxBodyBytes(HttpDefaultLimit::MAX_BODY_BYTES)
     ,_rawSendHandler(NULL)
     ,_tlsHandshakeHandler(NULL)
     ,_packetHandler(NULL)
     ,_closeHandler(NULL)
 {
-    if(_useTls && _tlsContext)
-    {
-        _ssl = _tlsContext->CreateSsl();
-        if(_ssl)
-        {
-            _rbio = BIO_new(BIO_s_mem());
-            _wbio = BIO_new(BIO_s_mem());
-            if(_rbio && _wbio)
-            {
-                SSL_set_bio(_ssl, _rbio, _wbio);
-                SSL_set_mode(_ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-                if(_mode == HttpStackMode::Server)
-                    SSL_set_accept_state(_ssl);
-                else
-                    SSL_set_connect_state(_ssl);
-            }
-        }
-    }
 }
 
 HttpProtocolStack::~HttpProtocolStack()
 {
-    if(_ssl)
-        SSL_free(_ssl);
-    _ssl = NULL;
-    _rbio = NULL;
-    _wbio = NULL;
+    CloseAllSessions();
     CRYSTAL_RELEASE_SAFE(_rawSendHandler);
     CRYSTAL_RELEASE_SAFE(_tlsHandshakeHandler);
     CRYSTAL_RELEASE_SAFE(_packetHandler);
@@ -93,62 +136,81 @@ void HttpProtocolStack::Release()
     CRYSTAL_DELETE(this);
 }
 
+void HttpProtocolStack::Init(const std::vector<UInt64> &pollerIds)
+{
+    for(auto pollerId : pollerIds)
+        _ioSessions.emplace(pollerId, SessionMap());
+}
+
+void HttpProtocolStack::SetTlsContext(HttpTlsContext *tlsContext)
+{
+    if(_tlsContext.load(std::memory_order_acquire) != tlsContext)
+        _tlsContext.store(tlsContext, std::memory_order_release);
+}
+
+void HttpProtocolStack::SetMaxBodyBytes(UInt64 maxBodyBytes)
+{
+    _maxBodyBytes.store(maxBodyBytes ? maxBodyBytes : HttpDefaultLimit::MAX_BODY_BYTES, std::memory_order_release);
+}
+
 Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL> &stream, UInt64 &handledBytes, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
 {
     handledBytes = 0;
     const UInt64 bytes = static_cast<UInt64>(stream.GetReadableSize());
     if(bytes == 0)
         return Status::Success;
+
+    auto *state = _GetOrCreateState(session);
+    if(!state)
+        return Status::Http_TlsFail;
+
     const Byte8 *data = stream.GetReadBegin();
-    if(!_useTls)
+    if(!state->_useTls)
     {
         stream.ShiftReadPos(bytes);
         handledBytes = bytes;
-        const Int32 err = _ConsumePlain(data, bytes, session, packetCount, recvPacketsBatch);
+        const Int32 err = _ConsumePlain(*state, data, bytes, session, packetCount, recvPacketsBatch);
         if(err != Status::Success)
-            CLOG_ERROR_GLOBAL(HttpProtocolStack, "consume plain http fail err:%d, session:%llu", err, _sessionId);
+            CLOG_ERROR_GLOBAL(HttpProtocolStack, "consume plain http fail err:%d, session:%llu", err, state->_sessionId);
         return err;
     }
 
-    if(!_ssl || !_rbio || !_wbio)
-        return Status::Http_TlsFail;
-    if(BIO_write(_rbio, data, static_cast<Int32>(bytes)) != static_cast<Int32>(bytes))
+    if(BIO_write(state->_rbio, data, static_cast<Int32>(bytes)) != static_cast<Int32>(bytes))
         return Status::Http_TlsFail;
     stream.ShiftReadPos(bytes);
     handledBytes = bytes;
 
-    Int32 err = _DriveHandshake();
+    Int32 err = _DriveHandshake(*state);
     if(err != Status::Success)
         return err;
-    if(!_handshaked)
+    if(!state->_handshaked)
         return Status::Success;
 
     char buffer[16384];
     for(;;)
     {
-        const Int32 readBytes = SSL_read(_ssl, buffer, static_cast<Int32>(sizeof(buffer)));
+        const Int32 readBytes = SSL_read(state->_ssl, buffer, static_cast<Int32>(sizeof(buffer)));
         if(readBytes > 0)
         {
-            err = _ConsumePlain(reinterpret_cast<const Byte8 *>(buffer), static_cast<UInt64>(readBytes), session, packetCount, recvPacketsBatch);
+            err = _ConsumePlain(*state, reinterpret_cast<const Byte8 *>(buffer), static_cast<UInt64>(readBytes), session, packetCount, recvPacketsBatch);
             if(err != Status::Success)
                 return err;
             continue;
         }
 
-        const Int32 sslErr = SSL_get_error(_ssl, readBytes);
+        const Int32 sslErr = SSL_get_error(state->_ssl, readBytes);
         if((sslErr == SSL_ERROR_WANT_READ) || (sslErr == SSL_ERROR_WANT_WRITE) || (sslErr == SSL_ERROR_ZERO_RETURN))
             break;
         return Status::Http_TlsFail;
     }
-    _FlushWbio(NULL);
+    _FlushWbio(*state, NULL);
     return Status::Success;
 }
 
 Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, LibStream<_Build::TL> *stream, UInt64 &handledBytes)
 {
-    (void)session;
     handledBytes = 0;
-    if(!packet || !stream)
+    if(!session || !packet || !stream)
         return Status::ParamError;
     auto *raw = packet->GetCoder<HttpRawCoder>();
     if(packet->GetOpcode() == HttpOpcode::RawData)
@@ -161,6 +223,10 @@ Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, Li
         handledBytes = data.size();
         return Status::Success;
     }
+
+    auto *state = _GetOrCreateState(session);
+    if(!state)
+        return Status::Http_TlsFail;
 
     LibString data;
     if(packet->GetOpcode() == HttpOpcode::HttpLayerData)
@@ -178,11 +244,11 @@ Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, Li
         {
             auto *request = dynamic_cast<HttpRequest *>(message);
             if(request)
-                _parser.SetHeadResponse(request->GetMethod() == HttpMethodType::Head);
+                state->_parser.SetHeadResponse(request->GetMethod() == HttpMethodType::Head);
         }
         data = message->Serialize();
     }
-    return _WriteApplicationData(data, stream, handledBytes);
+    return _WriteApplicationData(*state, data, stream, handledBytes);
 }
 
 ICoderFactory *HttpProtocolStack::GetCoderFactory(Int32 opcode)
@@ -198,39 +264,69 @@ void HttpProtocolStack::RegisterCoderFactory(Int32 opcode, ICoderFactory *factor
         factory->Release();
 }
 
-Int32 HttpProtocolStack::StartTlsClient(const LibString &host)
+Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const LibString &host)
 {
-    if(!_useTls || (_mode != HttpStackMode::Client) || !_ssl)
+    auto *state = _GetOrCreateState(pollerId, sessionId, true);
+    if(!state || (_mode != HttpStackMode::Client))
+    {
+        if(_tlsHandshakeHandler)
+            _tlsHandshakeHandler->Invoke(sessionId, Status::Http_TlsFail);
         return Status::Http_TlsFail;
-    Int32 err = _tlsContext->ConfigureClient(_ssl, host);
+    }
+    Int32 err = state->_tlsContext->ConfigureClient(state->_ssl, host);
     if(err != Status::Success)
     {
-        _NotifyHandshake(err);
+        _NotifyHandshake(*state, err);
         return err;
     }
-    _handshakeStarted = true;
-    return _DriveHandshake();
+    state->_handshakeStarted = true;
+    return _DriveHandshake(*state);
 }
 
-void HttpProtocolStack::FinishEof(Int32 closeReason)
+void HttpProtocolStack::FinishEof(UInt64 pollerId, UInt64 sessionId, Int32 closeReason)
 {
-    HttpMessage *message = NULL;
-    Int32 err = _parser.FinishEof(message);
-    if(message)
+    auto *state = _FindState(pollerId, sessionId);
+    Int32 err = closeReason;
+    if(state)
     {
-        auto *packet = LibPacket::New_LibPacket();
-        packet->SetSessionId(_sessionId);
-        packet->SetOpcode(HttpOpcode::Message);
-        packet->SetCoder(message);
-        if(_packetHandler)
-            _packetHandler->Invoke(packet);
-        else
-            packet->Release();
+        HttpMessage *message = NULL;
+        err = state->_parser.FinishEof(message);
+        if(message)
+        {
+            auto *packet = LibPacket::New_LibPacket();
+            packet->SetSessionId(sessionId);
+            packet->SetOpcode(HttpOpcode::Message);
+            packet->SetCoder(message);
+            if(_packetHandler)
+                _packetHandler->Invoke(packet);
+            else
+                packet->Release();
+        }
+        if((err == Status::Success) && (closeReason != Status::Success))
+            err = closeReason;
     }
-    if((err == Status::Success) && (closeReason != Status::Success))
-        err = closeReason;
     if(_closeHandler)
-        _closeHandler->Invoke(_sessionId, err);
+        _closeHandler->Invoke(sessionId, err);
+
+    auto shard = _ioSessions.find(pollerId);
+    if(shard != _ioSessions.end())
+    {
+        if(state)
+        {
+            CRYSTAL_DELETE(state);
+            shard->second.erase(sessionId);
+        }
+    }
+}
+
+void HttpProtocolStack::CloseAllSessions()
+{
+    for(auto &shard : _ioSessions)
+    {
+        for(auto &iter : shard.second)
+            CRYSTAL_DELETE(iter.second);
+        shard.second.clear();
+    }
 }
 
 void HttpProtocolStack::SetRawSendHandler(RawSendHandler *handler)
@@ -257,67 +353,106 @@ void HttpProtocolStack::SetCloseHandler(CloseHandler *handler)
     _closeHandler = handler;
 }
 
-bool HttpProtocolStack::IsHandshaked() const { return _handshaked; }
-
-Int32 HttpProtocolStack::_DriveHandshake()
+HttpProtocolStack::SessionState *HttpProtocolStack::_GetOrCreateState(LibSession *session)
 {
-    if(!_useTls || _handshaked)
+    if(!session || session->IsLinker())
+        return NULL;
+    return _GetOrCreateState(session->GetPollerId(), session->GetId(), session->GetProtocolStackType() == HttpProtocolStackType::HTTPS);
+}
+
+HttpProtocolStack::SessionState *HttpProtocolStack::_GetOrCreateState(UInt64 pollerId, UInt64 sessionId, bool useTls)
+{
+    auto shard = _ioSessions.find(pollerId);
+    if(shard == _ioSessions.end())
+    {
+        CLOG_ERROR_GLOBAL(HttpProtocolStack, "http poller shard not found poller:%llu, session:%llu", pollerId, sessionId);
+        return NULL;
+    }
+
+    auto iter = shard->second.find(sessionId);
+    if(iter != shard->second.end())
+        return iter->second;
+
+    auto *state = new SessionState(_mode, useTls, sessionId, pollerId
+        , _tlsContext.load(std::memory_order_acquire), _maxBodyBytes.load(std::memory_order_acquire));
+    if(!state->IsValid())
+    {
+        CRYSTAL_DELETE(state);
+        CLOG_ERROR_GLOBAL(HttpProtocolStack, "create http session tls state fail session:%llu", sessionId);
+        return NULL;
+    }
+    shard->second.emplace(sessionId, state);
+    return state;
+}
+
+HttpProtocolStack::SessionState *HttpProtocolStack::_FindState(UInt64 pollerId, UInt64 sessionId) const
+{
+    auto shard = _ioSessions.find(pollerId);
+    if(shard == _ioSessions.end())
+        return NULL;
+    auto iter = shard->second.find(sessionId);
+    return iter == shard->second.end() ? NULL : iter->second;
+}
+
+Int32 HttpProtocolStack::_DriveHandshake(SessionState &state)
+{
+    if(!state._useTls || state._handshaked)
         return Status::Success;
-    if(!_ssl)
+    if(!state._ssl)
         return Status::Http_TlsFail;
-    _handshakeStarted = true;
-    const Int32 ret = _mode == HttpStackMode::Client ? SSL_connect(_ssl) : SSL_accept(_ssl);
+    state._handshakeStarted = true;
+    const Int32 ret = _mode == HttpStackMode::Client ? SSL_connect(state._ssl) : SSL_accept(state._ssl);
     if(ret == 1)
     {
-        _handshaked = true;
-        _FlushWbio(NULL);
-        _NotifyHandshake(Status::Success);
+        state._handshaked = true;
+        _FlushWbio(state, NULL);
+        _NotifyHandshake(state, Status::Success);
         return Status::Success;
     }
 
-    const Int32 sslErr = SSL_get_error(_ssl, ret);
-    _FlushWbio(NULL);
+    const Int32 sslErr = SSL_get_error(state._ssl, ret);
+    _FlushWbio(state, NULL);
     if((sslErr == SSL_ERROR_WANT_READ) || (sslErr == SSL_ERROR_WANT_WRITE))
         return Status::Success;
-    _NotifyHandshake(Status::Http_TlsFail);
+    _NotifyHandshake(state, Status::Http_TlsFail);
     return Status::Http_TlsFail;
 }
 
-Int32 HttpProtocolStack::_ConsumePlain(const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
+Int32 HttpProtocolStack::_ConsumePlain(SessionState &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
 {
-    Int32 err = _parser.Append(data, len);
+    Int32 err = state._parser.Append(data, len);
     if(err != Status::Success)
         return err;
-    if((_mode == HttpStackMode::Server) && _parser.ConsumeExpect100Continue())
+    if((_mode == HttpStackMode::Server) && state._parser.ConsumeExpect100Continue())
     {
         static const Byte8 continueData[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        _SendRaw(continueData, sizeof(continueData) - 1, HttpOpcode::HttpLayerData);
+        _SendRaw(state, continueData, sizeof(continueData) - 1, HttpOpcode::HttpLayerData);
     }
 
     for(;;)
     {
         HttpMessage *message = NULL;
-        err = _parser.ParseNext(message);
+        err = state._parser.ParseNext(message);
         if(err != Status::Success)
             return err;
         if(!message)
             break;
-        _PushMessage(message, session, packetCount, recvPacketsBatch);
+        _PushMessage(state, message, session, packetCount, recvPacketsBatch);
     }
     return Status::Success;
 }
 
-Int32 HttpProtocolStack::_WriteApplicationData(const LibString &data, LibStream<_Build::TL> *stream, UInt64 &handledBytes)
+Int32 HttpProtocolStack::_WriteApplicationData(SessionState &state, const LibString &data, LibStream<_Build::TL> *stream, UInt64 &handledBytes)
 {
     handledBytes = 0;
-    if(!_useTls)
+    if(!state._useTls)
     {
         if(!data.empty() && !stream->Write(data.data(), static_cast<Int64>(data.size())))
             return Status::Error;
         handledBytes = data.size();
         return Status::Success;
     }
-    if(!_handshaked)
+    if(!state._handshaked)
         return Status::Http_TlsFail;
 
     UInt64 written = 0;
@@ -325,20 +460,20 @@ Int32 HttpProtocolStack::_WriteApplicationData(const LibString &data, LibStream<
     {
         const UInt64 left = data.size() - written;
         const Int32 requestBytes = static_cast<Int32>(left > 0x3fffffff ? 0x3fffffff : left);
-        const Int32 ret = SSL_write(_ssl, data.data() + written, requestBytes);
+        const Int32 ret = SSL_write(state._ssl, data.data() + written, requestBytes);
         if(ret <= 0)
         {
-            _FlushWbio(stream);
+            _FlushWbio(state, stream);
             return Status::Http_TlsFail;
         }
         written += static_cast<UInt64>(ret);
     }
-    _FlushWbio(stream);
+    _FlushWbio(state, stream);
     handledBytes = data.size();
     return Status::Success;
 }
 
-void HttpProtocolStack::_PushMessage(HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
+void HttpProtocolStack::_PushMessage(SessionState &state, HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
 {
     if(!recvPacketsBatch)
     {
@@ -353,7 +488,7 @@ void HttpProtocolStack::_PushMessage(HttpMessage *message, LibSession *session, 
         recvPacketsBatch->PushBack(parsedPacket);
     }
     auto *packet = LibPacket::New_LibPacket();
-    packet->SetSessionId(_sessionId);
+    packet->SetSessionId(state._sessionId);
     packet->SetOpcode(HttpOpcode::Message);
     packet->SetCoder(message);
     if(session && session->GetSock() && session->GetSock()->GetAddr())
@@ -366,14 +501,14 @@ void HttpProtocolStack::_PushMessage(HttpMessage *message, LibSession *session, 
     ++packetCount;
 }
 
-void HttpProtocolStack::_FlushWbio(LibStream<_Build::TL> *stream)
+void HttpProtocolStack::_FlushWbio(SessionState &state, LibStream<_Build::TL> *stream)
 {
-    if(!_wbio)
+    if(!state._wbio)
         return;
     char buffer[16384];
     for(;;)
     {
-        const Int32 bytes = BIO_read(_wbio, buffer, static_cast<Int32>(sizeof(buffer)));
+        const Int32 bytes = BIO_read(state._wbio, buffer, static_cast<Int32>(sizeof(buffer)));
         if(bytes <= 0)
             break;
         if(stream)
@@ -383,30 +518,30 @@ void HttpProtocolStack::_FlushWbio(LibStream<_Build::TL> *stream)
         }
         else
         {
-            _SendRaw(reinterpret_cast<const Byte8 *>(buffer), static_cast<UInt64>(bytes), HttpOpcode::RawData);
+            _SendRaw(state, reinterpret_cast<const Byte8 *>(buffer), static_cast<UInt64>(bytes), HttpOpcode::RawData);
         }
     }
 }
 
-void HttpProtocolStack::_SendRaw(const Byte8 *data, UInt64 len, Int32 opcode)
+void HttpProtocolStack::_SendRaw(SessionState &state, const Byte8 *data, UInt64 len, Int32 opcode)
 {
     auto *packet = LibPacket::New_LibPacket();
-    packet->SetSessionId(_sessionId);
+    packet->SetSessionId(state._sessionId);
     packet->SetOpcode(opcode);
     packet->SetCoder(new HttpRawCoder(data, len));
     if(_rawSendHandler)
-        _rawSendHandler->Invoke(_pollerId, _sessionId, packet);
+        _rawSendHandler->Invoke(state._pollerId, state._sessionId, packet);
     else
         packet->Release();
 }
 
-void HttpProtocolStack::_NotifyHandshake(Int32 errCode)
+void HttpProtocolStack::_NotifyHandshake(SessionState &state, Int32 errCode)
 {
-    if(_handshakeNotified)
+    if(state._handshakeNotified)
         return;
-    _handshakeNotified = true;
+    state._handshakeNotified = true;
     if(_tlsHandshakeHandler)
-        _tlsHandshakeHandler->Invoke(_sessionId, errCode);
+        _tlsHandshakeHandler->Invoke(state._sessionId, errCode);
 }
 
 KERNEL_END

@@ -153,7 +153,9 @@ public:
     bool CanSend() const;
     bool CanRecv() const;
     bool IsSendEagain() const;
+    // 是否连接器或者监听器
     bool IsLinker() const;
+    // 本地连接远程
     bool IsConnectToRemote() const;
     bool CanAccept() const;
     void ForbidAccept();

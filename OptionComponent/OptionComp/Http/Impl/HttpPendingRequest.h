@@ -22,8 +22,8 @@
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
- * Description: HTTP客户端跨线程Pending与可选等待引用
+ * Author: Eric Yonng
+ * Description: HTTP运行时请求上下文与CoLocker结果等待
 */
 
 #ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_PENDING_REQUEST_H__
@@ -35,18 +35,16 @@
 #include <OptionComp/Http/HttpRequest.h>
 #include <OptionComp/Http/Impl/HttpUrl.h>
 #include <kernel/comp/Lock/Impl/CoLocker.h>
-#include <kernel/comp/Lock/Impl/SpinLock.h>
 #include <kernel/comp/Timer/LibTimer.h>
-#include <atomic>
 
 KERNEL_BEGIN
 
-class HttpClient;
+class HttpRuntime;
 
 class HttpPendingRequest
 {
 public:
-    HttpPendingRequest();
+    explicit HttpPendingRequest(HttpRuntime *runtime);
     ~HttpPendingRequest();
 
     void AddRef();
@@ -55,7 +53,7 @@ public:
     bool IsCompleted() const;
 
 public:
-    HttpClient *_owner = NULL;
+    HttpRuntime *_runtime = NULL;
     HttpRequest *_request = NULL;
     HttpUrl _url;
     TimeSlice _timeout;
@@ -63,35 +61,46 @@ public:
     UInt64 _pollerId = 0;
     Int32 _closeReason = Status::Success;
     LibTimer *_timer = NULL;
+    CoLocker *_resultLocker = NULL;
     CoLocker *_handshakeLocker = NULL;
     Int32 _handshakeErr = Status::Success;
     bool _requestSent = false;
-
     HttpResult _result;
-    CoLocker *_waitLocker = NULL;
-    SpinLock _waitLck;
 
 private:
-    std::atomic<Int32> _refs;
-    std::atomic_bool _completionClaimed;
-    std::atomic_bool _completed;
+    Int32 _refs;
+    bool _completed;
 };
 
-class HttpPendingRef
+template<typename ResultType>
+CoTask<ResultType> MakeHttpResult(NoWaitAtInitialSuspend, Int32 errCode)
 {
-public:
-    explicit HttpPendingRef(HttpPendingRequest *pending = NULL);
-    ~HttpPendingRef();
-    HttpPendingRef(const HttpPendingRef &) = delete;
-    HttpPendingRef &operator=(const HttpPendingRef &) = delete;
-    HttpPendingRef(HttpPendingRef &&other) noexcept;
-    HttpPendingRef &operator=(HttpPendingRef &&other) noexcept;
+    ResultType result;
+    result._errCode = errCode;
+    co_return result;
+}
 
-    HttpPendingRequest *Get() const;
+template<typename ResultType, typename PendingType>
+CoTask<ResultType> WaitHttpResult(NoWaitAtInitialSuspend, PendingType *pending, TimeSlice timeout)
+{
+    if(!pending)
+    {
+        ResultType result;
+        result._errCode = Status::ParamError;
+        co_return result;
+    }
 
-private:
-    HttpPendingRequest *_pending;
-};
+    Int32 waitErr = Status::Success;
+    if(!pending->IsCompleted() && pending->_resultLocker)
+        waitErr = co_await pending->_resultLocker->TimeWait(timeout);
+
+    if(pending->IsCompleted())
+        co_return std::move(pending->_result);
+
+    ResultType result;
+    result._errCode = waitErr == Status::Success ? Status::CoTaskTimeout : waitErr;
+    co_return result;
+}
 
 KERNEL_END
 

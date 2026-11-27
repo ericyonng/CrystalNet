@@ -15,14 +15,14 @@
  *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * FITNESS FOR A PARTICULAR PURPOSE OR NONINFRINGEMENT. IN NO EVENT SHALL THE
  * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
  * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  *
  * Date: 2026-11-22
- * Author: CrystalNet
+ * Author: Eric Yonng
  * Description: HTTP Session桥接器
 */
 
@@ -34,10 +34,12 @@
 #include <OptionComp/Http/Impl/HttpProtocolStack.h>
 #include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
 #include <kernel/comp/NetEngine/Poller/Defs/PollerEvent.h>
-#include <kernel/comp/Lock/Impl/SpinLock.h>
 #include <unordered_map>
+#include <unordered_set>
 
 KERNEL_BEGIN
+
+class HttpRuntime;
 
 struct HttpSessionInfo
 {
@@ -62,6 +64,7 @@ public:
     ~HttpSessionBridge() override;
     void Release() override;
 
+    void SetRuntime(HttpRuntime *runtime);
     IProtocolStack *GetProtocolStack(LibSession *session) override;
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
@@ -69,7 +72,12 @@ public:
     bool SendMessage(UInt64 sessionId, HttpMessage *message);
     bool StartTlsClient(UInt64 sessionId, const LibString &host);
     void CloseSession(UInt64 sessionId, Int64 delayMs = 0);
-    void CloseAllStacks();
+    void CloseSessionGracefully(UInt64 sessionId, Int64 checkIntervalMs = 5000, Int64 maxWaitMs = 120000);
+    void CloseAllSessions(bool graceful, Int64 checkIntervalMs = 5000, Int64 maxWaitMs = 120000);
+#ifdef ENABLE_TEST_SERVICE
+    static Int32 GetForceCloseCountForTest();
+#endif
+    void CloseProtocolStack();
     void ClearHandlers();
 
     void SetSessionCreatedHandler(SessionCreatedHandler *handler);
@@ -80,6 +88,7 @@ public:
     void SetStackCloseHandler(StackCloseHandler *handler);
 
 protected:
+    Int32 _OnInit() override;
     void _OnSessionCreated(PollerEvent *&ev) override;
     void _OnSessionDestroy(PollerEvent *&ev) override;
     void _OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacket *&packet) override;
@@ -88,17 +97,17 @@ private:
     void _OnStackPacket(LibPacket *packet);
     void _OnStackTlsResult(UInt64 sessionId, Int32 errCode);
     void _OnStackClosed(UInt64 sessionId, Int32 errCode);
-    void _DestroyStack(UInt64 sessionId, UInt64 pollerId, Int32 closeReason);
-    HttpProtocolStack *_PopStack(UInt64 sessionId);
+    void _DestroySessionState(UInt64 sessionId, UInt64 pollerId, Int32 closeReason);
     bool _PostToIo(UInt64 pollerId, IDelegate<void> *action);
 
 private:
     Int32 _mode;
+    HttpRuntime *_runtime;
     HttpTlsContext *_tlsContext;
     UInt64 _maxBodyBytes;
+    HttpProtocolStack *_protocolStack;
     std::unordered_map<UInt64, HttpSessionInfo> _sessions;
-    std::unordered_map<UInt64, HttpProtocolStack *> _stacks;
-    mutable SpinLock _stackLck;
+    std::unordered_set<UInt64> _closingSessions;
 
     SessionCreatedHandler *_sessionCreatedHandler;
     SessionDestroyHandler *_sessionDestroyHandler;
