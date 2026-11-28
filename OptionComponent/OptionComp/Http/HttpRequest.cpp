@@ -58,6 +58,11 @@ HttpRequest::HttpRequest(Int32 method, const LibString &path)
 {
 }
 
+void HttpRequest::Release()
+{
+    HttpRequest::DeleteThreadLocal_HttpRequest(this);
+}
+
 void HttpRequest::SetMethod(Int32 method) { _method = method; }
 Int32 HttpRequest::GetMethod() const { return _method; }
 const Byte8 *HttpRequest::GetRawMethod() const { return HttpMethodType::ToString(_method); }
@@ -132,9 +137,20 @@ HttpGet::HttpGet(const LibString &path)
 {
 }
 
+void HttpGet::Release()
+{
+    HttpGet::DeleteThreadLocal_HttpGet(this);
+}
+
 HttpPost::HttpPost(const LibString &path)
     :HttpRequest(HttpMethodType::Post, path)
 {
 }
+
+void HttpPost::Release()
+{
+    HttpPost::DeleteThreadLocal_HttpPost(this);
+}
+
 
 KERNEL_END

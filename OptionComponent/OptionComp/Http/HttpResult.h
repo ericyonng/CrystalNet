@@ -39,6 +39,8 @@ KERNEL_BEGIN
 
 struct HttpResult
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpResult);
+    
     Int32 _errCode = Status::Success;
     bool _hasResponse = false;
     HttpResponse _response;
@@ -50,6 +52,8 @@ struct HttpResult
 
 struct HttpListenResult
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpListenResult);
+    
     Int32 _errCode = Status::Success;
     std::vector<UInt64> _sessionIds;
 

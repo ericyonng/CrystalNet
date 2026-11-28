@@ -52,6 +52,10 @@ public:
     virtual void SetNetworkEnv(Poller *poller, IPollerMgr *pollerMgr) = 0;
     virtual void SetBaseUrl(const LibString &url) = 0;
     virtual void SetTimeout(const TimeSlice &timeout) = 0;
+    // 域名解析IP优先级, 取值见 KERNEL_NS::AddrIpConfig::IpPreference, 默认 Ipv6First(ipv6优先, 解析不到回退ipv4)
+    virtual void SetIpPreference(Int32 preference) = 0;
+    // true表示域名只解析ipv4, false恢复默认策略
+    virtual void SetIpv4Only(bool enable) = 0;
     virtual void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") = 0;
     virtual void SetMaxBodyBytes(UInt64 maxBodyBytes) = 0;
     virtual CoTask<HttpResult> Request(HttpRequest *req) = 0;

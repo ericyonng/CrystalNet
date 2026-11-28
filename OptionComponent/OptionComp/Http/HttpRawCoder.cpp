@@ -45,8 +45,15 @@ void HttpRawCoder::SetData(const Byte8 *data, UInt64 len)
         _data.AppendData(data, static_cast<Int64>(len));
 }
 
-const LibString &HttpRawCoder::GetData() const { return _data; }
-void HttpRawCoder::Release() { CRYSTAL_DELETE(this); }
+const LibString &HttpRawCoder::GetData() const
+{
+    return _data;
+}
+
+void HttpRawCoder::Release()
+{
+    HttpRawCoder::Delete_HttpRawCoder(this);
+}
 
 bool HttpRawCoder::Encode(LibStream<_Build::MT> &stream) const
 {

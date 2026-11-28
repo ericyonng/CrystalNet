@@ -1535,23 +1535,24 @@ void IocpTcpPoller::_OnCloseSession(PollerEvent *ev)
         g_Log->NetWarn(LOGFMT_OBJ_TAG("session not exists or is closed before ev:%s"), closeSessionEv->ToString().c_str());
         
         // session关闭的消息
-        if(closeSessionEv->_stub)
+        if(closeSessionEv->_bridge)
         {
             auto sessionDestroyEv = SessionDestroyEvent::New_SessionDestroyEvent();
             sessionDestroyEv->_closeReason = CloseSessionInfo::CLOSED_BEFORE;
             sessionDestroyEv->_sessionId = closeSessionEv->_sessionId;
             sessionDestroyEv->_serviceId = closeSessionEv->_fromServiceId;
             sessionDestroyEv->_stub = closeSessionEv->_stub;
-            if(closeSessionEv->_bridge)
-            {
-                closeSessionEv->_bridge->PostMsg(sessionDestroyEv);
-            }
-            else
-            {
-                _serviceProxy->PostMsg(closeSessionEv->_fromServiceId, sessionDestroyEv);
-            }
+            closeSessionEv->_bridge->PostMsg(sessionDestroyEv);
         }
-
+        else if(closeSessionEv->_stub)
+        {
+            auto sessionDestroyEv = SessionDestroyEvent::New_SessionDestroyEvent();
+            sessionDestroyEv->_closeReason = CloseSessionInfo::CLOSED_BEFORE;
+            sessionDestroyEv->_sessionId = closeSessionEv->_sessionId;
+            sessionDestroyEv->_serviceId = closeSessionEv->_fromServiceId;
+            sessionDestroyEv->_stub = closeSessionEv->_stub;
+            _serviceProxy->PostMsg(closeSessionEv->_fromServiceId, sessionDestroyEv);
+        }
         return;
     }
 
@@ -2237,6 +2238,16 @@ Int32 IocpTcpPoller::_CheckConnect(LibConnectPendingInfo *&connectPendingInfo, b
 
     // ConnectEx要求socket在投递前完成bind；未指定本地地址时绑定通配地址和临时端口。
     const bool doBind = true;
+
+    // 本地绑定地址族必须与目标解析地址族一致, 否则bind必然失败
+    if(doBind && !connectInfo->_localIp._ip.empty()
+        && (SocketUtil::IsIpv4(connectInfo->_localIp._ip) != SocketUtil::IsIpv4(connectPendingInfo->_currentTargetIp)))
+    {
+        g_Log->NetError(LOGFMT_OBJ_TAG("local ip family mismatch target ip family, local ip:%s, target ip:%s, connect info:%s")
+            , connectInfo->_localIp._ip.c_str(), connectPendingInfo->_currentTargetIp.c_str(), connectInfo->ToString().c_str());
+        giveup = true;
+        return Status::SockError_IllegalIp;
+    }
     
     // 连接数限制
     Int32 errCode = Status::Success;
@@ -2347,6 +2358,10 @@ Int32 IocpTcpPoller::_CheckConnect(LibConnectPendingInfo *&connectPendingInfo, b
 LibConnectPendingInfo *IocpTcpPoller::_CreateNewConectPendingInfo(LibConnectInfo *connectInfo, const KERNEL_NS::LibString &currentTargetIp, Int32 leftTimes)
 {
     auto connectPendingInfo = LibConnectPendingInfo::NewThreadLocal_LibConnectPendingInfo();
+
+    // 地址族必须跟随实际解析出的目标ip(域名双栈回退后可能切换地址族), 否则FillTcpAddrInfo/ConnectEx会因族不匹配失败
+    connectInfo->_family = static_cast<UInt16>(SocketUtil::IsIpv4(currentTargetIp) ? AF_INET : AF_INET6);
+
     if(SocketUtil::IsIpv4(currentTargetIp))
     {
         connectPendingInfo->_remoteAddr._addr._isIpv4 = true;
@@ -2377,23 +2392,17 @@ LibConnectPendingInfo *IocpTcpPoller::_CreateNewConectPendingInfo(LibConnectInfo
 
 bool IocpTcpPoller::_TryGetNewTargetIp(const KERNEL_NS::AddrIpConfig &targetIp, std::set<KERNEL_NS::LibString> &filter, KERNEL_NS::LibString &currentIp)
 {
-    if(targetIp._isHostName)
-    {
-        // 初始创建使用第一个ip
-        auto err = KERNEL_NS::IPUtil::GetIpByHostName(targetIp._ip, currentIp, filter, 0, false, true, targetIp._toIpv4);
-        if(err != Status::Success)
-        {
-            g_Log->NetError(LOGFMT_OBJ_TAG("GetIpByHostName fail targetIp:%s, filter:[%s]"), targetIp.ToString().c_str(), KERNEL_NS::StringUtil::ToString(filter, ',').c_str());
-            return false;
-        }
-
-        return true;
-    }
-
-    if(filter.find(targetIp._ip) != filter.end())
+    // ip字面量已经被尝试过则不再尝试
+    if(!targetIp._isHostName && (filter.find(targetIp._ip) != filter.end()))
         return false;
 
-    currentIp = targetIp._ip;
+    // 域名按策略做双栈解析(首选族解析不到时回退备选族), ip字面量直接使用
+    const Int32 err = targetIp.ResolveIp(filter, currentIp);
+    if(err != Status::Success)
+    {
+        CLOG_NET_ERROR("resolve target ip fail err:%d, targetIp:%s, filter:[%s]", err, targetIp.ToString().c_str(), KERNEL_NS::StringUtil::ToString(filter, ',').c_str());
+        return false;
+    }
 
     return true;
 }

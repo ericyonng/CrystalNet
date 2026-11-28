@@ -34,6 +34,7 @@
 #include <OptionComp/Http/Impl/HttpSessionBridge.h>
 #include <OptionComp/Http/Impl/HttpSessionContext.h>
 #include <kernel/comp/NetEngine/Poller/interface/IPollerMgr.h>
+#include <kernel/comp/NetEngine/Defs/AddrIpConfig.h>
 #include <kernel/comp/Poller/Poller.h>
 #include <map>
 #include <unordered_map>
@@ -66,6 +67,10 @@ public:
 
     void SetBaseUrl(const LibString &url);
     void SetTimeout(const TimeSlice &timeout);
+    // 域名解析IP优先级, 取值见KERNEL_NS::AddrIpConfig::IpPreference, 默认Ipv6First
+    void SetIpPreference(Int32 preference);
+    // true表示域名只解析ipv4, false恢复默认(ipv6优先, 解析不到回退ipv4)
+    void SetIpv4Only(bool enable);
     void ConfigureClientTls(bool verifyPeer, const LibString &caFile);
     void ConfigureServerTls(const LibString &certFile, const LibString &keyFile);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
@@ -124,6 +129,7 @@ private:
     HttpUrl _baseUrl;
     Int32 _baseUrlErr = Status::Http_BadUrl;
     TimeSlice _timeout = TimeSlice::FromSeconds(30);
+    Int32 _ipPreference = AddrIpConfig::Ipv6First;
     std::unordered_set<HttpPendingRequest *> _active;
     std::unordered_map<UInt64, HttpPendingRequest *> _sessionRefPending;
 

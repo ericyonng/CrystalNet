@@ -364,6 +364,38 @@ namespace
             CRYSTAL_DELETE(second);
         }
 
+        // IPv6 回环: [::1] 监听与请求, 本机无 IPv6 时跳过
+        {
+            auto listenV6 = co_await server->AddListen("http://[::1]:18082");
+            if(listenV6._errCode != Status::Success)
+            {
+                std::printf("[SKIP] server listen ipv6 loopback, err:%d\n", listenV6._errCode);
+            }
+            else
+            {
+                auto *v6Client = new KERNEL_NS::HttpClient("http://[::1]:18082");
+                v6Client->SetNetworkEnv(owner, pollerMgr);
+                v6Client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+                auto res = co_await v6Client->Request(new KERNEL_NS::HttpGet("/hello"));
+                CheckTrue(res._errCode == Status::Success && res.GetStatusCode() == 200 && res.GetBody() == "hello", "ipv6 loopback http get");
+                v6Client->Shutdown();
+                CRYSTAL_DELETE(v6Client);
+            }
+        }
+
+        // 域名双栈回退: localhost 可能优先解析到::1, 该端口只监听127.0.0.1时必须回退到ipv4
+        {
+            auto *hostClient = new KERNEL_NS::HttpClient("http://localhost:18080");
+            hostClient->SetNetworkEnv(owner, pollerMgr);
+            hostClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+            auto res = co_await hostClient->Request(new KERNEL_NS::HttpGet("/hello"));
+            if(res._errCode != Status::Success || res.GetBody() != "hello")
+                std::printf("[FAIL] domain dual stack fallback err:%d, status:%d, body:%s\n", res._errCode, res.GetStatusCode(), res.GetBody().c_str());
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "domain dual stack fallback to ipv4");
+            hostClient->Shutdown();
+            CRYSTAL_DELETE(hostClient);
+        }
+
         client->Request(new KERNEL_NS::HttpPost("/fire"));
         co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(300));
         CheckTrue(fireCount.load(std::memory_order_acquire) == 1, "fire-and-forget request continues without co_await");

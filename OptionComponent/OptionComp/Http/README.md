@@ -106,6 +106,27 @@ client->SetTlsVerifyPeer(true, "test-ca.pem");
 
 总超时覆盖连接、TLS 和响应等待；即使调用方不等待，网络侧定时器也会让请求结束。`HttpResult::_errCode` 表示传输结果，`_hasResponse` 表示是否收到最终 HTTP 响应。
 
+### 2.4 IPv6 与域名解析
+
+- URL 支持 IPv6 字面量括号形式，例如 `http://[::1]:18080`、`https://[240e::1]`；`Host` 头会自动补回方括号。
+- 域名解析地址族可配置，默认「优先 IPv6，解析不到时回退 IPv4」；首选族地址全部连接失败后，会在重试次数内切换到备选族地址。
+- 需要强制只走 IPv4（例如规避 IPv6 连通性问题）：
+
+```cpp
+client->SetIpv4Only(true);
+// 恢复默认策略
+client->SetIpv4Only(false);
+```
+
+- 需要更细粒度控制时使用 `SetIpPreference`，取值与 `KERNEL_NS::AddrIpConfig::IpPreference` 一致：
+
+```cpp
+client->SetIpPreference(KERNEL_NS::AddrIpConfig::Ipv4First); // 优先 IPv4，解析不到回退 IPv6
+client->SetIpPreference(KERNEL_NS::AddrIpConfig::Ipv6Only);  // 仅 IPv6
+```
+
+- 该配置只影响之后发起的请求，应在首次 `Request` 前设置，且与其他配置接口一样在 owner Poller 线程调用。
+
 ## 3. 服务器
 
 ### 3.1 多监听与协程路由
@@ -183,6 +204,7 @@ void MyHost::OnRegisterComps()
 ## 6. 当前边界
 
 - 客户端首版为每请求一个 TCP/TLS 连接，没有 Keep-Alive 连接池和 HTTP pipelining。
+- 域名解析默认 IPv6 优先、失败回退 IPv4；监听地址仍必须是 IP 字面量，监听 `http://[::]` 时未显式设置 `IPV6_V6ONLY`（双栈行为取决于系统默认），也不支持 IPv6 zone id（如 `[fe80::1%25eth0]`）。
 - 不支持 HTTP/2、HTTP/3、WebSocket、代理、自动重定向和 multipart 解析。
 - 支持接收 chunked；发送整包 chunked 可通过 `SetChunked(true)`，暂未提供流式 chunk 发送 API。
 - 报文默认上限：Header 64KB、Body 16MB，可通过 `SetMaxBodyBytes` 调整 Body 上限。

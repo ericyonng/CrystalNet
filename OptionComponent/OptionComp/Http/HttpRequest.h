@@ -38,9 +38,13 @@ KERNEL_BEGIN
 
 class HttpRequest : public HttpMessage
 {
+    POOL_CREATE_OBJ_DEFAULT_P1(HttpMessage, HttpRequest);
+    
 public:
     explicit HttpRequest(Int32 method = HttpMethodType::Get, const LibString &path = "");
     ~HttpRequest() override = default;
+
+    virtual void Release() override;
 
     void SetMethod(Int32 method);
     Int32 GetMethod() const;
@@ -64,14 +68,23 @@ private:
 
 class HttpGet : public HttpRequest
 {
+    POOL_CREATE_OBJ_DEFAULT_P1(HttpRequest, HttpGet);
+    
 public:
     explicit HttpGet(const LibString &path = "");
+
+    virtual void Release() override;
 };
 
 class HttpPost : public HttpRequest
 {
+    POOL_CREATE_OBJ_DEFAULT_P1(HttpRequest, HttpPost);
+    
 public:
     explicit HttpPost(const LibString &path = "");
+
+    virtual void Release() override;
+
 };
 
 KERNEL_END

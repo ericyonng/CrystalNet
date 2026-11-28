@@ -37,9 +37,13 @@ KERNEL_BEGIN
 
 class HttpResponse : public HttpMessage
 {
+    POOL_CREATE_OBJ_DEFAULT_P1(HttpMessage, HttpResponse);
+    
 public:
     HttpResponse();
     ~HttpResponse() override = default;
+
+    virtual void Release() override;
 
     void SetStatusCode(Int32 statusCode);
     Int32 GetStatusCode() const;

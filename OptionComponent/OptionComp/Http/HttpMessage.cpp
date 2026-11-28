@@ -41,11 +41,6 @@ HttpMessage::HttpMessage()
 
 HttpMessage::~HttpMessage() = default;
 
-void HttpMessage::Release()
-{
-    CRYSTAL_DELETE(this);
-}
-
 bool HttpMessage::Encode(LibStream<_Build::MT> &stream) const
 {
     const LibString data = Serialize();

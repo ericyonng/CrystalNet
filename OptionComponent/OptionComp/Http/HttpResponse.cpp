@@ -44,6 +44,11 @@ void HttpResponse::SetStatusCode(Int32 statusCode)
     _reason = HttpStatusCode::Reason(statusCode);
 }
 
+void HttpResponse::Release()
+{
+    HttpResponse::Delete_HttpResponse(this);
+}
+
 Int32 HttpResponse::GetStatusCode() const { return _statusCode; }
 void HttpResponse::SetReason(const LibString &reason) { _reason = reason; }
 const LibString &HttpResponse::GetReason() const { return _reason; }

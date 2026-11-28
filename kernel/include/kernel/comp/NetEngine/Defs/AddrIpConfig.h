@@ -33,6 +33,7 @@
 
 #include <kernel/comp/memory/ObjPoolMacro.h>
 #include <kernel/comp/LibString.h>
+#include <set>
 
 KERNEL_BEGIN
 
@@ -40,21 +41,38 @@ struct KERNEL_EXPORT AddrIpConfig
 {
     POOL_CREATE_OBJ_DEFAULT(AddrIpConfig);
 
+    // 域名解析的地址族策略(IP字面量忽略该策略)
+    enum IpPreference : Int32
+    {
+        Ipv6First = 0,      // 优先AAAA, 解析不到回退A(默认)
+        Ipv4First = 1,      // 优先A, 解析不到回退AAAA
+        Ipv4Only = 2,       // 仅A
+        Ipv6Only = 3,       // 仅AAAA
+    };
+
     // ip或者域名(因为域名对应的ip可能不同时间不一样, 此时必须实时的解析ip,不能预解析)
     KERNEL_NS::LibString _ip;
     
     // 是否域名
     bool _isHostName = false;
 
-    // 如果是域名是否转成ipv4
+    // 如果是域名是否转成ipv4(兼容旧配置语义: true表示严格ipv4)
     bool _toIpv4 = false;
+
+    // 域名解析地址族策略(仅在_toIpv4为false时生效)
+    IpPreference _ipPreference = Ipv6First;
 
     // 最多解析多少次新地址(连接失败最多多少次尝试)
     Int32 _mostSwitchIpCount = 0;
 
     KERNEL_NS::LibString ToString() const;
 
+    // 首选族, 仅作为解析前的地址族提示(连接实际地址族以解析结果为准)
     Int32 GetAf() const;
+
+    // 按策略解析目标地址(域名按首选族解析, 解析不到再试备选族)
+    // 返回: Status::Success成功, 其他为错误码
+    Int32 ResolveIp(const std::set<KERNEL_NS::LibString> &filter, KERNEL_NS::LibString &ipOut) const;
 };
 
 // 包配置

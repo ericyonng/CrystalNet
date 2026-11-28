@@ -40,11 +40,12 @@ KERNEL_BEGIN
 
 class HttpMessage : public ICoder
 {
+    POOL_CREATE_OBJ_DEFAULT_P1(ICoder, HttpMessage);
+    
 public:
     HttpMessage();
     ~HttpMessage() override;
 
-    void Release() override;
     bool Encode(LibStream<_Build::MT> &stream) const override;
     bool Encode(LibStream<_Build::TL> &stream) const override;
     bool Decode(const LibStream<_Build::MT> &stream) override;

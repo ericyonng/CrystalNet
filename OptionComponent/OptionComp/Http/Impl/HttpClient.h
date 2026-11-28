@@ -46,6 +46,8 @@ public:
     void SetNetworkEnv(Poller *poller, IPollerMgr *pollerMgr) override;
     void SetBaseUrl(const LibString &url) override;
     void SetTimeout(const TimeSlice &timeout) override;
+    void SetIpPreference(Int32 preference) override;
+    void SetIpv4Only(bool enable) override;
     void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
 #ifdef ENABLE_TEST_SERVICE

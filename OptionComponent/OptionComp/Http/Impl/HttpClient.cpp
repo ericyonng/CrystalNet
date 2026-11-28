@@ -70,6 +70,16 @@ void HttpClient::SetTimeout(const TimeSlice &timeout)
     _runtime->SetTimeout(timeout);
 }
 
+void HttpClient::SetIpPreference(Int32 preference)
+{
+    _runtime->SetIpPreference(preference);
+}
+
+void HttpClient::SetIpv4Only(bool enable)
+{
+    _runtime->SetIpv4Only(enable);
+}
+
 void HttpClient::SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile)
 {
     _runtime->ConfigureClientTls(verifyPeer, caFile);

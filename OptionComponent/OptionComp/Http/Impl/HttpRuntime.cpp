@@ -257,6 +257,22 @@ void HttpRuntime::SetTimeout(const TimeSlice &timeout)
         _timeout = timeout;
 }
 
+void HttpRuntime::SetIpPreference(Int32 preference)
+{
+    if((preference < AddrIpConfig::Ipv6First) || (preference > AddrIpConfig::Ipv6Only))
+    {
+        CLOG_ERROR_GLOBAL(HttpRuntime, "invalid ip preference:%d, keep current:%d", preference, _ipPreference);
+        return;
+    }
+
+    _ipPreference = preference;
+}
+
+void HttpRuntime::SetIpv4Only(bool enable)
+{
+    _ipPreference = enable ? static_cast<Int32>(AddrIpConfig::Ipv4Only) : static_cast<Int32>(AddrIpConfig::Ipv6First);
+}
+
 void HttpRuntime::ConfigureClientTls(bool verifyPeer, const LibString &caFile)
 {
     _verifyPeer = verifyPeer;
@@ -365,7 +381,9 @@ CoTask<void> HttpRuntime::_DriveRequest(HttpRuntime *runtime, HttpPendingRequest
             break;
 
         const Int64 timeoutMs = std::max<Int64>(1, std::min<Int64>(1000, pending->_timeout.GetTotalMilliSeconds()));
-        auto connectResult = co_await bridge->AsyncConnect(pending->_url.MakeAddrConfig(), pending->_url._port
+        auto targetAddr = pending->_url.MakeAddrConfig();
+        targetAddr._ipPreference = static_cast<AddrIpConfig::IpPreference>(runtime->_ipPreference);
+        auto connectResult = co_await bridge->AsyncConnect(targetAddr, pending->_url._port
             , pending->_url._isTls ? HttpProtocolStackType::HTTPS : HttpProtocolStackType::HTTP
             , AddrIpConfig(), 0, PacketOptions(), 0, timeoutMs, NULL);
         if(pending->IsCompleted())

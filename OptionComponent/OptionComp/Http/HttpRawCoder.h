@@ -38,6 +38,8 @@ KERNEL_BEGIN
 
 class HttpRawCoder : public ICoder
 {
+    POOL_CREATE_OBJ_DEFAULT_P1(ICoder, HttpRawCoder);
+    
 public:
     HttpRawCoder() = default;
     explicit HttpRawCoder(const Byte8 *data, UInt64 len);
