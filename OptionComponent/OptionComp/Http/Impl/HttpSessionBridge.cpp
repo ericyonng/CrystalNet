@@ -101,6 +101,22 @@ void OnHttpGracefulCloseTimeout(LibTimer *timer)
 }
 }
 
+HttpSessionBridge::HttpSessionBridge()
+    : ISessionBridge(KERNEL_NS::RttiUtil::GetTypeId<HttpSessionBridge>())
+, _mode(0), _runtime(nullptr),
+      _tlsContext(nullptr),
+      _maxBodyBytes(0),
+      _protocolStack(nullptr),
+      _sessionCreatedHandler(nullptr),
+      _sessionDestroyHandler(nullptr),
+      _requestHandler(nullptr),
+      _responseHandler(nullptr),
+      _tlsResultHandler(nullptr),
+      _stackCloseHandler(nullptr)
+
+{
+}
+
 HttpSessionBridge::HttpSessionBridge(Int32 mode)
     :ISessionBridge(KERNEL_NS::RttiUtil::GetTypeId<HttpSessionBridge>())
     ,_mode(mode)

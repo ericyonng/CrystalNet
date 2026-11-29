@@ -1,0 +1,107 @@
+// MIT License
+// 
+// Copyright (c) 2020 ericyonng<120453674@qq.com>
+// 
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+// 
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+// 
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+// 
+// Date: 2026-11-29 16:11:01
+// Author: Eric Yonng
+// Description:
+
+
+#ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_SERVER_H__
+#define __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_SERVER_H__
+
+#pragma once
+
+#include <OptionComp/Http/Interface/IHttpServer.h>
+
+KERNEL_BEGIN
+
+class HttpTlsContext;
+struct HttpUrl;
+struct HttpSessionContext;
+class HttpPendingListen;
+
+class HttpServer : public IHttpServer
+{
+    POOL_CREATE_OBJ_DEFAULT_P1(IHttpServer, HttpServer);
+
+public:
+    HttpServer();
+    ~HttpServer() override;
+    
+    virtual void Release() override;
+    void OnRegisterComps() override;
+
+    virtual void SetPollerMgr(IPollerMgr *pollerMgr) override;
+    CoTask<HttpListenResult> AddListen(const LibString &url) override;
+    void Route(Int32 method, const LibString &path, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) override;
+    void SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) override;
+    void SetTlsCert(const LibString &certFile, const LibString &keyFile) override;
+    void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
+    void Shutdown() override;
+    
+private:
+    virtual Int32 _OnHostInit() override;
+    // 所有组件创建完成
+    virtual Int32 _OnCompsCreated() override;
+
+    // 在组件启动之前 请勿在WillStart及之前的接口启动线程，此时都是线程不安全的状态
+    virtual Int32 _OnHostWillStart() override;
+    // 组件启动之后 此时可以启动线程 必须重写
+    virtual Int32 _OnHostStart() override;
+
+    // 在组件willclose之前 host若内部有多线程,应该要在组件的willclose之前结束掉线程,避免资源的竞争
+    virtual void _OnHostBeforeCompsWillClose() override;
+    // 在组件willclose之后
+    virtual void _OnHostWillClose()override;
+    // 在组件close之前
+    virtual void _OnHostBeforeCompsClose() override;
+    // 在组件Close之后 必须重写
+    virtual void _OnHostClose() override;
+
+private:
+    IPollerMgr *_pollerMgr = NULL;
+    HttpTlsContext *_tlsContext = NULL;
+
+    UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
+    bool _verifyPeer = true;
+    // ca证书等
+    LibString _caFile;
+    LibString _certFile;
+    LibString _keyFile;
+    Int64 _closeCheckIntervalMs = 5000;
+    Int64 _closeMaxWaitMs = 120000;
+
+    HttpUrl *_baseUrl = NULL;
+    Int32 _baseUrlErr = Status::Http_BadUrl;
+    TimeSlice _timeout = TimeSlice::FromSeconds(30);
+    Int32 _ipPreference = AddrIpConfig::Ipv6First;
+
+    std::unordered_map<LibString, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *> _routes;
+    IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *_notFoundHandler = NULL;
+    std::unordered_map<UInt64, HttpSessionContext *> _sessions;
+    std::unordered_set<UInt64> _listenSessionIds;
+    std::unordered_set<HttpPendingListen *> _pendingListens;
+};
+
+KERNEL_END
+
+#endif

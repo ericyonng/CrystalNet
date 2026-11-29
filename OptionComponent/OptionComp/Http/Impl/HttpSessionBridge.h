@@ -52,6 +52,8 @@ struct HttpSessionInfo
 
 class HttpSessionBridge : public ISessionBridge
 {
+    POOL_CREATE_OBJ_DEFAULT_P1(ISessionBridge, HttpSessionBridge);
+    
 public:
     using SessionCreatedHandler = IDelegate<void, SessionCreatedEvent *>;
     using SessionDestroyHandler = IDelegate<void, UInt64, Int32>;
@@ -60,6 +62,7 @@ public:
     using TlsResultHandler = IDelegate<void, UInt64, Int32>;
     using StackCloseHandler = IDelegate<void, UInt64, Int32>;
 
+    HttpSessionBridge();
     explicit HttpSessionBridge(Int32 mode);
     ~HttpSessionBridge() override;
     void Release() override;
