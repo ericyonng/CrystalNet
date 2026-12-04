@@ -84,6 +84,8 @@ public:
     }
 };
 
+class CompObject;
+
 class KERNEL_EXPORT LibSession
 {
     POOL_CREATE_OBJ_DEFAULT(LibSession);
@@ -96,6 +98,11 @@ public:
     virtual ~LibSession();
 
     Int32 Init();
+    
+    // 设置扩展组件
+    void SetExtensionComp(CompObject *extensionComp);
+    const CompObject *GetExtensionComp() const;
+    CompObject *GetExtensionComp();
 
     LibSocket *GetSock();
     const LibSocket *GetSock() const;
@@ -227,7 +234,20 @@ protected:
     mutable Int64 _sendingBytes;
     // 正在发送中的数据过期时间, 过期后正在发送的数据在判断已发送的数据接口时自动算到已发送, 并清零sendingBytes, 下次即使内核回调确认时也不会将正在发送的字节数合到alreadySend(超时每次叠加10秒, 当内核确认完整后移除超时时间)
     mutable Int64 _sendingTimeout;
+    
+    // 扩展组件
+    CompObject *_extensionCompObject;
 };
+
+ALWAYS_INLINE const CompObject *LibSession::GetExtensionComp() const
+{
+    return _extensionCompObject;
+}
+
+ALWAYS_INLINE CompObject *LibSession::GetExtensionComp()
+{
+    return _extensionCompObject;
+}
 
 ALWAYS_INLINE LibSocket *LibSession::GetSock()
 {

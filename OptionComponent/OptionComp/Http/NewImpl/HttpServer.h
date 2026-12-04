@@ -51,6 +51,7 @@ public:
     void OnRegisterComps() override;
 
     virtual void SetPollerMgr(IPollerMgr *pollerMgr) override;
+    virtual void SetPoller(Poller *poller) override;
     CoTask<HttpListenResult> AddListen(const LibString &url) override;
     void Route(Int32 method, const LibString &path, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) override;
     void SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) override;
@@ -78,17 +79,18 @@ private:
     virtual void _OnHostClose() override;
 
 private:
+    Poller *_ownerPoller;
     IPollerMgr *_pollerMgr = NULL;
     HttpTlsContext *_tlsContext = NULL;
 
     UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
     bool _verifyPeer = true;
-    // ca证书等
-    LibString _caFile;
+    // 证书等
     LibString _certFile;
     LibString _keyFile;
     Int64 _closeCheckIntervalMs = 5000;
     Int64 _closeMaxWaitMs = 120000;
+    bool _closing = false;
 
     HttpUrl *_baseUrl = NULL;
     Int32 _baseUrlErr = Status::Http_BadUrl;

@@ -88,6 +88,16 @@ HttpParser::~HttpParser()
     _ResetMessage();
 }
 
+HttpParser *HttpParser::Create(Int32 mode, UInt64 maxHeaderBytes, UInt64 maxBodyBytes)
+{
+    return HttpParser::NewThreadLocal_HttpParser(mode, maxHeaderBytes, maxBodyBytes);
+}
+
+void HttpParser::Release()
+{
+    HttpParser::DeleteThreadLocal_HttpParser(this);
+}
+
 Int32 HttpParser::Append(const Byte8 *data, UInt64 len)
 {
     if(_stage == Error)

@@ -39,10 +39,15 @@ KERNEL_BEGIN
 
 class HttpParser
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpParser);
+    
 public:
     explicit HttpParser(Int32 mode, UInt64 maxHeaderBytes = HttpDefaultLimit::MAX_HEADER_BYTES, UInt64 maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES);
     ~HttpParser();
-
+    
+    static HttpParser *Create(Int32 mode, UInt64 maxHeaderBytes = HttpDefaultLimit::MAX_HEADER_BYTES, UInt64 maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES);
+    void Release();
+    
     HttpParser(const HttpParser &) = delete;
     HttpParser &operator=(const HttpParser &) = delete;
 

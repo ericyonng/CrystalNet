@@ -1,0 +1,70 @@
+/*!
+* MIT License
+ *
+ * Copyright (c) 2020 ericyonng<120453674@qq.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Date: 2026-12-03
+ * Author: Eric Yonng
+ * Description: HTTP 会话状态
+*/
+
+#ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_SESSION_STATE_IMPL_H__
+#define __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_SESSION_STATE_IMPL_H__
+
+#pragma once
+
+#include <kernel/comp/memory/ObjPoolMacro.h>
+#include <openssl/ssl.h>
+
+KERNEL_BEGIN
+
+class HttpTlsContext;
+class HttpParser;
+
+struct SessionStateImpl
+{
+    POOL_CREATE_OBJ_DEFAULT(SessionStateImpl);
+     
+    SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+    ~SessionStateImpl();
+
+    static SessionStateImpl *Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+    void Release();
+     
+    bool IsValid() const;
+    
+    const bool _useTls;
+    const UInt64 _sessionId;
+    const UInt64 _pollerId;
+    HttpTlsContext *_tlsContext;
+    HttpParser *_parser;
+    SSL *_ssl;
+    BIO *_rbio;
+    BIO *_wbio;
+    bool _handshakeStarted;
+    bool _handshaked;
+    bool _handshakeNotified;
+};
+
+
+KERNEL_END
+
+#endif

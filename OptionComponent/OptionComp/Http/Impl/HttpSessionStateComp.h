@@ -1,0 +1,73 @@
+/*!
+* MIT License
+ *
+ * Copyright (c) 2020 ericyonng<120453674@qq.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Date: 2026-12-03
+ * Author: Eric Yonng
+ * Description: HTTP 会话状态
+*/
+
+#ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_SESSION_STATE_COMP_H__
+#define __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_SESSION_STATE_COMP_H__
+
+#pragma once
+
+#include <kernel/comp/CompObject/CompObject.h>
+
+KERNEL_BEGIN
+
+struct SessionStateImpl;
+class HttpTlsContext;
+
+class HttpSessionStateComp : public CompObject
+{
+    POOL_CREATE_OBJ_DEFAULT_P1(CompObject, HttpSessionStateComp);
+    
+public:
+    HttpSessionStateComp(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+    ~HttpSessionStateComp() override;
+    
+    void Release() override;
+    static  HttpSessionStateComp *Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+
+    SessionStateImpl *GetStateImpl();
+    const SessionStateImpl *GetStateImpl() const;
+    
+private:
+    virtual Int32 _OnInit() override;
+    
+    SessionStateImpl *_impl;
+};
+
+ALWAYS_INLINE SessionStateImpl *HttpSessionStateComp::GetStateImpl()
+{
+    return _impl;
+}
+
+ALWAYS_INLINE const SessionStateImpl *HttpSessionStateComp::GetStateImpl() const
+{
+    return _impl;
+}
+KERNEL_END
+
+
+#endif

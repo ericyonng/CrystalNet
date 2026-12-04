@@ -110,6 +110,13 @@ public:
         auto iter = _sessionIdRefSession.find(sessionId);
         return iter == _sessionIdRefSession.end() ? NULL : iter->second;
     }
+    
+    IocpTcpSession *GetSession(UInt64 sessionId)
+    {
+        auto iter = _sessionIdRefSession.find(sessionId);
+        return iter == _sessionIdRefSession.end() ? NULL : iter->second;
+    }
+    
 
 private:
     IocpTcpSession *_GetSession(UInt64 sessionId);

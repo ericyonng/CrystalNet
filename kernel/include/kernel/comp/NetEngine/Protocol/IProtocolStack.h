@@ -73,6 +73,9 @@ public:
     // 对称密钥
     // 包校验码
     virtual Int32 PacketsToBin(LibSession *session, LibPacket *packet, LibStream<_Build::TL> *stream, UInt64 &handledBytes) = 0;
+    
+    // 必要的session初始化
+    virtual Int32 InitSession(LibSession *session){ return Status::Success; }
 
     virtual ICoderFactory *GetCoderFactory(Int32 opcode) = 0;
     virtual void RegisterCoderFactory(Int32 opcode, ICoderFactory *factory) = 0;

@@ -43,6 +43,8 @@
 #include <atomic>
 
 KERNEL_BEGIN
+    
+struct SessionStateImpl;
 
 class HttpProtocolStack : public IProtocolStack
 {
@@ -56,46 +58,42 @@ public:
     ~HttpProtocolStack() override;
 
     void Release() override;
+    Int32 InitSession(LibSession *session) override;
     Int32 ParsingPacket(LibSession *session, LibStream<_Build::TL> &stream, UInt64 &handledBytes, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch) override;
     Int32 PacketsToBin(LibSession *session, LibPacket *packet, LibStream<_Build::TL> *stream, UInt64 &handledBytes) override;
     ICoderFactory *GetCoderFactory(Int32 opcode) override;
     void RegisterCoderFactory(Int32 opcode, ICoderFactory *factory) override;
 
-    void Init(const std::vector<UInt64> &pollerIds);
+    Int32 Init();
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
     Int32 StartTlsClient(UInt64 pollerId, UInt64 sessionId, const LibString &host);
     void FinishEof(UInt64 pollerId, UInt64 sessionId, Int32 closeReason);
-    void CloseAllSessions();
     void SetRawSendHandler(RawSendHandler *handler);
     void SetTlsHandshakeHandler(TlsHandshakeHandler *handler);
     void SetPacketHandler(PacketHandler *handler);
     void SetCloseHandler(CloseHandler *handler);
+    void SetPollerMgr(IPollerMgr *pollerMgr);
 
 private:
-    struct SessionState;
-    using SessionMap = std::unordered_map<UInt64, SessionState *>;
-
-    SessionState *_GetOrCreateState(LibSession *session);
-    SessionState *_GetOrCreateState(UInt64 pollerId, UInt64 sessionId, bool useTls);
-    SessionState *_FindState(UInt64 pollerId, UInt64 sessionId) const;
-    Int32 _DriveHandshake(SessionState &state);
-    Int32 _ConsumePlain(SessionState &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
-    Int32 _WriteApplicationData(SessionState &state, const LibString &data, LibStream<_Build::TL> *stream, UInt64 &handledBytes);
-    void _PushMessage(SessionState &state, HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
-    void _FlushWbio(SessionState &state, LibStream<_Build::TL> *stream);
-    void _SendRaw(SessionState &state, const Byte8 *data, UInt64 len, Int32 opcode);
-    void _NotifyHandshake(SessionState &state, Int32 errCode);
+    SessionStateImpl *_FindState(UInt64 pollerId, UInt64 sessionId) const;
+    Int32 _DriveHandshake(SessionStateImpl &state);
+    Int32 _ConsumePlain(SessionStateImpl &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
+    Int32 _WriteApplicationData(SessionStateImpl &state, const LibString &data, LibStream<_Build::TL> *stream, UInt64 &handledBytes);
+    void _PushMessage(SessionStateImpl &state, HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
+    void _FlushWbio(SessionStateImpl &state, LibStream<_Build::TL> *stream);
+    void _SendRaw(SessionStateImpl &state, const Byte8 *data, UInt64 len, Int32 opcode);
+    void _NotifyHandshake(SessionStateImpl &state, Int32 errCode);
 
 private:
     const Int32 _mode;
     std::atomic<HttpTlsContext *> _tlsContext;
     std::atomic<UInt64> _maxBodyBytes;
-    std::unordered_map<UInt64, SessionMap> _ioSessions;
     RawSendHandler *_rawSendHandler;
     TlsHandshakeHandler *_tlsHandshakeHandler;
     PacketHandler *_packetHandler;
     CloseHandler *_closeHandler;
+    IPollerMgr *_pollerMgr;
 };
 
 KERNEL_END

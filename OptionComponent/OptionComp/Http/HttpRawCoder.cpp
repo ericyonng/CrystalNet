@@ -38,6 +38,11 @@ HttpRawCoder::HttpRawCoder(const Byte8 *data, UInt64 len)
     SetData(data, len);
 }
 
+HttpRawCoder *HttpRawCoder::Create(const Byte8 *data, UInt64 len)
+{
+    return HttpRawCoder::New_HttpRawCoder(data, len);
+}
+
 void HttpRawCoder::SetData(const Byte8 *data, UInt64 len)
 {
     _data.clear();

@@ -38,9 +38,11 @@
 
 #include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
 
-KERNEL_BEGIN
+#include "kernel/comp/CompObject/CompObject.h"
+#include "kernel/comp/NetEngine/Protocol/IProtocolStack.h"
 
-LibSession::LibSession(UInt64 sessionId, bool isLinker, bool isConnectToRemote)
+KERNEL_BEGIN
+    LibSession::LibSession(UInt64 sessionId, bool isLinker, bool isConnectToRemote)
 :_inited{false}
 ,_id(sessionId)
 ,_protocolType(0)
@@ -84,12 +86,35 @@ Int32 LibSession::Init()
         return Status::Repeat;
     }
 
+    if (!_protocolStack)
+    {
+        CLOG_ERROR("have no protocol stack please check session:%s.", ToString().c_str());
+        return Status::SockError_CreateSessionFail;
+    }
+    
     _sendPacketList = LibList<LibPacket *>::New_LibList();
     _lastSendLeft = NULL;
     _recvBuffers = LibList<LibStream<_Build::TL> *, _Build::TL>::NewThreadLocal_LibList();
 
     _recvLastCpuTime.Update();
     _currentTokenNumber = _option._sessionRecvPacketSpeedLimit;
+    
+    auto st = _protocolStack->InitSession(this);
+    if (st != Status::Success)
+    {
+        CLOG_ERROR("InitSession fail st:%d, session:%s", st, ToString().c_str());
+        return st;
+    }
+    
+    if (_extensionCompObject)
+    {
+        st = _extensionCompObject->Init();
+        if (st != Status::Success)
+        {
+            CLOG_ERROR("session extension init fail st:%d, session:%s, extension:%s", st, ToString().c_str(), _extensionCompObject->ToString().c_str());
+            return st;
+        }
+    }
 
     return Status::Success;
 }
@@ -146,7 +171,7 @@ void LibSession::_Destroy()
     if(!_inited.exchange(false, std::memory_order_acq_rel))
         return;
 
-    g_Log->NetInfo(LOGFMT_OBJ_TAG("session destroy:%s"), ToString().c_str());
+    CLOG_NET_INFO("session destroy:%s", LibSession::ToString().c_str());
 
     if(LIKELY(_sock))
     {
@@ -190,8 +215,28 @@ void LibSession::_Destroy()
     }
 
     _streamCtrlMask = 0;
+    
+    if (_extensionCompObject)
+    {
+        _extensionCompObject->WillClose();
+        _extensionCompObject->Close();
+        _extensionCompObject->Release();
+        _extensionCompObject = NULL;
+    }
 }
 
+void LibSession::SetExtensionComp(CompObject *extensionComp)
+{
+    if (UNLIKELY(_extensionCompObject))
+    {
+        _extensionCompObject->WillClose();
+        _extensionCompObject->Close();
+        _extensionCompObject->Release();
+        _extensionCompObject = NULL;
+    }
+    
+    _extensionCompObject = extensionComp;
+}
 
 Int64 LibSession::GetAlreadySendBytes() const
 {

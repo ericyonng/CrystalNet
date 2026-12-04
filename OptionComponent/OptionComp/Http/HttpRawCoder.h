@@ -44,7 +44,8 @@ public:
     HttpRawCoder() = default;
     explicit HttpRawCoder(const Byte8 *data, UInt64 len);
     ~HttpRawCoder() override = default;
-
+    
+    static HttpRawCoder *Create(const Byte8 *data, UInt64 len);
     void SetData(const Byte8 *data, UInt64 len);
     const LibString &GetData() const;
     void Release() override;

@@ -29,10 +29,13 @@
 #include <OptionComp/Http/NewImpl/HttpServerFactory.h>
 #include <OptionComp/Http/Impl/HttpSessionBridgeFactory.h>
 
-KERNEL_BEGIN
+#include "OptionComp/Http/Impl/HttpSessionBridge.h"
+#include "OptionComp/Http/Impl/HttpUrl.h"
 
-HttpServer::HttpServer()
+KERNEL_BEGIN
+    HttpServer::HttpServer()
     :IHttpServer(KERNEL_NS::RttiUtil::GetTypeId<HttpServer>())
+    ,_ownerPoller(NULL)
 {
     
 }
@@ -55,10 +58,38 @@ void HttpServer::OnRegisterComps()
 
 void HttpServer::SetPollerMgr(IPollerMgr* pollerMgr)
 {
+    _pollerMgr = pollerMgr;
 }
+
+void HttpServer::SetPoller(Poller *poller)
+{
+    _ownerPoller = poller;
+}
+
 
 CoTask<HttpListenResult> HttpServer::AddListen(const LibString& url)
 {
+    HttpListenResult result;
+    auto curPoller = KERNEL_NS::TlsUtil::GetPoller();
+    if (curPoller != _ownerPoller)
+    {
+        result._errCode = Status::PollerFail;
+        CLOG_ERROR("cant add listen at other poller:%p, ownerPoller:%p, url:%s", curPoller, _ownerPoller, url.c_str());
+        co_return result;
+    }
+    
+    HttpUrl listenUrl;
+    Int32 err = _closing ? Status::Http_SessionClosed : HttpUrl::Parse(url, listenUrl, true);
+    if (err != Status::Success)
+    {
+        result._errCode = err;
+        CLOG_ERROR("pase url fail, err:%d, url:%s", err, url.c_str());
+        co_return result;
+    }
+
+	// TODO:
+    
+    
     co_return HttpListenResult();
 }
 
@@ -77,6 +108,7 @@ void HttpServer::SetTlsCert(const LibString& certFile, const LibString& keyFile)
 
 void HttpServer::SetMaxBodyBytes(UInt64 maxBodyBytes)
 {
+    _maxBodyBytes = maxBodyBytes ? maxBodyBytes : HttpDefaultLimit::MAX_BODY_BYTES;
 }
 
 void HttpServer::Shutdown()
@@ -85,11 +117,32 @@ void HttpServer::Shutdown()
 
 Int32 HttpServer::_OnHostInit()
 {
+    if (!_pollerMgr || !_ownerPoller)
+    {
+        CLOG_ERROR("http lack poller mgr or owner poller");
+        return Status::ConfigError;
+    }
+    
+    if (_certFile.empty() || _keyFile.empty())
+    {
+        CLOG_ERROR("http lack cert/key file");
+        return Status::ConfigError;
+    }
+    
     return Status::Success;
 }
 
 Int32 HttpServer::_OnCompsCreated()
 {
+    auto *config = _pollerMgr->GetConfig();
+    auto tcpPollerMgr = _pollerMgr->GetComp<TcpPollerMgr>();
+    
+    auto bridge = GetComp<HttpSessionBridge>();
+    bridge->SetNetConfig(*config);
+    bridge->SetTcpPollerMgr(tcpPollerMgr);
+    bridge->SetPoller(_ownerPoller);
+    bridge->SetMaxBodyBytes(_maxBodyBytes);
+    
     return Status::Success;
 }
 

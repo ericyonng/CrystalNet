@@ -38,6 +38,7 @@
 KERNEL_BEGIN
 
 class IPollerMgr;
+class Poller;
 
 class IHttpServer : public CompHostObject
 {
@@ -48,6 +49,7 @@ public:
     ~IHttpServer() override {}
 
     virtual void SetPollerMgr(IPollerMgr *pollerMgr) = 0;
+    virtual void SetPoller(Poller *poller) = 0;
     virtual CoTask<HttpListenResult> AddListen(const LibString &url) = 0;
     virtual void Route(Int32 method, const LibString &path, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) = 0;
     virtual void SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) = 0;
