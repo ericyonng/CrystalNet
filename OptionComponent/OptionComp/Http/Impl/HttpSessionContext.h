@@ -36,8 +36,12 @@
 
 KERNEL_BEGIN
 
+
+// TODO:移除
 struct HttpSessionContext
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpSessionContext);
+    
     explicit HttpSessionContext(HttpRuntime *runtime);
     ~HttpSessionContext();
 
@@ -51,6 +55,8 @@ struct HttpSessionContext
 
 class HttpPendingListen
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpPendingListen);
+    
 public:
     explicit HttpPendingListen(HttpRuntime *runtime);
     ~HttpPendingListen();

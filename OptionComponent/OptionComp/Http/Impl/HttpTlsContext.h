@@ -40,6 +40,8 @@ KERNEL_BEGIN
 
 class HttpTlsContext
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpTlsContext);
+    
 public:
     HttpTlsContext();
     ~HttpTlsContext();

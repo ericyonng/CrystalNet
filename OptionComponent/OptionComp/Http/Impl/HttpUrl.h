@@ -40,6 +40,8 @@ KERNEL_BEGIN
 
 struct HttpUrl
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpUrl);
+    
     bool _isTls = false;
     LibString _scheme;
     LibString _host;
