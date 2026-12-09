@@ -109,6 +109,9 @@ void HttpServer::SetTlsCert(const LibString& certFile, const LibString& keyFile)
 void HttpServer::SetMaxBodyBytes(UInt64 maxBodyBytes)
 {
     _maxBodyBytes = maxBodyBytes ? maxBodyBytes : HttpDefaultLimit::MAX_BODY_BYTES;
+    auto bridge = GetComp<HttpSessionBridge>();
+    if(LIKELY(bridge))
+        bridge->SetMaxBodyBytes(_maxBodyBytes);
 }
 
 void HttpServer::Shutdown()
