@@ -261,7 +261,7 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         if((version != "HTTP/1.1") && (version != "HTTP/1.0"))
             return _Fail(Status::Http_BadMessage);
 
-        auto *request = new HttpRequest(method);
+        auto *request = HttpRequest::NewThreadLocal_HttpRequest(method);
         request->SetVersion(ToHttpString(version));
         const auto queryPos = target.find('?');
         if(queryPos == std::string_view::npos)
@@ -287,7 +287,7 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         if(!ParseHttpUInt64(statusText, status) || (status > 999))
             return _Fail(Status::Http_BadMessage);
 
-        auto *response = new HttpResponse();
+        auto *response = HttpResponse::NewThreadLocal_HttpResponse();
         response->SetVersion(ToHttpString(version));
         response->SetStatusCode(static_cast<Int32>(status));
         if(secondSpace != std::string_view::npos)

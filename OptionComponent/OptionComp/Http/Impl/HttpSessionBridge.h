@@ -67,7 +67,6 @@ public:
     ~HttpSessionBridge() override;
     void Release() override;
 
-    void SetRuntime(HttpRuntime *runtime);
     IProtocolStack *GetProtocolStack(LibSession *session) override;
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
@@ -105,7 +104,6 @@ private:
 
 private:
     Int32 _mode;
-    HttpRuntime *_runtime;
     HttpTlsContext *_tlsContext;
     UInt64 _maxBodyBytes;
     HttpProtocolStack *_protocolStack;

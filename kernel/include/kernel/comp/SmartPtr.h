@@ -201,6 +201,11 @@ public:
     template<typename ClosureType, AutoDelMethods::Way ImplType = AutoDelMethods::CustomDelete>
     void SetClosureDelegate(ClosureType &&closureFun);
     Int64  GetRefCount() const;
+    
+    bool operator <(const SmartPtr<ObjType, delMethod> &other) const
+    {
+        return _ptr < other._ptr;
+    }
 
 private:
     void _CopyFrom(const SmartPtr<ObjType, delMethod> &other)

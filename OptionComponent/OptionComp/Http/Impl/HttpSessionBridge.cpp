@@ -49,7 +49,7 @@ std::atomic<Int32> g_httpForceCloseCount{0};
 
 struct HttpGracefulCloseContext
 {
-    HttpRuntime *_runtime;
+    POOL_CREATE_OBJ_DEFAULT(HttpGracefulCloseContext);
     HttpSessionBridge *_bridge;
     TcpPollerMgr *_tcpPollerMgr;
     UInt64 _pollerId;
@@ -61,11 +61,9 @@ struct HttpGracefulCloseContext
 void ReleaseHttpGracefulCloseTimer(LibTimer *timer)
 {
     auto *context = timer->GetParams().BecomeDict()[1].AsPtr<HttpGracefulCloseContext>();
-    auto *runtime = context ? context->_runtime : NULL;
+    HttpGracefulCloseContext::DeleteThreadLocal_HttpGracefulCloseContext(context);
+    
     LibTimer::DeleteThreadLocal_LibTimer(timer);
-    CRYSTAL_DELETE(context);
-    if(runtime)
-        runtime->ReleaseFromIo();
 }
 
 void OnHttpGracefulCloseTimeout(LibTimer *timer)
@@ -103,7 +101,7 @@ void OnHttpGracefulCloseTimeout(LibTimer *timer)
 
 HttpSessionBridge::HttpSessionBridge()
     : ISessionBridge(KERNEL_NS::RttiUtil::GetTypeId<HttpSessionBridge>())
-, _mode(0), _runtime(nullptr),
+, _mode(0), 
       _tlsContext(nullptr),
       _maxBodyBytes(0),
       _protocolStack(nullptr),
@@ -120,7 +118,6 @@ HttpSessionBridge::HttpSessionBridge()
 HttpSessionBridge::HttpSessionBridge(Int32 mode)
     :ISessionBridge(KERNEL_NS::RttiUtil::GetTypeId<HttpSessionBridge>())
     ,_mode(mode)
-    ,_runtime(NULL)
     ,_tlsContext(NULL)
     ,_maxBodyBytes(HttpDefaultLimit::MAX_BODY_BYTES)
     ,_protocolStack(NULL)
@@ -141,12 +138,7 @@ HttpSessionBridge::~HttpSessionBridge()
 
 void HttpSessionBridge::Release()
 {
-    CRYSTAL_DELETE(this);
-}
-
-void HttpSessionBridge::SetRuntime(HttpRuntime *runtime)
-{
-    _runtime = runtime;
+    HttpSessionBridge::DeleteThreadLocal_HttpSessionBridge(this);
 }
 
 #ifdef ENABLE_TEST_SERVICE
@@ -163,15 +155,10 @@ Int32 HttpSessionBridge::_OnInit()
         return err;
 
     _protocolStack = new HttpProtocolStack(_mode);
-    std::vector<UInt64> pollerIds;
-    const auto &pollers = _tcpPollerMgr->GetAllPollers();
-    pollerIds.reserve(pollers.size());
-    for(const auto &iter : pollers)
-        pollerIds.push_back(iter.first);
-    _protocolStack->Init(pollerIds);
     _protocolStack->SetTlsContext(_tlsContext);
     _protocolStack->SetMaxBodyBytes(_maxBodyBytes);
 
+    _protocolStack->Init();
     auto rawSend = [this](UInt64 pollerId, UInt64 sessionId, LibPacket *packet)
     {
         if(_tcpPollerMgr)
@@ -277,7 +264,7 @@ void HttpSessionBridge::CloseSession(UInt64 sessionId, Int64 delayMs)
 void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkIntervalMs, Int64 maxWaitMs)
 {
     HttpSessionInfo info;
-    if(!GetSessionInfo(sessionId, info) || !_runtime || !_tcpPollerMgr)
+    if(!GetSessionInfo(sessionId, info) || !_tcpPollerMgr)
         return;
     if(!_closingSessions.insert(sessionId).second)
         return;
@@ -285,21 +272,18 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
     checkIntervalMs = std::max<Int64>(1, checkIntervalMs);
     maxWaitMs = std::max<Int64>(checkIntervalMs, maxWaitMs);
     auto *tcpPollerMgr = _tcpPollerMgr;
-    auto *runtime = _runtime;
-    runtime->Retain();
-    auto action = [this, tcpPollerMgr, runtime, sessionId, pollerId = info._pollerId, checkIntervalMs, maxWaitMs]() mutable
+    auto action = [this, tcpPollerMgr, sessionId, pollerId = info._pollerId, checkIntervalMs, maxWaitMs]() mutable
     {
         auto *tcpPoller = tcpPollerMgr->GetPoller(pollerId);
         auto *poller = tcpPoller ? tcpPoller->GetPoller() : NULL;
         auto *session = tcpPoller ? tcpPoller->GetSession(sessionId) : NULL;
         if(!poller || !session)
         {
-            runtime->ReleaseFromIo();
             return;
         }
 
         auto *timer = LibTimer::NewThreadLocal_LibTimer(poller->GetTimerMgr());
-        auto *context = new HttpGracefulCloseContext{runtime, this, tcpPollerMgr, pollerId, sessionId
+        auto *context = new HttpGracefulCloseContext{ this, tcpPollerMgr, pollerId, sessionId
             , checkIntervalMs, LibTime::NowMilliTimestamp() + maxWaitMs};
         timer->GetParams().BecomeDict()[1] = context;
         timer->SetTimeOutHandler(&OnHttpGracefulCloseTimeout);
@@ -312,7 +296,6 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
     if(!_PostToIo(info._pollerId, KERNEL_CREATE_CLOSURE_DELEGATE(action, void)))
     {
         _closingSessions.erase(sessionId);
-        runtime->Release();
     }
 }
 
@@ -401,8 +384,6 @@ void HttpSessionBridge::_OnSessionCreated(PollerEvent *&ev)
     info._isLinker = created->_isLinker;
     if(_sessions.find(info._sessionId) == _sessions.end())
     {
-        if(_runtime)
-            _runtime->Retain();
         _sessions[info._sessionId] = info;
     }
     if(_sessionCreatedHandler)
@@ -423,8 +404,6 @@ void HttpSessionBridge::_OnSessionDestroy(PollerEvent *&ev)
         _sessions.erase(destroyed->_sessionId);
     }
 
-    if(exists && _runtime)
-        _runtime->Release();
     ISessionBridge::_OnSessionDestroy(ev);
 }
 
@@ -458,7 +437,7 @@ void HttpSessionBridge::_OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacke
     }
     else
     {
-        auto *request = dynamic_cast<HttpRequest *>(message);
+        auto *request = KERNEL_NS::KernelCastTo<HttpRequest>(message);
         if(request && _requestHandler)
         {
             _requestHandler->Invoke(sessionId, request);
@@ -507,19 +486,15 @@ void HttpSessionBridge::_OnStackClosed(UInt64 sessionId, Int32 errCode)
 void HttpSessionBridge::_DestroySessionState(UInt64 sessionId, UInt64 pollerId, Int32 closeReason)
 {
     auto *stack = _protocolStack;
-    if(!stack || !_runtime)
+    if(!stack)
         return;
-    auto *runtime = _runtime;
-    runtime->Retain();
-    auto action = [stack, runtime, pollerId, sessionId, closeReason]() mutable
+    auto action = [stack, pollerId, sessionId, closeReason]() mutable
     {
         stack->FinishEof(pollerId, sessionId, closeReason);
-        runtime->ReleaseFromIo();
     };
     if(!_PostToIo(pollerId, KERNEL_CREATE_CLOSURE_DELEGATE(action, void)))
     {
         _OnStackClosed(sessionId, closeReason);
-        runtime->Release();
     }
 }
 

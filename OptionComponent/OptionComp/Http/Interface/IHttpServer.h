@@ -56,6 +56,13 @@ public:
     virtual void SetTlsCert(const LibString &certFile, const LibString &keyFile) = 0;
     virtual void SetMaxBodyBytes(UInt64 maxBodyBytes) = 0;
     virtual void Shutdown() = 0;
+    
+    // 是否准备退出完成
+    virtual bool IsReadyExit() const = 0;
+    
+    virtual  Int32 GetLiveCountForTest() const;
+    
+    virtual void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs);
 };
 
 KERNEL_END

@@ -37,17 +37,17 @@
 KERNEL_BEGIN
 
 
-// TODO:移除
 struct HttpSessionContext
 {
     POOL_CREATE_OBJ_DEFAULT(HttpSessionContext);
     
-    explicit HttpSessionContext(HttpRuntime *runtime);
+    explicit HttpSessionContext();
     ~HttpSessionContext();
+    void Release();
 
-    HttpRuntime *_runtime = NULL;
     UInt64 _sessionId = 0;
     UInt64 _pollerId = 0;
+    // 协程处理中
     bool _handling = false;
     bool _closed = false;
     std::deque<HttpRequest *> _requests;
@@ -58,21 +58,18 @@ class HttpPendingListen
     POOL_CREATE_OBJ_DEFAULT(HttpPendingListen);
     
 public:
-    explicit HttpPendingListen(HttpRuntime *runtime);
+    explicit HttpPendingListen();
     ~HttpPendingListen();
-    void AddRef();
     void Release();
     bool Complete(Int32 errCode, const std::vector<UInt64> &sessionIds);
     bool IsCompleted() const;
 
 public:
-    HttpRuntime *_runtime = NULL;
     HttpUrl _url;
     CoLocker *_resultLocker = NULL;
     HttpListenResult _result;
 
 private:
-    Int32 _refs = 1;
     bool _completed = false;
 };
 

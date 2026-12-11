@@ -58,6 +58,10 @@ public:
     void SetTlsCert(const LibString &certFile, const LibString &keyFile) override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
     void Shutdown() override;
+    virtual bool IsReadyExit() const override;
+    
+    Int32 GetLiveCountForTest() const override;
+    void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs) override;
     
 private:
     virtual Int32 _OnHostInit() override;
@@ -77,31 +81,35 @@ private:
     virtual void _OnHostBeforeCompsClose() override;
     // 在组件Close之后 必须重写
     virtual void _OnHostClose() override;
-
+    
+    void _OnRequest(UInt64 sessionId, HttpRequest *request);
+    void _StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context);
+    CoTask<void> _HandleRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request, HttpResponse *response);
+    LibString _MakeRouteKey(Int32 method, const LibString &path) const;
+    void _FinishRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context);
+    CoTask<void> _DriveListen(SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending);
+    void _CompleteListen(SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending, Int32 errCode, const std::vector<UInt64> &sessionIds);
+    
 private:
     Poller *_ownerPoller;
     IPollerMgr *_pollerMgr = NULL;
+    // 有证书才需要初始化https
     HttpTlsContext *_tlsContext = NULL;
 
     UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
-    bool _verifyPeer = true;
     // 证书等
     LibString _certFile;
     LibString _keyFile;
+    
     Int64 _closeCheckIntervalMs = 5000;
     Int64 _closeMaxWaitMs = 120000;
     bool _closing = false;
 
-    HttpUrl *_baseUrl = NULL;
-    Int32 _baseUrlErr = Status::Http_BadUrl;
-    TimeSlice _timeout = TimeSlice::FromSeconds(30);
-    Int32 _ipPreference = AddrIpConfig::Ipv6First;
-
     std::unordered_map<LibString, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *> _routes;
     IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *_notFoundHandler = NULL;
-    std::unordered_map<UInt64, HttpSessionContext *> _sessions;
+    std::unordered_map<UInt64, SmartPtr<HttpSessionContext, AutoDelMethods::Release>> _sessions;
     std::unordered_set<UInt64> _listenSessionIds;
-    std::unordered_set<HttpPendingListen *> _pendingListens;
+    std::set<SmartPtr<HttpPendingListen, AutoDelMethods::Release>> _pendingListens;
 };
 
 KERNEL_END

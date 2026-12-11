@@ -33,11 +33,8 @@
 
 KERNEL_BEGIN
 
-HttpSessionContext::HttpSessionContext(HttpRuntime *runtime)
-    :_runtime(runtime)
+HttpSessionContext::HttpSessionContext()
 {
-    if(_runtime)
-        _runtime->Retain();
 }
 
 HttpSessionContext::~HttpSessionContext()
@@ -45,44 +42,27 @@ HttpSessionContext::~HttpSessionContext()
     for(auto *request : _requests)
         request->Release();
     _requests.clear();
-    if(_runtime)
-    {
-        _runtime->Release();
-        _runtime = NULL;
-    }
 }
 
-HttpPendingListen::HttpPendingListen(HttpRuntime *runtime)
-    :_runtime(runtime)
+void HttpSessionContext::Release()
+{
+    HttpSessionContext::DeleteThreadLocal_HttpSessionContext(this);
+}
+
+
+HttpPendingListen::HttpPendingListen()
 {
     _resultLocker = CoLocker::NewThreadLocal_CoLocker();
-    if(_runtime)
-        _runtime->Retain();
 }
 
 HttpPendingListen::~HttpPendingListen()
 {
-    if(_resultLocker)
-    {
-        _resultLocker->Release();
-        _resultLocker = NULL;
-    }
-    if(_runtime)
-    {
-        _runtime->Release();
-        _runtime = NULL;
-    }
-}
-
-void HttpPendingListen::AddRef()
-{
-    ++_refs;
+    CRYSTAL_RELEASE_SAFE(_resultLocker);
 }
 
 void HttpPendingListen::Release()
 {
-    if(--_refs == 0)
-        CRYSTAL_DELETE(this);
+    HttpPendingListen::DeleteThreadLocal_HttpPendingListen(this);
 }
 
 bool HttpPendingListen::Complete(Int32 errCode, const std::vector<UInt64> &sessionIds)

@@ -280,10 +280,7 @@ void LibSession::AddSendingBytes(Int64 bytes) const
     _sendingBytes += bytes;
 
     auto nowTime = LibTime::NowMilliTimestamp();
-    if(UNLIKELY(_sendingTimeout < nowTime))
-    {
-        _sendingTimeout = nowTime;
-    }
+    _sendingTimeout = (_sendingTimeout < nowTime) ? nowTime : _sendingTimeout;
 
     // 最大不超过1分钟,避免未知的意外
     if(LIKELY(_sendingTimeout - nowTime <= 60000))

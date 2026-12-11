@@ -127,6 +127,8 @@ public:
         MAX_BODY_BYTES = 16 * 1024 * 1024,
         MAX_START_LINE_BYTES = 8 * 1024,
         MAX_CHUNKED_LINE_BYTES = 1024,
+        // 单连接最大队列请求数量
+        MAX_REQUEST_QUEUE_SIZE_PER_SESSION = 128,
     };
 };
 

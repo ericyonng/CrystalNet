@@ -301,6 +301,7 @@ namespace Status
         Http_BadUrl = 6305,                                     // url格式错误
         Http_ConnectFail = 6306,                                // 连接失败
         Http_SessionClosed = 6307,                              // 会话已关闭(请求未完成)
+        Http_HaveNoTlsContexts = 6308,                          // 没有tls context
 
         FrameStatusEnd = 65535,                                 // 框架层状态码截至
     };
