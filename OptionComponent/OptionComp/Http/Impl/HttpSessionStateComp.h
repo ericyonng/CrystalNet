@@ -37,6 +37,7 @@ KERNEL_BEGIN
 
 struct SessionStateImpl;
 class HttpTlsContext;
+class LibSession;
 
 class HttpSessionStateComp : public CompObject
 {
@@ -51,11 +52,15 @@ public:
 
     SessionStateImpl *GetStateImpl();
     const SessionStateImpl *GetStateImpl() const;
+
+    void SetSession(LibSession *session);
     
 private:
     virtual Int32 _OnInit() override;
-    
+    virtual void _OnWillClose() override;
+
     SessionStateImpl *_impl;
+    LibSession *_session;
 };
 
 ALWAYS_INLINE SessionStateImpl *HttpSessionStateComp::GetStateImpl()
@@ -67,6 +72,12 @@ ALWAYS_INLINE const SessionStateImpl *HttpSessionStateComp::GetStateImpl() const
 {
     return _impl;
 }
+
+ALWAYS_INLINE void HttpSessionStateComp::SetSession(LibSession *session)
+{
+    _session = session;
+}
+
 KERNEL_END
 
 

@@ -57,7 +57,11 @@ public:
     void SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) override;
     void SetTlsCert(const LibString &certFile, const LibString &keyFile) override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
+
+    // 外部在即将结束服务时务必调用Shutdown
     void Shutdown() override;
+
+    // 外部等待server完全退出
     virtual bool IsReadyExit() const override;
     
     Int32 GetLiveCountForTest() const override;
@@ -89,7 +93,10 @@ private:
     void _FinishRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context);
     CoTask<void> _DriveListen(SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending);
     void _CompleteListen(SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending, Int32 errCode, const std::vector<UInt64> &sessionIds);
-    
+
+    void _OnSessionCreatedEv(LibEvent *ev);
+    void _OnSessionDestroyEv(LibEvent *ev);
+
 private:
     Poller *_ownerPoller;
     IPollerMgr *_pollerMgr = NULL;

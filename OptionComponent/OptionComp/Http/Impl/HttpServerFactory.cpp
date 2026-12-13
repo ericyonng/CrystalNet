@@ -25,8 +25,8 @@
 // Description:
 
 #include <pch.h>
-#include <OptionComp/Http/NewImpl/HttpServerFactory.h>
-#include <OptionComp/Http/NewImpl/HttpServer.h>
+#include <OptionComp/Http/Impl/HttpServerFactory.h>
+#include <OptionComp/Http/Impl/HttpServer.h>
 
 KERNEL_BEGIN
 

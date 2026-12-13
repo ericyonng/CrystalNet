@@ -72,6 +72,11 @@ LibTimer::~LibTimer()
     CRYSTAL_DELETE_SAFE(_timeroutHandler);
 }
 
+void LibTimer::Release()
+{
+    LibTimer::DeleteThreadLocal_LibTimer(this);
+}
+
 void LibTimer::Cancel()
 {
     if(LIKELY(_data->_isScheduing))

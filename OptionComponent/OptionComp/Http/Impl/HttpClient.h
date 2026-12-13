@@ -32,32 +32,77 @@
 #pragma once
 
 #include <OptionComp/Http/Interface/IHttpClient.h>
-#include <OptionComp/Http/Impl/HttpRuntime.h>
+
+#include "HttpUrl.h"
 
 KERNEL_BEGIN
 
+class HttpSessionBridge;
+class HttpTlsContext;
+class HttpPendingRequest;
+struct HttpUrl;
+
 class HttpClient : public IHttpClient
 {
+    POOL_CREATE_OBJ_DEFAULT_P1(IHttpClient, HttpClient);
+
 public:
-    explicit HttpClient(const LibString &url = "");
-    ~HttpClient() override;
+    HttpClient(IPollerMgr *pollerMgr, const LibString &url);
+    ~HttpClient();
     void Release() override;
 
-    void SetNetworkEnv(Poller *poller, IPollerMgr *pollerMgr) override;
-    void SetBaseUrl(const LibString &url) override;
+    // 不对外提供切url, 简化
+    void SetBaseUrl(const LibString &url);
     void SetTimeout(const TimeSlice &timeout) override;
     void SetIpPreference(Int32 preference) override;
     void SetIpv4Only(bool enable) override;
     void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
+    
 #ifdef ENABLE_TEST_SERVICE
     void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs);
 #endif
-    CoTask<HttpResult> Request(HttpRequest *req) override;
-    void Shutdown() override;
+
+    
+    CoTask<HttpResult> Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req) override;
+
+    bool IsOwnerThread() const;
+
+    // 关闭client, 析构就代表关闭, 对外部不必调用该接口, 以免产生歧义, 增加心智负担
+    void Shutdown();
+
+    Int32 Init() override;
 
 private:
-    HttpRuntime *_runtime;
+    void _CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, const HttpResponse *response = NULL);
+    void _OnSessionDestroyEv(LibEvent *ev);
+    void _OnResponse(UInt64 sessionId, HttpResponse *response);
+    void _OnTlsResult(UInt64 sessionId, Int32 errCode);
+    void _OnStackClosed(UInt64 sessionId, Int32 errCode);
+    Int32 _ResolveRequestUrl(HttpRequest *request, HttpUrl &out);
+    CoTask<void> _DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending);
+
+private:
+    Poller *_ownerPoller = NULL;
+    IPollerMgr *_pollerMgr;
+    HttpTlsContext *_tlsContext = NULL;
+    bool _isInited = false;
+    HttpSessionBridge *_sessionBridge = NULL;
+
+    bool _closing = false;
+    UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
+    bool _verifyPeer = true;
+    LibString _caFile;
+    Int64 _closeCheckIntervalMs = 5000;
+    Int64 _closeMaxWaitMs = 120000;
+
+    HttpUrl _baseUrl;
+    Int32 _baseUrlErr = Status::Http_BadUrl;
+    TimeSlice _timeout = TimeSlice::FromSeconds(30);
+    // 优先解析ipv4
+    Int32 _ipPreference = AddrIpConfig::Ipv4First;
+    std::set<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> _active;
+    std::unordered_map<UInt64, SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> _sessionRefPending;
 };
 
 KERNEL_END

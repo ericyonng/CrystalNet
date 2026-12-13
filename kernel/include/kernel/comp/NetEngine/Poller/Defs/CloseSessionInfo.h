@@ -88,6 +88,11 @@ struct KERNEL_EXPORT CloseSessionInfo
         return _TurnStr(reason);
     }
 
+    UInt64 GetReason() const
+    {
+        return _reason;
+    }
+
 private:
     static const Byte8 *_TurnStr(Int32 reasonEnum)
     {

@@ -53,6 +53,8 @@ public:
     LibTimer(TimerMgr *mgr = NULL);
     virtual ~LibTimer();
 
+    void Release();
+
 public:
     void Cancel();
     void Schedule(Int64 milliSec);

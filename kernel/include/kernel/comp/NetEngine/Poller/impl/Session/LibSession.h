@@ -98,6 +98,7 @@ public:
     virtual ~LibSession();
 
     Int32 Init();
+    void WillClose();
     
     // 设置扩展组件
     void SetExtensionComp(CompObject *extensionComp);
@@ -191,6 +192,8 @@ public:
     // 确认字节数
     void ConfirmSendingBytes(Int64 bytes) const;
     void ConfirmAllSendingBytes() const;
+
+    const CloseSessionInfo &GetCloseInfo() const;
     
 private:
     void _Destroy();
@@ -537,6 +540,12 @@ ALWAYS_INLINE bool LibSession::HasDataToSend() const
 
     return false;
 }
+
+ALWAYS_INLINE const CloseSessionInfo &LibSession::GetCloseInfo() const
+{
+    return _closeReason;
+}
+
 
 KERNEL_END
 

@@ -30,7 +30,15 @@
 #include <OptionComp/Http/Impl/HttpSessionStateComp.h>
 #include <OptionComp/Http/Impl/SessionStateImpl.h>
 
+#include "OptionComp/Http/Impl/HttpParser.h"
+#include "OptionComp/Http/HttpDefs.h"
+#include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
+#include <kernel/comp/NetEngine/LibPacket.h>
+
+#include "OptionComp/Http/Impl/HttpProtocolStack.h"
+
 KERNEL_BEGIN
+    class HttpMessage;
 
 HttpSessionStateComp::HttpSessionStateComp(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes)
  :CompObject(KERNEL_NS::RttiUtil::GetTypeId<HttpSessionStateComp>())
@@ -65,5 +73,50 @@ Int32 HttpSessionStateComp::_OnInit()
     return Status::Success;
 }
 
+void HttpSessionStateComp::_OnWillClose()
+{
+    if(UNLIKELY(!_impl))
+    {
+        CLOG_WARN("have no SessionStateImpl");
+        return;
+    }
+
+    auto stack = _session->GetProtocolStack();
+    if(UNLIKELY(!stack))
+    {
+        CLOG_WARN("have no protocol stack session:%s", _session->ToString().c_str());
+        return;
+    }
+
+    auto &closeReasonInfo = _session->GetCloseInfo();
+    const auto closeReason = static_cast<Int32>(closeReasonInfo.GetReason());
+    Int32 err = closeReason;
+    auto sessionId = _session->GetId();
+    auto httpStack = kernel::KernelCastTo<HttpProtocolStack>(stack);
+    auto packetHandler = httpStack->GetPacketHandler();
+    if(LIKELY(packetHandler))
+    {
+        HttpMessage *message = NULL;
+        err = _impl->_parser->FinishEof(message);
+        if(message)
+        {
+            auto *packet = LibPacket::New_LibPacket();
+            packet->SetSessionId(sessionId);
+            packet->SetOpcode(HttpOpcode::Message);
+            packet->SetCoder(message);
+            packetHandler->Invoke(packet);
+        }
+
+        if((err == Status::Success) && (closeReason != Status::Success))
+            err = closeReason;
+    }
+
+    // 关闭
+    auto closeHandler = httpStack->GetCloseHandler();
+    if(LIKELY(closeHandler))
+    {
+        closeHandler->Invoke(sessionId, err);
+    }
+}
 
 KERNEL_END

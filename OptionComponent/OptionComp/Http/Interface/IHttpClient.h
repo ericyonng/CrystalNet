@@ -33,7 +33,6 @@
 
 #include <OptionComp/Http/HttpResult.h>
 #include <OptionComp/Http/HttpRequest.h>
-#include <kernel/comp/CompObject/CompObject.h>
 #include <kernel/comp/Coroutines/CoTask.h>
 #include <kernel/comp/TimeSlice.h>
 
@@ -42,24 +41,29 @@ KERNEL_BEGIN
 class Poller;
 class IPollerMgr;
 
-class IHttpClient : public CompObject
+class IHttpClient
 {
+    POOL_CREATE_OBJ_DEFAULT(IHttpClient);
+    
 public:
-    explicit IHttpClient(UInt64 objTypeId) : CompObject(objTypeId) {}
-    ~IHttpClient() override = default;
-
-    // 注入外部持有的网络环境，HTTP 不创建线程或 PollerMgr
-    virtual void SetNetworkEnv(Poller *poller, IPollerMgr *pollerMgr) = 0;
-    virtual void SetBaseUrl(const LibString &url) = 0;
+    // client需要Init后才能使用,Init建议不要在运行时Init, 应该在程序启动时加载, 避免加载ca证书耗时, 并且client可以重复使用
+    virtual Int32 Init() = 0;
+    
+    // 设置请求超时
     virtual void SetTimeout(const TimeSlice &timeout) = 0;
-    // 域名解析IP优先级, 取值见 KERNEL_NS::AddrIpConfig::IpPreference, 默认 Ipv6First(ipv6优先, 解析不到回退ipv4)
+    // 域名解析IP优先级, 取值见 KERNEL_NS::AddrIpConfig::IpPreference, 默认 Ipv4First(ipv4优先, 解析不到回退ipv6)
     virtual void SetIpPreference(Int32 preference) = 0;
     // true表示域名只解析ipv4, false恢复默认策略
     virtual void SetIpv4Only(bool enable) = 0;
+    // 设置ca证书, https时使用
     virtual void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") = 0;
+    // 设置body数据量上限
     virtual void SetMaxBodyBytes(UInt64 maxBodyBytes) = 0;
-    virtual CoTask<HttpResult> Request(HttpRequest *req) = 0;
-    virtual void Shutdown() = 0;
+
+    // http请求
+    virtual CoTask<HttpResult> Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req) = 0;
+
+    virtual void Release() = 0;
 };
 
 KERNEL_END

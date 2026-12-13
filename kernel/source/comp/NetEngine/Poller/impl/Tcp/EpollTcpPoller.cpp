@@ -2284,6 +2284,8 @@ void EpollTcpPoller::_CloseSession(EpollTcpSession *session, Int32 closeReasonEn
         _epoll->DelEvent(session->GetSock()->GetSock(), session->GetId(), __ADD_LIB_EPOLL_EVENT_FLAGS_DEF__);
     _poller.load(std::memory_order_acquire)->GetDirtyHelper()->Clear(session);
 
+    session->WillClose();
+    
     // 默认都是需要destroy event 不管stub是否有值 session关闭的消息
     auto sessionDestroyEv = SessionDestroyEvent::New_SessionDestroyEvent();
     sessionDestroyEv->_closeReason = closeReasonEnum;

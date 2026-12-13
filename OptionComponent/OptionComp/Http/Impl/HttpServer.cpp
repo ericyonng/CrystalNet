@@ -25,13 +25,16 @@
 // Description:
 
 #include <pch.h>
-#include <OptionComp/Http/NewImpl/HttpServer.h>
-#include <OptionComp/Http/NewImpl/HttpServerFactory.h>
+#include <OptionComp/Http/Impl/HttpServer.h>
+#include <OptionComp/Http/Impl/HttpServerFactory.h>
 #include <OptionComp/Http/Impl/HttpSessionBridgeFactory.h>
 
 #include "OptionComp/Http/Impl/HttpSessionBridge.h"
 #include "OptionComp/Http/Impl/HttpUrl.h"
 #include <OptionComp/Http/Impl/HttpSessionContext.h>
+#include <OptionComp/Http/HttpDefs.h>
+
+#include "service/common/EventParams.h"
 
 KERNEL_BEGIN
     HttpServer::HttpServer()
@@ -164,6 +167,48 @@ void HttpServer::_CompleteListen(SmartPtr<HttpPendingListen, AutoDelMethods::Rel
     pending->Complete(errCode, sessionIds);
 }
 
+void HttpServer::_OnSessionCreatedEv(LibEvent *ev)
+{
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
+    auto pollerId = ev->GetParam(EventParams::SESSION_POLLER_ID).AsUInt64();
+    auto protocolType = ev->GetParam(EventParams::PROTOCOL_TYPE).AsInt32();
+    auto isFromConnect = ev->GetParam(EventParams::IS_FROM_CONNECT).AsBool();
+    auto isLinker = ev->GetParam(EventParams::IS_LINKER).AsBool();
+
+    if(isLinker || isFromConnect)
+        return;
+        
+    if(_closing)
+    {
+        auto bridge = GetComp<HttpSessionBridge>();
+        bridge->CloseSession(sessionId);
+        return;
+    }
+    
+    SmartPtr<HttpSessionContext, AutoDelMethods::Release> context = HttpSessionContext::NewThreadLocal_HttpSessionContext();
+    context->_sessionId = sessionId;
+    context->_pollerId = pollerId;
+    _sessions[context->_sessionId] = context;
+        
+    CLOG_INFO("http session created session id:%llu, poller id:%llu");
+}
+
+void HttpServer::_OnSessionDestroyEv(LibEvent *ev)
+{
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
+    auto closeReason = ev->GetParam(EventParams::SESSION_CLOSE_REASON).AsInt32();
+
+    _listenSessionIds.erase(sessionId);
+    auto iter = _sessions.find(sessionId);
+    if(iter == _sessions.end())
+        return;
+        
+    auto context = iter->second;
+    _sessions.erase(iter);
+    context->_closed = true;
+    CLOG_INFO("http session destroyed session: sessionId%llu, closeReason:%d", sessionId, closeReason);
+}
+
 void HttpServer::Route(Int32 method, const LibString& path,
     IDelegate<CoTask<void>, HttpRequest*, HttpResponse*>* handler)
 {
@@ -261,6 +306,7 @@ Int32 HttpServer::_OnHostInit()
             CLOG_ERROR("http tls context init server fail");
             return err;
         }
+        CLOG_INFO("http server cert file:%s, key file:%s", _certFile.c_str(), _keyFile.c_str());
     }
     
     return Status::Success;
@@ -276,6 +322,7 @@ Int32 HttpServer::_OnCompsCreated()
     bridge->SetTcpPollerMgr(tcpPollerMgr);
     bridge->SetPoller(_ownerPoller);
     bridge->SetMaxBodyBytes(_maxBodyBytes);
+    bridge->SetMode(HttpStackMode::Server);
     
     if (_tlsContext)
     {
@@ -283,42 +330,9 @@ Int32 HttpServer::_OnCompsCreated()
     }
     
     // 会话创建
-    auto created = [bridge, this](SessionCreatedEvent *event)
-    {
-        if(event->_isLinker || event->_isFromConnect)
-            return;
-        
-        if(_closing)
-        {
-            bridge->CloseSession(event->_sessionId);
-            return;
-        }
-        SmartPtr<HttpSessionContext, AutoDelMethods::Release> context = HttpSessionContext::NewThreadLocal_HttpSessionContext();
-        context->_sessionId = event->_sessionId;
-        context->_pollerId = event->_sessionPollerId;
-        _sessions[context->_sessionId] = context;
-        
-        CLOG_INFO("http session created session id:%llu, poller id:%llu");
-    };
-    bridge->SetSessionCreatedHandler(KERNEL_CREATE_CLOSURE_DELEGATE(created, void, SessionCreatedEvent *));
-    
-    // 会话销毁
-    auto destroyed = [this](UInt64 sessionId, Int32 closeReason)
-    {
-        _listenSessionIds.erase(sessionId);
-        auto iter = _sessions.find(sessionId);
-        if(iter == _sessions.end())
-            return;
-        
-        auto context = iter->second;
-        _sessions.erase(iter);
-        context->_closed = true;
-        
-        // // 协程处理中
-        // if(!context->_handling)
-        //     context->Release();
-    };
-    bridge->SetSessionDestroyHandler(KERNEL_CREATE_CLOSURE_DELEGATE(destroyed, void, UInt64, Int32));
+    auto eventMgr = _ownerPoller->GetEventManager();
+    eventMgr->AddListener(EventEnums::SESSION_CREATED, this, &HttpServer::_OnSessionCreatedEv);
+    eventMgr->AddListener(EventEnums::SESSION_WILL_DESTROY, this, &HttpServer::_OnSessionDestroyEv);
 
     // 处理请求
     auto request = [this](UInt64 sessionId, HttpRequest *req)
@@ -401,7 +415,7 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
     auto bridge = GetComp<HttpSessionBridge>();
     if(!context->_closed)
     {
-        bridge->SendMessage(context->_sessionId, response);
+        bridge->SendHttpMsg(context->_sessionId, response);
         response = NULL;
     }
     request->Release();

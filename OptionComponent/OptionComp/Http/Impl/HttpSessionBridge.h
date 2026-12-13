@@ -43,6 +43,13 @@ class HttpRuntime;
 
 struct HttpSessionInfo
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpSessionInfo);
+
+    void Release()
+    {
+        HttpSessionInfo::DeleteThreadLocal_HttpSessionInfo(this);
+    }
+    
     UInt64 _sessionId = 0;
     UInt64 _pollerId = 0;
     Int32 _protocolStackType = HttpProtocolStackType::HTTP;
@@ -67,11 +74,13 @@ public:
     ~HttpSessionBridge() override;
     void Release() override;
 
+    void SetMode(Int32 mode);
     IProtocolStack *GetProtocolStack(LibSession *session) override;
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
-    bool GetSessionInfo(UInt64 sessionId, HttpSessionInfo &out) const;
-    bool SendMessage(UInt64 sessionId, HttpMessage *message);
+    const HttpSessionInfo *GetSessionInfo(UInt64 sessionId) const;
+    HttpSessionInfo *GetSessionInfo(UInt64 sessionId);
+    bool SendHttpMsg(UInt64 sessionId, HttpMessage *message);
     bool StartTlsClient(UInt64 sessionId, const LibString &host);
     void CloseSession(UInt64 sessionId, Int64 delayMs = 0);
     void CloseSessionGracefully(UInt64 sessionId, Int64 checkIntervalMs = 5000, Int64 maxWaitMs = 120000);
@@ -91,15 +100,17 @@ public:
 
 protected:
     Int32 _OnInit() override;
-    void _OnSessionCreated(PollerEvent *&ev) override;
-    void _OnSessionDestroy(PollerEvent *&ev) override;
+    virtual void _OnWillClose() override;
+    void _Clear();
+
+    void _OnSessionCreatedEv(LibEvent *ev);
+    void _OnSessionDestroyEv(LibEvent *ev);
     void _OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacket *&packet) override;
 
 private:
     void _OnStackPacket(LibPacket *packet);
     void _OnStackTlsResult(UInt64 sessionId, Int32 errCode);
     void _OnStackClosed(UInt64 sessionId, Int32 errCode);
-    void _DestroySessionState(UInt64 sessionId, UInt64 pollerId, Int32 closeReason);
     bool _PostToIo(UInt64 pollerId, IDelegate<void> *action);
 
 private:
@@ -107,7 +118,7 @@ private:
     HttpTlsContext *_tlsContext;
     UInt64 _maxBodyBytes;
     HttpProtocolStack *_protocolStack;
-    std::unordered_map<UInt64, HttpSessionInfo> _sessions;
+    std::unordered_map<UInt64, HttpSessionInfo *> _sessions;
     std::unordered_set<UInt64> _closingSessions;
 
     SessionCreatedHandler *_sessionCreatedHandler;
@@ -117,6 +128,12 @@ private:
     TlsResultHandler *_tlsResultHandler;
     StackCloseHandler *_stackCloseHandler;
 };
+
+ALWAYS_INLINE void HttpSessionBridge::SetMode(Int32 mode)
+{
+    _mode = mode;
+}
+
 
 KERNEL_END
 

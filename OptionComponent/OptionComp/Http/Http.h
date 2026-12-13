@@ -37,10 +37,8 @@
 #include <OptionComp/Http/HttpResponse.h>
 #include <OptionComp/Http/HttpResult.h>
 #include <OptionComp/Http/Interface/IHttpClient.h>
-#include <OptionComp/Http/Interface/IHttpService.h>
-#include <OptionComp/Http/Impl/HttpClient.h>
-#include <OptionComp/Http/Impl/HttpService.h>
+#include <OptionComp/Http/Interface/IHttpServer.h>
 #include <OptionComp/Http/Impl/HttpClientFactory.h>
-#include <OptionComp/Http/Impl/HttpServiceFactory.h>
+#include <OptionComp/Http/Impl/HttpServerFactory.h>
 
 #endif

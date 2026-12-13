@@ -54,6 +54,8 @@ struct HttpUrl
     AddrIpConfig MakeAddrConfig() const;
     LibString MakeHostHeader() const;
     bool IsDefaultPort() const;
+
+    LibString ToString() const;
 };
 
 KERNEL_END

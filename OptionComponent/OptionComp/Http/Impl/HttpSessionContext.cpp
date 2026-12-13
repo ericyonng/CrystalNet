@@ -28,7 +28,6 @@
 
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpSessionContext.h>
-#include <OptionComp/Http/Impl/HttpRuntime.h>
 #include <kernel/common/macro.h>
 
 KERNEL_BEGIN

@@ -23,7 +23,7 @@
  *
  * Date: 2026-11-22
  * Author: Eric Yonng
- * Description: HTTP客户端组件工厂
+ * Description: HTTP客户端组件工厂,client需要Init后才能使用
 */
 
 #ifndef __CRYSTAL_NET_OPTION_COMPONENT_OPTIONCOMP_HTTP_IMPL_HTTP_CLIENT_FACTORY_H__
@@ -31,16 +31,19 @@
 
 #pragma once
 
-#include <kernel/comp/CompObject/CompFactory.h>
+#include <kernel/comp/LibString.h>
+#include <kernel/comp/SmartPtr.h>
+#include <OptionComp/Http/Interface/IHttpClient.h>
 
 KERNEL_BEGIN
 
-class HttpClientFactory : public CompFactory
+class IPollerMgr;
+
+class HttpClientFactory
 {
 public:
-    static CompFactory *FactoryCreate();
-    void Release() override;
-    CompObject *Create() const override;
+    // 创建后需要先Init, Init之前可以通过接口配置参数
+    static SmartPtr<IHttpClient, AutoDelMethods::Release> Create(IPollerMgr *pollerMgr, const LibString &url);
 };
 
 KERNEL_END

@@ -43,24 +43,23 @@ class HttpRuntime;
 
 class HttpPendingRequest
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpPendingRequest);
+    
 public:
-    explicit HttpPendingRequest(HttpRuntime *runtime);
+    HttpPendingRequest();
     ~HttpPendingRequest();
 
-    void AddRef();
     void Release();
     bool Complete(Int32 errCode, const HttpResponse *response = NULL);
     bool IsCompleted() const;
 
 public:
-    HttpRuntime *_runtime = NULL;
-    HttpRequest *_request = NULL;
+    SmartPtr<HttpRequest, AutoDelMethods::Release> _request;
     HttpUrl _url;
     TimeSlice _timeout;
     UInt64 _sessionId = 0;
     UInt64 _pollerId = 0;
     Int32 _closeReason = Status::Success;
-    LibTimer *_timer = NULL;
     CoLocker *_resultLocker = NULL;
     CoLocker *_handshakeLocker = NULL;
     Int32 _handshakeErr = Status::Success;
@@ -68,7 +67,6 @@ public:
     HttpResult _result;
 
 private:
-    Int32 _refs;
     bool _completed;
 };
 

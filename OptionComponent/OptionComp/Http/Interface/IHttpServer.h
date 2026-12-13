@@ -34,6 +34,7 @@
 #include <OptionComp/Http/HttpResult.h>
 #include <OptionComp/Http/HttpRequest.h>
 #include <kernel/comp/Delegate/IDelegate.h>
+#include <OptionComp/Http/HttpDefs.h>
 
 KERNEL_BEGIN
 
@@ -60,9 +61,27 @@ public:
     // 是否准备退出完成
     virtual bool IsReadyExit() const = 0;
     
-    virtual  Int32 GetLiveCountForTest() const;
+    virtual  Int32 GetLiveCountForTest() const = 0;
     
-    virtual void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs);
+    virtual void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs) = 0;
+    
+    template<typename LambdaType>
+    void Route(Int32 method, const LibString &path, LambdaType &&lambda)
+    {
+        Route(method, path, KERNEL_CREATE_CLOSURE_DELEGATE(lambda, CoTask<void>, HttpRequest *, HttpResponse *));
+    }
+
+    template<typename LambdaType>
+    void Get(const LibString &path, LambdaType &&lambda)
+    {
+        Route(HttpMethodType::Get, path, std::forward<LambdaType>(lambda));
+    }
+
+    template<typename LambdaType>
+    void Post(const LibString &path, LambdaType &&lambda)
+    {
+        Route(HttpMethodType::Post, path, std::forward<LambdaType>(lambda));
+    }
 };
 
 KERNEL_END

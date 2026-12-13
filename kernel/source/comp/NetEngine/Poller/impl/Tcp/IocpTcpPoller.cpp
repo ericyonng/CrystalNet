@@ -711,12 +711,15 @@ void IocpTcpPoller::_CloseSession(IocpTcpSession *session, Int32 closeReasonEnum
     
     _poller.load(std::memory_order_acquire)->GetDirtyHelper()->Clear(session);
 
+    session->WillClose();
+
     // session关闭的消息
     auto sessionDestroyEv = SessionDestroyEvent::New_SessionDestroyEvent();
     sessionDestroyEv->_closeReason = closeReasonEnum;
     sessionDestroyEv->_sessionId = session->GetId();
     sessionDestroyEv->_serviceId = session->GetServiceId();
     sessionDestroyEv->_stub = stub;
+    
     auto bridge = session->GetBridge();
     if(bridge)
     {

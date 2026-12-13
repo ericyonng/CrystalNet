@@ -29,18 +29,12 @@
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpClientFactory.h>
 #include <OptionComp/Http/Impl/HttpClient.h>
-#include <kernel/comp/Utils/RttiUtil.h>
 
 KERNEL_BEGIN
 
-CompFactory *HttpClientFactory::FactoryCreate() { return new HttpClientFactory(); }
-void HttpClientFactory::Release() { CRYSTAL_DELETE(this); }
-
-CompObject *HttpClientFactory::Create() const
+SmartPtr<IHttpClient, AutoDelMethods::Release> HttpClientFactory::Create(IPollerMgr *pollerMgr, const LibString &url)
 {
-    auto *client = new HttpClient();
-    client->SetInterfaceTypeId(KERNEL_NS::RttiUtil::GetTypeId<IHttpClient>());
-    return client;
+    return {HttpClient::NewThreadLocal_HttpClient(pollerMgr, url)};
 }
 
 KERNEL_END

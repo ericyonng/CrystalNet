@@ -28,33 +28,19 @@
 
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpPendingRequest.h>
-#include <OptionComp/Http/Impl/HttpRuntime.h>
 #include <kernel/common/macro.h>
 
 KERNEL_BEGIN
 
-HttpPendingRequest::HttpPendingRequest(HttpRuntime *runtime)
-    :_runtime(runtime)
-    ,_timeout(TimeSlice::FromSeconds(30))
-    ,_refs(1)
+HttpPendingRequest::HttpPendingRequest()
+    :_timeout(TimeSlice::FromSeconds(30))
     ,_completed(false)
 {
     _resultLocker = CoLocker::NewThreadLocal_CoLocker();
-    if(_runtime)
-        _runtime->Retain();
 }
 
 HttpPendingRequest::~HttpPendingRequest()
 {
-    if(_request)
-        _request->Release();
-    _request = NULL;
-    if(_timer)
-    {
-        _timer->Cancel();
-        LibTimer::DeleteThreadLocal_LibTimer(_timer);
-        _timer = NULL;
-    }
     if(_handshakeLocker)
     {
         _handshakeLocker->Release();
@@ -65,22 +51,12 @@ HttpPendingRequest::~HttpPendingRequest()
         _resultLocker->Release();
         _resultLocker = NULL;
     }
-    if(_runtime)
-    {
-        _runtime->Release();
-        _runtime = NULL;
-    }
 }
 
-void HttpPendingRequest::AddRef()
-{
-    ++_refs;
-}
 
 void HttpPendingRequest::Release()
 {
-    if(--_refs == 0)
-        CRYSTAL_DELETE(this);
+    HttpPendingRequest::DeleteThreadLocal_HttpPendingRequest(this);
 }
 
 bool HttpPendingRequest::Complete(Int32 errCode, const HttpResponse *response)

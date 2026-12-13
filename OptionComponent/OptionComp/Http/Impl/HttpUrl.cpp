@@ -169,4 +169,10 @@ bool HttpUrl::IsDefaultPort() const
     return (_isTls && _port == 443) || (!_isTls && _port == 80);
 }
 
+LibString HttpUrl::ToString() const
+{
+    return LibString().AppendFormat("%s:%hu path:%s, query:%s is tls:%d", _host.c_str(), _port, _path.c_str(), _query.c_str(), _isTls);
+}
+
+
 KERNEL_END

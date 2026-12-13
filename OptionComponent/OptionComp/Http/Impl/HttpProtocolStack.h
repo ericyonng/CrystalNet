@@ -67,16 +67,20 @@ public:
     Int32 Init();
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
+    
     Int32 StartTlsClient(UInt64 pollerId, UInt64 sessionId, const LibString &host);
-    void FinishEof(UInt64 pollerId, UInt64 sessionId, Int32 closeReason);
     void SetRawSendHandler(RawSendHandler *handler);
     void SetTlsHandshakeHandler(TlsHandshakeHandler *handler);
     void SetPacketHandler(PacketHandler *handler);
     void SetCloseHandler(CloseHandler *handler);
     void SetPollerMgr(IPollerMgr *pollerMgr);
 
+    PacketHandler *GetPacketHandler();
+    const PacketHandler *GetPacketHandler() const;
+    CloseHandler *GetCloseHandler();
+    const CloseHandler *GetCloseHandler() const;
+
 private:
-    SessionStateImpl *_FindState(UInt64 pollerId, UInt64 sessionId) const;
     Int32 _DriveHandshake(SessionStateImpl &state);
     Int32 _ConsumePlain(SessionStateImpl &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
     Int32 _WriteApplicationData(SessionStateImpl &state, const LibString &data, LibStream<_Build::TL> *stream, UInt64 &handledBytes);
@@ -89,12 +93,36 @@ private:
     const Int32 _mode;
     std::atomic<HttpTlsContext *> _tlsContext;
     std::atomic<UInt64> _maxBodyBytes;
+
+    // 回调
     RawSendHandler *_rawSendHandler;
     TlsHandshakeHandler *_tlsHandshakeHandler;
     PacketHandler *_packetHandler;
     CloseHandler *_closeHandler;
+
+    // pollermgr
     IPollerMgr *_pollerMgr;
 };
+
+ALWAYS_INLINE HttpProtocolStack::PacketHandler *HttpProtocolStack::GetPacketHandler()
+{
+    return _packetHandler;
+}
+
+ALWAYS_INLINE const HttpProtocolStack::PacketHandler *HttpProtocolStack::GetPacketHandler() const
+{
+    return _packetHandler;
+}
+
+ALWAYS_INLINE HttpProtocolStack::CloseHandler *HttpProtocolStack::GetCloseHandler()
+{
+    return _closeHandler;
+}
+
+ALWAYS_INLINE const HttpProtocolStack::CloseHandler *HttpProtocolStack::GetCloseHandler() const
+{
+    return _closeHandler;
+}
 
 KERNEL_END
 

@@ -119,6 +119,14 @@ Int32 LibSession::Init()
     return Status::Success;
 }
 
+void LibSession::WillClose()
+{
+    if(_extensionCompObject)
+    {
+        _extensionCompObject->WillClose();
+    }
+}
+
 void LibSession::SetSocket(LibSocket *sock)
 {
     sock->SetSession(this);

@@ -42,6 +42,7 @@
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/IocpTcpSession.h"
 
 KERNEL_BEGIN
+
     HttpProtocolStack::HttpProtocolStack(Int32 mode)
     :_mode(mode)
     ,_tlsContext(NULL)
@@ -68,9 +69,18 @@ void HttpProtocolStack::Release()
 
 Int32 HttpProtocolStack::InitSession(LibSession *session)
 {
+    // 接收连接的session不需要 session state
+    if(session->IsLinker())
+    {
+        CLOG_INFO("linker session have no session state comp session:%s", session->ToString().c_str());
+        return Status::Success;
+    }
+    
     KERNEL_NS::SmartPtr<HttpSessionStateComp, KERNEL_NS::AutoDelMethods::Release> httpComp = HttpSessionStateComp::Create(_mode, session->GetProtocolStackType() == HttpProtocolStackType::HTTPS
         , session->GetId(), session->GetPollerId()
         , _tlsContext.load(std::memory_order_acquire), _maxBodyBytes.load(std::memory_order_acquire));
+
+    httpComp->SetSession(session);
     
     auto st = httpComp->Init();
     if (st != Status::Success)
@@ -270,42 +280,6 @@ Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const
     return _DriveHandshake(*state);
 }
 
-void HttpProtocolStack::FinishEof(UInt64 pollerId, UInt64 sessionId, Int32 closeReason)
-{
-    auto *state = _FindState(pollerId, sessionId);
-    Int32 err = closeReason;
-    if(state)
-    {
-        HttpMessage *message = NULL;
-        err = state->_parser.FinishEof(message);
-        if(message)
-        {
-            auto *packet = LibPacket::New_LibPacket();
-            packet->SetSessionId(sessionId);
-            packet->SetOpcode(HttpOpcode::Message);
-            packet->SetCoder(message);
-            if(_packetHandler)
-                _packetHandler->Invoke(packet);
-            else
-                packet->Release();
-        }
-        if((err == Status::Success) && (closeReason != Status::Success))
-            err = closeReason;
-    }
-    if(_closeHandler)
-        _closeHandler->Invoke(sessionId, err);
-
-    auto shard = _ioSessions.find(pollerId);
-    if(shard != _ioSessions.end())
-    {
-        if(state)
-        {
-            CRYSTAL_DELETE(state);
-            shard->second.erase(sessionId);
-        }
-    }
-}
-
 void HttpProtocolStack::SetRawSendHandler(RawSendHandler *handler)
 {
     CRYSTAL_RELEASE_SAFE(_rawSendHandler);
@@ -333,21 +307,6 @@ void HttpProtocolStack::SetCloseHandler(CloseHandler *handler)
 void HttpProtocolStack::SetPollerMgr(IPollerMgr *pollerMgr)
 {
     _pollerMgr = pollerMgr;
-}
-
-SessionStateImpl *HttpProtocolStack::_FindState(UInt64 pollerId, UInt64 sessionId) const
-{
-    auto poller = _pollerMgr->GetComp<TcpPollerMgr>()->GetPoller(pollerId);
-    if (UNLIKELY(!poller))
-        return NULL;
-    
-    auto session = poller->GetSession(sessionId);
-    if (!session)
-    {
-        return NULL;
-    }
-    
-    return session->GetExtensionComp()->CastTo<HttpSessionStateComp>()->GetStateImpl();
 }
 
 Int32 HttpProtocolStack::_DriveHandshake(SessionStateImpl &state)
@@ -503,6 +462,7 @@ void HttpProtocolStack::_NotifyHandshake(SessionStateImpl &state, Int32 errCode)
 {
     if(state._handshakeNotified)
         return;
+    
     state._handshakeNotified = true;
     if(_tlsHandshakeHandler)
         _tlsHandshakeHandler->Invoke(state._sessionId, errCode);
