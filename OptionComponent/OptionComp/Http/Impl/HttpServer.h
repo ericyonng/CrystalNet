@@ -63,6 +63,7 @@ public:
     void SetMaxSessionCount(Int32 maxSessionCount) override;
     void SetIdleTimeout(Int64 idleTimeoutMs) override;
     void SetHandlerTimeout(Int64 handlerTimeoutMs) override;
+    void SetResponseGzipMinBytes(UInt64 minBytes) override;
 
     // 外部在即将结束服务时务必调用Shutdown
     void Shutdown() override;
@@ -119,6 +120,8 @@ private:
     Int32 _maxSessionCount = 0;
     // 路由 handler 执行超时(毫秒), 0 表示不限
     Int64 _handlerTimeoutMs = 0;
+    // 响应体 >= 该字节数且 Accept-Encoding 允许时自动 gzip(0=关闭)
+    UInt64 _responseGzipMinBytes = 0;
     // 证书等
     LibString _certFile;
     LibString _keyFile;

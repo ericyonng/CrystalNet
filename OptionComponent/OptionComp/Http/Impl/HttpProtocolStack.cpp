@@ -40,64 +40,12 @@
 #include "HttpParser.h"
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/IocpTcpPoller.h"
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/IocpTcpSession.h"
-#include <3rd/miniz/include/miniz/miniz.h>
+#include <OptionComp/Http/Impl/HttpGzip.h>
 
 KERNEL_BEGIN
 
 namespace
 {
-    // 解 gzip 请求体(服务端): miniz 只提供 raw inflate, gzip 头/trailer 手工跳过; 解压后不得超过上限
-    bool InflateGzipRequestBody(const LibString &in, LibString &out, UInt64 maxOutBytes)
-    {
-        const UInt64 len = in.size();
-        if(len < 18)
-            return false;
-
-        const Byte8 *data = in.data();
-        if((static_cast<U8>(data[0]) != 0x1f) || (static_cast<U8>(data[1]) != 0x8b))
-            return false;
-
-        const UInt64 flags = static_cast<U8>(data[3]);
-        UInt64 pos = 10;
-        if((flags & 0x04) != 0)
-        {
-            if((pos + 2) > len)
-                return false;
-            const UInt64 extraLen = static_cast<U8>(data[pos]) | (static_cast<UInt64>(static_cast<U8>(data[pos + 1])) << 8);
-            pos += 2 + extraLen;
-        }
-        if((flags & 0x08) != 0)
-        {
-            while((pos < len) && (data[pos] != 0)) ++pos;
-            ++pos;
-        }
-        if((flags & 0x10) != 0)
-        {
-            while((pos < len) && (data[pos] != 0)) ++pos;
-            ++pos;
-        }
-        if((flags & 0x02) != 0)
-            pos += 2;
-
-        if((pos >= len) || ((pos + 8) > len))
-            return false;
-
-        size_t outLen = 0;
-        void *raw = tinfl_decompress_mem_to_heap(data + pos, static_cast<size_t>(len - pos - 8), &outLen, 0);
-        if(raw == NULL)
-            return false;
-
-        if(static_cast<UInt64>(outLen) > maxOutBytes)
-        {
-            mz_free(raw);
-            return false;
-        }
-
-        if(outLen != 0)
-            out.AppendData(reinterpret_cast<const Byte8 *>(raw), static_cast<UInt64>(outLen));
-        mz_free(raw);
-        return true;
-    }
 }
 
     HttpProtocolStack::HttpProtocolStack(Int32 mode)
@@ -409,6 +357,7 @@ Int32 HttpProtocolStack::_DriveHandshake(SessionStateImpl &state)
     if(ret == 1)
     {
         state._handshaked = true;
+        HttpTlsContext::SetLastNegotiatedVersionForTest(SSL_version(state._ssl));
         _FlushWbio(state, NULL);
         _NotifyHandshake(state, Status::Success);
         return Status::Success;
@@ -451,7 +400,9 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
                 (encoding != NULL) && (encoding->tolower().find("gzip") != LibString::npos))
             {
                 LibString inflated;
-                if(InflateGzipRequestBody(message->GetBody(), inflated, _maxBodyBytes.load(std::memory_order_acquire)))
+                const auto gzipResult = HttpGzip::Decompress(message->GetBody(), inflated
+                    , _maxBodyBytes.load(std::memory_order_acquire));
+                if(gzipResult == HttpGzip::Ok)
                 {
                     message->SetBody(inflated);
                     message->RemoveHeader("content-encoding");
@@ -459,7 +410,11 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
                 }
                 else
                 {
-                    CLOG_ERROR("inflate gzip request body fail, session:%llu", session->GetId());
+                    const Int32 gzipErr = (gzipResult == HttpGzip::TooLarge) ? Status::Http_BodyTooLarge : Status::Http_BadMessage;
+                    CLOG_ERROR("inflate gzip request body fail result:%d, session:%llu", gzipResult, session->GetId());
+                    _SendErrorResponse(state, gzipErr);
+                    message->Release();
+                    return gzipErr;
                 }
             }
         }
@@ -592,7 +547,7 @@ void HttpProtocolStack::_SendRaw(SessionStateImpl &state, const Byte8 *data, UIn
 void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCode)
 {
     // 只有服务端才回错误响应; TLS 需握手完成(写应用数据依赖可用密钥), 未握手完成直接断连
-    // 注意: 响应与随后关闭都投递到 I/O poller, 顺序上先发后关, 但关闭可能丢弃待发队列(见回归用例)
+    // 说明: 响应与随后的关闭都投递到 I/O poller, 依赖"先发后关"的队列顺序(已有裸 socket 回归覆盖)
     if(_mode != HttpStackMode::Server)
         return;
     if(state._useTls && !state._handshaked)
@@ -600,9 +555,20 @@ void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCod
 
     static const Byte8 badRequest[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     static const Byte8 payloadTooLarge[] = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    const bool tooLarge = (errCode == Status::Http_BodyTooLarge);
-    const Byte8 *data = tooLarge ? payloadTooLarge : badRequest;
-    const UInt64 len = tooLarge ? (sizeof(payloadTooLarge) - 1) : (sizeof(badRequest) - 1);
+    static const Byte8 headerTooLarge[] = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    const Byte8 *data = badRequest;
+    UInt64 len = sizeof(badRequest) - 1;
+    if(errCode == Status::Http_BodyTooLarge)
+    {
+        data = payloadTooLarge;
+        len = sizeof(payloadTooLarge) - 1;
+    }
+    else if(errCode == Status::Http_HeaderTooLarge)
+    {
+        data = headerTooLarge;
+        len = sizeof(headerTooLarge) - 1;
+    }
     _SendRaw(state, data, len, HttpOpcode::HttpLayerData);
 }
 

@@ -36,6 +36,8 @@
 
 KERNEL_BEGIN
 
+std::atomic<Int32> HttpTlsContext::s_lastNegotiatedVersion{0};
+
 HttpTlsContext::HttpTlsContext()
     :_ctx(NULL)
     ,_verifyPeer(true)
@@ -168,6 +170,16 @@ Int32 HttpTlsContext::ConfigureClient(SSL *ssl, const LibString &host) const
 }
 
 bool HttpTlsContext::IsValid() const { return _ctx != NULL; }
+void HttpTlsContext::SetLastNegotiatedVersionForTest(Int32 version)
+{
+    s_lastNegotiatedVersion.store(version, std::memory_order_release);
+}
+
+Int32 HttpTlsContext::GetLastNegotiatedVersionForTest()
+{
+    return s_lastNegotiatedVersion.load(std::memory_order_acquire);
+}
+
 bool HttpTlsContext::IsVerifyPeer() const { return _verifyPeer; }
 
 KERNEL_END

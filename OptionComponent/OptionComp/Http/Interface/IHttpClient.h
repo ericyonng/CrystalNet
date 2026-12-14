@@ -51,6 +51,8 @@ public:
     virtual void SetKeepAlivePool(bool enable) = 0;
     virtual void SetPoolIdleTimeout(Int64 idleTimeoutMs) = 0;
     virtual void SetPoolMaxIdlePerHost(Int32 maxIdlePerHost) = 0;
+    // 是否允许重定向把 https 降级为 http(默认 false, 直接返回 Http_BadUrl)
+    virtual void SetAllowHttpsToHttpDowngrade(bool allow) = 0;
     // 观测: 池中空闲会话数 / 复用次数
     virtual Int32 GetPooledSessionCountForTest() const = 0;
     virtual Int32 GetReusedSessionCountForTest() const = 0;

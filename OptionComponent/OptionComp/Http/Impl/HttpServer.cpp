@@ -34,6 +34,7 @@
 #include <OptionComp/Http/Impl/HttpSessionContext.h>
 #include <OptionComp/Http/HttpDefs.h>
 #include <kernel/comp/Timer/LibTimer.h>
+#include <OptionComp/Http/Impl/HttpGzip.h>
 
 #include "service/common/EventParams.h"
 
@@ -340,6 +341,11 @@ void HttpServer::SetHandlerTimeout(Int64 handlerTimeoutMs)
     _handlerTimeoutMs = (handlerTimeoutMs > 0) ? handlerTimeoutMs : 0;
 }
 
+void HttpServer::SetResponseGzipMinBytes(UInt64 minBytes)
+{
+    _responseGzipMinBytes = minBytes;
+}
+
 void HttpServer::Shutdown()
 {
     if(_closing)
@@ -568,6 +574,78 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
 }
 
 
+namespace
+{
+    LibString TrimOws(const LibString &value)
+    {
+        UInt64 begin = 0;
+        UInt64 end = value.size();
+        while((begin < end) && ((value[begin] == ' ') || (value[begin] == '\t')))
+            ++begin;
+        while((end > begin) && ((value[end - 1] == ' ') || (value[end - 1] == '\t')))
+            --end;
+        return value.substr(begin, end - begin);
+    }
+
+    // 解析 Accept-Encoding, 判断是否允许 gzip(q=0 视为拒绝; * 视为允许)
+    bool AcceptsGzip(const LibString *acceptEncoding)
+    {
+        if(!acceptEncoding)
+            return false;
+
+        const LibString value = acceptEncoding->tolower();
+        UInt64 pos = 0;
+        while(pos < value.size())
+        {
+            const auto commaPos = value.find(',', pos);
+            LibString token = (commaPos == LibString::npos) ? value.substr(pos) : value.substr(pos, commaPos - pos);
+            pos = (commaPos == LibString::npos) ? value.size() : (commaPos + 1);
+
+            token = TrimOws(token);
+            const auto semiPos = token.find(';');
+            const LibString coding = (semiPos == LibString::npos) ? token : TrimOws(token.substr(0, semiPos));
+            if((coding != "gzip") && (coding != "*"))
+                continue;
+
+            if(semiPos == LibString::npos)
+                return true;
+
+            const LibString param = token.substr(semiPos + 1);
+            const auto qPos = param.find("q=");
+            if(qPos == LibString::npos)
+                return true;
+
+            const LibString qValue = TrimOws(param.substr(qPos + 2));
+            bool qZero = !qValue.empty();
+            for(UInt64 idx = 0; idx < qValue.size(); ++idx)
+            {
+                const char ch = qValue[idx];
+                if((ch == '.') || (ch == ' '))
+                    continue;
+                if(ch != '0')
+                {
+                    qZero = false;
+                    break;
+                }
+            }
+            return !qZero;
+        }
+        return false;
+    }
+
+    void AddVaryAcceptEncoding(HttpResponse *response)
+    {
+        if(auto *vary = response->GetHeader("vary"))
+        {
+            if(vary->tolower().find("accept-encoding") != LibString::npos)
+                return;
+            response->SetHeader("Vary", LibString().AppendFormat("%s, Accept-Encoding", vary->c_str()));
+            return;
+        }
+        response->SetHeader("Vary", "Accept-Encoding");
+    }
+}
+
 CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request, HttpResponse *response)
 {
     const Int32 method = request->GetMethod();
@@ -653,6 +731,30 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
         if(_inFlightHandlers > 0)
             --_inFlightHandlers;
         co_return;
+    }
+
+    // 自动 gzip: 业务未设 Content-Encoding、非 chunked/流式、状态允许 body、超过阈值且客户端接受 gzip
+    if((_responseGzipMinBytes > 0) && !context->_closed && !context->_timedOut
+        && (response->GetBodyStream() == NULL) && !response->IsChunked()
+        && (response->GetHeader("content-encoding") == NULL)
+        && (response->GetStatusCode() == HttpStatusCode::Ok)
+        && (response->GetBody().size() >= _responseGzipMinBytes))
+    {
+        if(AcceptsGzip(request->GetHeader("accept-encoding")))
+        {
+            LibString compressed;
+            if(HttpGzip::Compress(response->GetBody(), compressed))
+            {
+                response->SetBody(compressed);
+                response->SetHeader("Content-Encoding", "gzip");
+                response->RemoveHeader("content-length");
+                AddVaryAcceptEncoding(response);
+            }
+            else
+            {
+                CLOG_WARN("auto gzip response fail session:%llu", context->_sessionId);
+            }
+        }
     }
 
     const bool keepAlive = request->IsKeepAlive() && response->IsKeepAlive() && !context->_closed && !_closing;

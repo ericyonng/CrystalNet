@@ -245,6 +245,8 @@ bool HttpParser::NormalizePath(std::string_view path, LibString &out)
     for(UInt64 idx = 0; idx < path.size(); ++idx)
     {
         const char ch = path[idx];
+        if((static_cast<U8>(ch) < 0x20) || (static_cast<U8>(ch) == 0x7f))
+            return false;
         if((ch != '%') || (idx + 2 >= path.size()))
         {
             decoded.push_back(ch);
@@ -265,6 +267,9 @@ bool HttpParser::NormalizePath(std::string_view path, LibString &out)
             return false;
 
         const char code = static_cast<char>((hi << 4) | lo);
+        // 拒绝 %00/控制字符(日志截断、业务比较异常)
+        if((static_cast<U8>(code) < 0x20) || (static_cast<U8>(code) == 0x7f))
+            return false;
         // 不把编码后的分隔符解码成分隔符, 避免 /a%2F..%2Fb 绕过路由
         if((code == '/') || (code == '\\'))
         {

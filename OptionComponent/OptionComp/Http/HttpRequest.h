@@ -60,6 +60,17 @@ public:
     void ClearParams();
     // multipart/form-data: 添加表单文件/字段; 首次调用会生成 boundary 并设置 Content-Type
     void AddFormFile(const LibString &field, const LibString &fileName, const LibString &contentType, const LibString &data);
+
+    struct FormPart
+    {
+        LibString _name;
+        LibString _fileName;
+        LibString _contentType;
+        LibString _data;
+    };
+
+    // 服务端解析 multipart/form-data 请求体(支持普通字段与附件); 失败返回 false
+    bool ParseMultipart(std::vector<FormPart> &parts) const;
     LibString BuildRequestTarget() const;
     LibString BuildFormBody() const;
     LibString Serialize() const override;

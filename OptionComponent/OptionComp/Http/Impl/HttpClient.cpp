@@ -31,7 +31,8 @@
 #include <kernel/comp/Utils/RttiUtil.h>
 #include <kernel/comp/LibTime.h>
 #include <kernel/comp/Coroutines/CoDelay.h>
-#include <3rd/miniz/include/miniz/miniz.h>
+#include <OptionComp/Http/Impl/HttpGzip.h>
+#include <cstdlib>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 
 #include "HttpPendingRequest.h"
@@ -42,52 +43,14 @@ KERNEL_BEGIN
 
 namespace
 {
-    // 解 gzip 响应体: miniz 只做 raw inflate, gzip 头/trailer 在这里手工跳过
-    bool InflateGzipBody(const LibString &in, LibString &out)
-    {
-        const UInt64 len = in.size();
-        if(len < 18)
-            return false;
+    // 定义在下方匿名命名空间, 这里前置声明供 Request 使用
+    HttpRequest *BuildFollowRequest(Int32 method, const LibString &path, const LibString &query
+        , const LibString &body, const std::map<LibString, LibString> &headers, bool keepBody, bool sameHost);
+    bool IsSameOriginLocation(const LibString &location, const LibString &curHost, bool curIsTls, UInt16 curPort);
+}
 
-        const Byte8 *data = in.data();
-        if((static_cast<U8>(data[0]) != 0x1f) || (static_cast<U8>(data[1]) != 0x8b))
-            return false;
-
-        const UInt64 flags = static_cast<U8>(data[3]);
-        UInt64 pos = 10;
-        if((flags & 0x04) != 0)
-        {
-            if((pos + 2) > len)
-                return false;
-            const UInt64 extraLen = static_cast<U8>(data[pos]) | (static_cast<UInt64>(static_cast<U8>(data[pos + 1])) << 8);
-            pos += 2 + extraLen;
-        }
-        if((flags & 0x08) != 0)
-        {
-            while((pos < len) && (data[pos] != 0)) ++pos;
-            ++pos;
-        }
-        if((flags & 0x10) != 0)
-        {
-            while((pos < len) && (data[pos] != 0)) ++pos;
-            ++pos;
-        }
-        if((flags & 0x02) != 0)
-            pos += 2;
-
-        if((pos >= len) || ((pos + 8) > len))
-            return false;
-
-        size_t outLen = 0;
-        void *raw = tinfl_decompress_mem_to_heap(data + pos, static_cast<size_t>(len - pos - 8), &outLen, 0);
-        if(raw == NULL)
-            return false;
-
-        if(outLen != 0)
-            out.AppendData(reinterpret_cast<const Byte8 *>(raw), static_cast<UInt64>(outLen));
-        mz_free(raw);
-        return true;
-    }
+namespace
+{
 }
 
 HttpClient::HttpClient(IPollerMgr *pollerMgr, const LibString &url)
@@ -256,13 +219,19 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
             selfParam->_timeout->Cancel();
     }
 
-    // 未决请求(最多跟随 5 次重定向)
-    for(Int32 redirectCount = 0; ; ++redirectCount)
+    // 未决请求: 最多跟随 5 次重定向; 池会话失效时换新连接重试一次
+    Int32 redirectCount = 0;
+    bool retriedAfterPoolFailure = false;
+    for(;;)
     {
-        // pop() 要求引用计数为 1, 所以先把重定向需要的信息拷出来
         const Int32 curMethod = req->GetMethod();
-        const LibString curBody = req->GetBody();
-        const LibString curPath = req->GetPath();
+        // form/multipart body 在 Serialize 时才生成: 重定向/重试重建请求前必须显式算出来, 否则丢掉 body
+        LibString curBody = req->GetBody();
+        if(curBody.empty()
+            && ((curMethod == HttpMethodType::Post) || (curMethod == HttpMethodType::Put) || (curMethod == HttpMethodType::Patch)))
+        {
+            curBody = req->BuildFormBody();
+        }
 
         HttpUrl url;
         const Int32 resolveErr = _ResolveRequestUrl(req.AsSelf(), url);
@@ -271,6 +240,18 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
             CLOG_ERROR("_ResolveRequestUrl fail err:%d, url:%s, req:%s", resolveErr, _baseUrl.ToString().c_str(), req->GetPath().c_str());
             res._errCode = resolveErr;
             co_return res;
+        }
+
+        // pop() 要求引用计数为 1: 先把重建请求需要的信息拷出来(目标含 query, 头用于重定向/重试)
+        const LibString curTarget = req->BuildRequestTarget();
+        const auto curHeaders = req->GetHeaders();
+        LibString curPath = curTarget;
+        LibString curQuery;
+        const auto targetQueryPos = curTarget.find('?');
+        if(targetQueryPos != LibString::npos)
+        {
+            curQuery = curTarget.substr(targetQueryPos + 1);
+            curPath = curTarget.substr(0, targetQueryPos);
         }
 
         const Int64 nowTime = LibTime::NowMilliTimestamp();
@@ -305,7 +286,17 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
 
         HttpResult result = std::move(pending->_result);
 
-        // 重定向: 301/302/303 改 GET(非 GET/HEAD), 307/308 保留方法与 body
+        // 池复用的会话被服务端关闭(常见于 keep-alive 竞态): 换新连接重试一次
+        if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_SessionClosed))
+        {
+            retriedAfterPoolFailure = true;
+            CLOG_DEBUG("retry request after pooled session closed url:%s", curPath.c_str());
+            SmartPtr<HttpRequest, AutoDelMethods::Release> retryReq = BuildFollowRequest(curMethod, curPath, curQuery, curBody, curHeaders, true, true);
+            req = retryReq;
+            continue;
+        }
+
+        // 重定向: 303 改 GET(HEAD 保持), 301/302 非 GET/HEAD 改 GET, 307/308 保留方法与 body
         if((redirectCount < 5) && result._hasResponse)
         {
             const Int32 status = result.GetStatusCode();
@@ -319,13 +310,29 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
 
             if(!location.empty())
             {
+                // 默认拦截 https -> http 降级重定向
+                if(url._isTls && !_allowHttpsToHttpDowngrade
+                    && (location.tolower().find("http://") == 0))
+                {
+                    CLOG_ERROR("blocked https to http downgrade redirect:%s", location.c_str());
+                    res._errCode = Status::Http_BadUrl;
+                    co_return res;
+                }
+
+                ++redirectCount;
                 Int32 nextMethod = curMethod;
-                if((status == 303)
-                    || (((status == 301) || (status == 302))
-                        && (nextMethod != HttpMethodType::Get) && (nextMethod != HttpMethodType::Head)))
+                if(status == 303)
+                {
+                    nextMethod = (curMethod == HttpMethodType::Head) ? HttpMethodType::Head : HttpMethodType::Get;
+                }
+                else if(((status == 301) || (status == 302))
+                    && (curMethod != HttpMethodType::Get) && (curMethod != HttpMethodType::Head))
                 {
                     nextMethod = HttpMethodType::Get;
                 }
+
+                const bool keepBody = (status == 307) || (status == 308);
+                const bool sameHost = IsSameOriginLocation(location, url._host, url._isTls, url._port);
 
                 LibString nextPath = location;
                 if((location.find("://") == LibString::npos) && (location[0] != '/'))
@@ -343,14 +350,9 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
                     nextPath = nextPath.substr(0, queryPos);
                 }
 
-                SmartPtr<HttpRequest, AutoDelMethods::Release> nextReq = HttpRequest::NewThreadLocal_HttpRequest(nextMethod, nextPath);
-                if(!nextQuery.empty())
-                    nextReq->SetQuery(nextQuery);
-                if(((status == 307) || (status == 308)) && !curBody.empty())
-                    nextReq->SetBody(curBody);
-
-                CLOG_DEBUG("http redirect %d -> %s", status, nextPath.c_str());
+                SmartPtr<HttpRequest, AutoDelMethods::Release> nextReq = BuildFollowRequest(nextMethod, nextPath, nextQuery, curBody, curHeaders, keepBody, sameHost);
                 req = nextReq;
+                CLOG_DEBUG("http redirect %d -> %s", status, nextPath.c_str());
                 continue;
             }
         }
@@ -368,6 +370,100 @@ bool HttpClient::IsOwnerThread() const
 namespace
 {
     // 响应是否允许复用连接: Connection: close / HTTP1.0 无 keep-alive 都不可复用
+    // 跟随重定向/池失效重试时重建请求: 复制非逐跳头; 跨主机不携带鉴权头
+    HttpRequest *BuildFollowRequest(Int32 method, const LibString &path, const LibString &query
+        , const LibString &body, const std::map<LibString, LibString> &headers, bool keepBody, bool sameHost)
+    {
+        auto *nextReq = HttpRequest::NewThreadLocal_HttpRequest(method, path);
+        if(!query.empty())
+            nextReq->SetQuery(query);
+
+        static const char *s_skipHeaders[] =
+        {
+            "host", "content-length", "transfer-encoding", "connection",
+            "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "expect"
+        };
+
+        const bool hasBody = keepBody && !body.empty();
+        for(const auto &header : headers)
+        {
+            const LibString &name = header.first;
+            bool skip = false;
+            for(const char *skipName : s_skipHeaders)
+            {
+                if(name == skipName)
+                {
+                    skip = true;
+                    break;
+                }
+            }
+
+            if(skip || (!hasBody && (name == "content-type")))
+                continue;
+
+            if(!sameHost && ((name == "authorization") || (name == "cookie") || (name == "proxy-authorization")))
+                continue;
+
+            nextReq->SetHeader(name, header.second);
+        }
+
+        if(hasBody)
+            nextReq->SetBody(body);
+
+        return nextReq;
+    }
+
+    struct UrlOrigin
+    {
+        LibString _scheme;
+        LibString _host;
+        UInt16 _port = 0;
+    };
+
+    // 解析绝对 URL 的 scheme/host/port(缺省端口按 scheme 补全); 非绝对 URL 返回 false
+    bool ParseUrlOrigin(const LibString &location, UrlOrigin &origin)
+    {
+        const auto schemePos = location.find("://");
+        if(schemePos == LibString::npos)
+            return false;
+
+        origin._scheme = LibString(location.substr(0, schemePos)).tolower();
+        const auto hostStart = schemePos + 3;
+        auto hostEnd = location.find_first_of(":/?#", hostStart);
+        if(hostEnd == LibString::npos)
+            hostEnd = location.size();
+
+        origin._host = LibString(location.substr(hostStart, hostEnd - hostStart)).tolower();
+        const bool isHttps = (origin._scheme == "https");
+        origin._port = isHttps ? 443 : 80;
+
+        if((hostEnd < location.size()) && (location[hostEnd] == ':'))
+        {
+            const auto portStart = hostEnd + 1;
+            auto portEnd = location.find_first_of("/?#", portStart);
+            if(portEnd == LibString::npos)
+                portEnd = location.size();
+
+            const LibString portText = location.substr(portStart, portEnd - portStart);
+            const auto portValue = std::strtoul(portText.c_str(), NULL, 10);
+            if((portValue > 0) && (portValue <= 65535))
+                origin._port = static_cast<UInt16>(portValue);
+        }
+
+        return true;
+    }
+
+    // 同源 = scheme + host + port 全部相同; 相对 URL 视为同源
+    bool IsSameOriginLocation(const LibString &location, const LibString &curHost, bool curIsTls, UInt16 curPort)
+    {
+        UrlOrigin origin;
+        if(!ParseUrlOrigin(location, origin))
+            return true;
+
+        const LibString curScheme = curIsTls ? "https" : "http";
+        return (origin._scheme == curScheme) && (origin._host == curHost.tolower()) && (origin._port == curPort);
+    }
+
     bool IsReusableResponse(const HttpResponse *response)
     {
         if(!response)
@@ -387,12 +483,50 @@ namespace
 
 void HttpClient::SetKeepAlivePool(bool enable)
 {
+    if(_keepAlivePool == enable)
+        return;
+
     _keepAlivePool = enable;
+    if(!enable)
+        _CloseAllIdleSessions();
+
+    _StartPoolSweeper();
 }
 
 void HttpClient::SetPoolIdleTimeout(Int64 idleTimeoutMs)
 {
     _poolIdleTimeoutMs = (idleTimeoutMs > 0) ? idleTimeoutMs : 0;
+    _StartPoolSweeper();
+}
+
+void HttpClient::SetAllowHttpsToHttpDowngrade(bool allow)
+{
+    _allowHttpsToHttpDowngrade = allow;
+}
+
+void HttpClient::_StartPoolSweeper()
+{
+    if(_poolSweepTimer)
+    {
+        _poolSweepTimer->Cancel();
+        LibTimer::DeleteThreadLocal_LibTimer(_poolSweepTimer);
+        _poolSweepTimer = NULL;
+    }
+
+    if(!_isInited || !_keepAlivePool || (_poolIdleTimeoutMs <= 0) || !_ownerPoller)
+        return;
+
+    auto *timer = LibTimer::NewThreadLocal_LibTimer(_ownerPoller->GetTimerMgr());
+    if(!timer)
+        return;
+
+    timer->SetTimeOutHandler([this](LibTimer *)
+    {
+        _CleanupIdleSessions();
+    });
+    _poolSweepTimer = timer;
+    const Int64 interval = std::max<Int64>(50, std::min<Int64>(5000, _poolIdleTimeoutMs / 2));
+    timer->Schedule(interval);
 }
 
 void HttpClient::SetPoolMaxIdlePerHost(Int32 maxIdlePerHost)
@@ -674,21 +808,8 @@ Int32 HttpClient::Init()
     
     _isInited = true;
 
-    // keep-alive 池清理定时器: 关闭空闲超时的会话
-    if(_keepAlivePool && (_poolIdleTimeoutMs > 0) && (_poolSweepTimer == NULL))
-    {
-        auto *timer = LibTimer::NewThreadLocal_LibTimer(_ownerPoller->GetTimerMgr());
-        if(LIKELY(timer))
-        {
-            timer->SetTimeOutHandler([this](LibTimer *)
-            {
-                _CleanupIdleSessions();
-            });
-            _poolSweepTimer = timer;
-            const Int64 interval = std::max<Int64>(50, std::min<Int64>(5000, _poolIdleTimeoutMs / 2));
-            timer->Schedule(interval);
-        }
-    }
+    // keep-alive 池清理定时器(运行时可被 SetPoolIdleTimeout 重建)
+    _StartPoolSweeper();
 
     CLOG_INFO("url:%s", _baseUrl.ToString().c_str());
     return Status::Success;
@@ -719,7 +840,8 @@ void HttpClient::_OnResponse(UInt64 sessionId, HttpResponse *response)
         (encoding != NULL) && (encoding->tolower().find("gzip") != LibString::npos))
     {
         LibString inflated;
-        if(InflateGzipBody(response->GetBody(), inflated))
+        const auto gzipResult = HttpGzip::Decompress(response->GetBody(), inflated, _maxBodyBytes);
+        if(gzipResult == HttpGzip::Ok)
         {
             response->SetBody(inflated);
             response->RemoveHeader("content-encoding");
@@ -727,7 +849,16 @@ void HttpClient::_OnResponse(UInt64 sessionId, HttpResponse *response)
         }
         else
         {
-            CLOG_WARN("gunzip response fail session:%llu", sessionId);
+            // 解压失败(格式/CRC)或超过上限(防 zip bomb): 按错误结束请求
+            CLOG_WARN("gunzip response fail result:%d, session:%llu", gzipResult, sessionId);
+            auto failIter = _sessionRefPending.find(sessionId);
+            if(failIter != _sessionRefPending.end())
+            {
+                _CompleteRequest(failIter->second
+                    , gzipResult == HttpGzip::TooLarge ? Status::Http_BodyTooLarge : Status::Http_BadMessage);
+            }
+            response->Release();
+            return;
         }
     }
 
@@ -756,14 +887,15 @@ void HttpClient::_OnTlsResult(UInt64 sessionId, Int32 errCode)
 
 void HttpClient::_OnStackClosed(UInt64 sessionId, Int32 errCode)
 {
-    (void)errCode;
     auto iter = _sessionRefPending.find(sessionId);
     if(iter != _sessionRefPending.end())
     {
         auto pending = iter->second;
         _sessionRefPending.erase(iter);
         pending->_sessionId = 0;
-        _CompleteRequest(pending, Status::Http_SessionClosed);
+
+        // 透传具体解析/传输错误(如超出 maxBodyBytes), 不要一律改成 SessionClosed
+        _CompleteRequest(pending, (errCode != Status::Success) ? errCode : Status::Http_SessionClosed);
     }
 }
 
@@ -864,6 +996,7 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
             {
                 pending->_sessionId = pooledSessionId;
                 pending->_pollerId = pooledPollerId;
+                pending->_reusedSession = true;
                 _sessionRefPending[pooledSessionId] = pending;
                 if(!bridge->SendHttpMsg(pooledSessionId, pending->_request.pop()))
                 {

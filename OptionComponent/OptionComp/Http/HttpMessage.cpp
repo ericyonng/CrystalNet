@@ -30,6 +30,7 @@
 #include <OptionComp/Http/HttpMessage.h>
 #include <kernel/comp/LibStream.h>
 #include <kernel/common/macro.h>
+#include <cstdlib>
 
 KERNEL_BEGIN
 
@@ -140,7 +141,7 @@ bool HttpMessage::IsKeepAlive() const
     return _version == "HTTP/1.1";
 }
 
-LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed) const
+LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength) const
 {
     LibString out(startLine);
     out.AppendData("\r\n");
@@ -179,23 +180,27 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed) 
         if(bodyAllowed)
             out.AppendData("Transfer-Encoding: chunked\r\n");
     }
-    else if(bodyAllowed)
+    else if(emitContentLength)
     {
+        // Content-Length 一律按实际 body 长度重算: handler 设错 CL 会造成客户端错位/响应走私
         if(hasContentLength)
         {
             for(const auto &iter : _headers)
             {
-                if(iter.first == "content-length")
+                if(iter.first != "content-length")
+                    continue;
+
+                const auto handlerLength = ::strtoull(iter.second.c_str(), NULL, 10);
+                if(handlerLength != static_cast<UInt64>(_body.size()))
                 {
-                    out.AppendData(iter.first).AppendData(": ").AppendData(iter.second).AppendData("\r\n");
-                    break;
+                    CLOG_WARN("response content-length mismatch handler:%llu body:%llu, use body size"
+                        , static_cast<UInt64>(handlerLength), static_cast<UInt64>(_body.size()));
                 }
+                break;
             }
         }
-        else
-        {
-            out.AppendFormat("Content-Length: %llu\r\n", static_cast<UInt64>(_body.size()));
-        }
+
+        out.AppendFormat("Content-Length: %llu\r\n", static_cast<UInt64>(_body.size()));
     }
     out.AppendData("\r\n");
 

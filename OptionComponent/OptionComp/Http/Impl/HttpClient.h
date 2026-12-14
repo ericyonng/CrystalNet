@@ -67,6 +67,7 @@ public:
 
     void SetKeepAlivePool(bool enable) override;
     void SetPoolIdleTimeout(Int64 idleTimeoutMs) override;
+    void SetAllowHttpsToHttpDowngrade(bool allow) override;
     void SetPoolMaxIdlePerHost(Int32 maxIdlePerHost) override;
     Int32 GetPooledSessionCountForTest() const override;
     Int32 GetReusedSessionCountForTest() const override;
@@ -97,6 +98,7 @@ private:
     void _RemoveIdleSession(UInt64 sessionId);
     void _CleanupIdleSessions();
     void _CloseAllIdleSessions();
+    void _StartPoolSweeper();
 
 private:
     Poller *_ownerPoller = NULL;
@@ -128,6 +130,8 @@ private:
 
     // keep-alive 连接池: key = scheme://host:port
     bool _keepAlivePool = true;
+    // 默认拦截 https -> http 降级重定向
+    bool _allowHttpsToHttpDowngrade = false;
     Int64 _poolIdleTimeoutMs = 55000;
     Int32 _poolMaxIdlePerHost = 8;
     Int32 _reusedSessionCount = 0;

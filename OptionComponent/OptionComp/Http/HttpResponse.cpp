@@ -80,10 +80,11 @@ bool HttpResponse::IsSuppressBody() const { return _suppressBody; }
 
 LibString HttpResponse::Serialize() const
 {
-    const bool bodyAllowed = !_suppressBody && !((_statusCode >= 100 && _statusCode < 200) || _statusCode == HttpStatusCode::NoContent || _statusCode == HttpStatusCode::NotModified);
+    const bool statusAllowsBody = !((_statusCode >= 100 && _statusCode < 200) || _statusCode == HttpStatusCode::NoContent || _statusCode == HttpStatusCode::NotModified);
+    const bool bodyAllowed = statusAllowsBody && !_suppressBody;
     LibString startLine;
     startLine.AppendFormat("%s %d %s", _version.c_str(), _statusCode, _reason.c_str());
-    return _BuildHead(startLine, bodyAllowed);
+    return _BuildHead(startLine, bodyAllowed, statusAllowsBody);
 }
 
 KERNEL_END

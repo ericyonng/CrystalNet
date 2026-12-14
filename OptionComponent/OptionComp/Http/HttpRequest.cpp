@@ -76,6 +76,168 @@ void HttpRequest::AddParam(const LibString &name, const LibString &value)
     _params.push_back(std::make_pair(name, value));
 }
 
+namespace
+{
+    LibString TrimMultipartOws(const LibString &value)
+    {
+        UInt64 begin = 0;
+        UInt64 end = value.size();
+        while((begin < end) && ((value[begin] == ' ') || (value[begin] == '\t')))
+            ++begin;
+        while((end > begin) && ((value[end - 1] == ' ') || (value[end - 1] == '\t')))
+            --end;
+        return value.substr(begin, end - begin);
+    }
+
+    LibString ReadMultipartToken(const LibString &value);
+
+    // 解析 Content-Disposition 的某个参数(name/filename/filename*): 按 ';' 分段, 只在 key 完全匹配时取值
+    bool ReadDispositionParam(const LibString &value, const char *paramName, LibString &out)
+    {
+        const LibString lowerValue = value.tolower();
+        const LibString lowerName = LibString(paramName).tolower();
+        UInt64 pos = 0;
+        while(pos < lowerValue.size())
+        {
+            const auto semiPos = lowerValue.find(';', pos);
+            const UInt64 segmentEnd = (semiPos == LibString::npos) ? lowerValue.size() : semiPos;
+            const LibString lowerSegment = lowerValue.substr(pos, segmentEnd - pos);
+            const LibString rawSegment = value.substr(pos, segmentEnd - pos);
+            pos = (semiPos == LibString::npos) ? lowerValue.size() : (semiPos + 1);
+
+            const auto equalPos = lowerSegment.find('=');
+            if(equalPos == LibString::npos)
+                continue;
+
+            const LibString key = TrimMultipartOws(lowerSegment.substr(0, equalPos));
+            if(key != lowerName)
+                continue;
+
+            out = ReadMultipartToken(rawSegment.substr(equalPos + 1));
+            return true;
+        }
+        return false;
+    }
+
+    // 读取 "xxx" 或 xxx(直到 ; 或行尾)
+    LibString ReadMultipartToken(const LibString &value)
+    {
+        const LibString trimmed = TrimMultipartOws(value);
+        if(trimmed.empty())
+            return trimmed;
+
+        if(trimmed[0] == '"')
+        {
+            const auto closePos = trimmed.find('"', 1);
+            return (closePos == LibString::npos) ? trimmed.substr(1) : trimmed.substr(1, closePos - 1);
+        }
+
+        const auto semiPos = trimmed.find(';');
+        return (semiPos == LibString::npos) ? trimmed : TrimMultipartOws(trimmed.substr(0, semiPos));
+    }
+}
+
+bool HttpRequest::ParseMultipart(std::vector<FormPart> &parts) const
+{
+    parts.clear();
+
+    auto *contentType = GetHeader("content-type");
+    if(!contentType)
+        return false;
+
+    const LibString lowerContentType = contentType->tolower();
+    if(lowerContentType.find("multipart/form-data") == LibString::npos)
+        return false;
+
+    const auto boundaryPos = lowerContentType.find("boundary=");
+    if(boundaryPos == LibString::npos)
+        return false;
+
+    LibString boundary = contentType->substr(boundaryPos + 9);
+    const auto semiPos = boundary.find(';');
+    if(semiPos != LibString::npos)
+        boundary = boundary.substr(0, semiPos);
+    boundary = TrimMultipartOws(boundary);
+    if((boundary.size() >= 2) && (boundary[0] == '"') && (boundary[boundary.size() - 1] == '"'))
+        boundary = boundary.substr(1, boundary.size() - 2);
+    if(boundary.empty())
+        return false;
+
+    const LibString delimiter = LibString("--") + boundary;
+    const LibString &body = _body;
+    UInt64 pos = body.find(delimiter);
+    if(pos == LibString::npos)
+        return false;
+
+    while(true)
+    {
+        pos += delimiter.size();
+        if(((pos + 1) < body.size()) && (body[pos] == '-') && (body[pos + 1] == '-'))
+            break;
+
+        if(((pos + 1) < body.size()) && (body[pos] == '\r') && (body[pos + 1] == '\n'))
+            pos += 2;
+
+        const LibString nextDelimiter = LibString("\r\n") + delimiter;
+        const auto nextPos = body.find(nextDelimiter, pos);
+        if(nextPos == LibString::npos)
+            break;
+
+        const LibString block = body.substr(pos, nextPos - pos);
+        const auto headEnd = block.find("\r\n\r\n");
+        if(headEnd == LibString::npos)
+            return false;
+
+        FormPart part;
+        part._data = block.substr(headEnd + 4);
+
+        const LibString headBlock = block.substr(0, headEnd);
+        UInt64 linePos = 0;
+        while(linePos < headBlock.size())
+        {
+            const auto lineEnd = headBlock.find("\r\n", linePos);
+            const LibString line = (lineEnd == LibString::npos) ? headBlock.substr(linePos)
+                : headBlock.substr(linePos, lineEnd - linePos);
+            linePos = (lineEnd == LibString::npos) ? headBlock.size() : (lineEnd + 2);
+
+            const auto colonPos = line.find(':');
+            if(colonPos == LibString::npos)
+                continue;
+
+            const LibString headerName = LibString(line.substr(0, colonPos)).tolower();
+            const LibString headerValue = line.substr(colonPos + 1);
+            if(headerName == "content-disposition")
+            {
+                ReadDispositionParam(headerValue, "name", part._name);
+
+                LibString fileNameExt;
+                if(ReadDispositionParam(headerValue, "filename*", fileNameExt))
+                {
+                    // RFC5987: charset'lang'percent-encoded
+                    const auto firstQuote = fileNameExt.find('\'');
+                    const auto secondQuote = (firstQuote == LibString::npos) ? LibString::npos
+                        : fileNameExt.find('\'', firstQuote + 1);
+                    part._fileName = (secondQuote == LibString::npos)
+                        ? fileNameExt : HttpUriEncode::Decode(fileNameExt.substr(secondQuote + 1));
+                }
+                else
+                {
+                    ReadDispositionParam(headerValue, "filename", part._fileName);
+                }
+            }
+            else if(headerName == "content-type")
+            {
+                part._contentType = TrimMultipartOws(headerValue);
+            }
+        }
+
+        parts.push_back(part);
+        pos = nextPos + 2;
+    }
+
+    return !parts.empty();
+}
+
 void HttpRequest::AddQueryParamRfc3986(const LibString &name, const LibString &value)
 {
     if(!_query.empty())

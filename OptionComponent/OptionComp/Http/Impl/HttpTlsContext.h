@@ -33,6 +33,7 @@
 
 #include <OptionComp/Http/HttpDefs.h>
 #include <kernel/comp/LibString.h>
+#include <atomic>
 #include <kernel/common/status.h>
 #include <openssl/ssl.h>
 
@@ -53,7 +54,12 @@ public:
     bool IsValid() const;
     bool IsVerifyPeer() const;
 
+    // 测试观测: 最近一次握手协商出的 TLS 版本(如 0x0303/0x0304), 0 表示未知
+    static void SetLastNegotiatedVersionForTest(Int32 version);
+    static Int32 GetLastNegotiatedVersionForTest();
+
 private:
+    static std::atomic<Int32> s_lastNegotiatedVersion;
     SSL_CTX *_ctx;
     bool _verifyPeer;
 };

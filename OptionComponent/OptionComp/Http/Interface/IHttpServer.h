@@ -65,6 +65,8 @@ public:
     virtual void SetIdleTimeout(Int64 idleTimeoutMs) = 0;
     // 路由handler执行超时(毫秒, 0=不限): 超时回504并关闭会话; handler协程无法被强杀, 其结果会被丢弃
     virtual void SetHandlerTimeout(Int64 handlerTimeoutMs) = 0;
+    // 响应体超过该字节数且客户端 Accept-Encoding 允许 gzip 时自动压缩(0=关闭, 默认关)
+    virtual void SetResponseGzipMinBytes(UInt64 minBytes) = 0;
     // 外部在即将结束服务时务必调用(必须在owner poller上), 幂等且非阻塞; 调用后不再接受新监听/请求
     virtual void Shutdown() = 0;
     

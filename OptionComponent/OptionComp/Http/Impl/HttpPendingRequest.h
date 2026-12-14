@@ -65,6 +65,8 @@ public:
     bool _requestSent = false;
     // 响应允许复用连接(keep-alive)时, 完成后把会话放回池
     bool _reusable = false;
+    // 本次请求复用了池会话(发送失败时上层可换新连接重试一次)
+    bool _reusedSession = false;
     HttpResult _result;
 
 private:
