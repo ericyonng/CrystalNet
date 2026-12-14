@@ -63,6 +63,9 @@ struct SessionStateImpl
     BIO *_wbio;
     // 读超时: 请求收全前计时, 收全或会话结束时停止
     LibTimer *_readTimer;
+    // 读超时续期节流: 上次续期时间与对应档位
+    Int64 _lastReadTimerArmMs = 0;
+    Int64 _lastReadTimerTimeoutMs = -1;
     Int64 _readHeaderTimeoutMs;
     Int64 _readBodyTimeoutMs;
     // keep-alive 空闲超时(毫秒), 0 表示不限

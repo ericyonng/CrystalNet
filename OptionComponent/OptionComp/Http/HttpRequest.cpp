@@ -91,29 +91,41 @@ namespace
 
     LibString ReadMultipartToken(const LibString &value);
 
-    // 解析 Content-Disposition 的某个参数(name/filename/filename*): 按 ';' 分段, 只在 key 完全匹配时取值
+    // 解析 Content-Disposition 的某个参数(name/filename/filename*): 按 ';' 分段(引号内不切), key 完全匹配
     bool ReadDispositionParam(const LibString &value, const char *paramName, LibString &out)
     {
-        const LibString lowerValue = value.tolower();
         const LibString lowerName = LibString(paramName).tolower();
+        const UInt64 size = value.size();
         UInt64 pos = 0;
-        while(pos < lowerValue.size())
+        while(pos < size)
         {
-            const auto semiPos = lowerValue.find(';', pos);
-            const UInt64 segmentEnd = (semiPos == LibString::npos) ? lowerValue.size() : semiPos;
-            const LibString lowerSegment = lowerValue.substr(pos, segmentEnd - pos);
-            const LibString rawSegment = value.substr(pos, segmentEnd - pos);
-            pos = (semiPos == LibString::npos) ? lowerValue.size() : (semiPos + 1);
+            bool inQuotes = false;
+            UInt64 segmentEnd = pos;
+            for(; segmentEnd < size; ++segmentEnd)
+            {
+                const char ch = value[segmentEnd];
+                if(ch == '"')
+                {
+                    inQuotes = !inQuotes;
+                }
+                else if((ch == ';') && !inQuotes)
+                {
+                    break;
+                }
+            }
 
-            const auto equalPos = lowerSegment.find('=');
+            const LibString segment = value.substr(pos, segmentEnd - pos);
+            pos = (segmentEnd < size) ? (segmentEnd + 1) : size;
+
+            const auto equalPos = segment.find('=');
             if(equalPos == LibString::npos)
                 continue;
 
-            const LibString key = TrimMultipartOws(lowerSegment.substr(0, equalPos));
+            const LibString key = TrimMultipartOws(segment.substr(0, equalPos)).tolower();
             if(key != lowerName)
                 continue;
 
-            out = ReadMultipartToken(rawSegment.substr(equalPos + 1));
+            out = ReadMultipartToken(segment.substr(equalPos + 1));
             return true;
         }
         return false;

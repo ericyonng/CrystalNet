@@ -59,7 +59,7 @@ void HttpPendingRequest::Release()
     HttpPendingRequest::DeleteThreadLocal_HttpPendingRequest(this);
 }
 
-bool HttpPendingRequest::Complete(Int32 errCode, const HttpResponse *response)
+bool HttpPendingRequest::Complete(Int32 errCode, HttpResponse *response)
 {
     if(_completed)
         return false;
@@ -67,7 +67,7 @@ bool HttpPendingRequest::Complete(Int32 errCode, const HttpResponse *response)
     _result._errCode = errCode;
     _result._hasResponse = response != NULL;
     if(response)
-        _result._response = *response;
+        _result._response.TakeFrom(*response);
     _completed = true;
     if(_resultLocker)
         _resultLocker->Sinal();

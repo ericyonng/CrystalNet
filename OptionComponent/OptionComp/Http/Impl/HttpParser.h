@@ -88,12 +88,17 @@ private:
     Int32 _Complete(HttpMessage *&message);
     Int32 _Fail(Int32 errCode);
     void _ResetMessage();
+    UInt64 _Remaining() const { return _buffer.size() - _readPos; }
+    const Byte8 *_ReadBegin() const { return _buffer.data() + _readPos; }
+    // 推进读偏移; 超过阈值/过半时一次性压缩, 避免每步 front-erase 退化 O(n^2)
+    void _Consume(UInt64 len);
 
 private:
     Int32 _mode;
     UInt64 _maxHeaderBytes;
     UInt64 _maxBodyBytes;
     LibString _buffer;
+    UInt64 _readPos = 0;
     HttpMessage *_current;
     Stage _stage;
     Int32 _errCode;

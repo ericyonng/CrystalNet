@@ -79,7 +79,7 @@ auto res = co_await client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost
 
 ### 2.3 重定向、gzip、multipart 与 TLS 上下文
 
-- **重定向**：自动跟随 301/302/303/307/308，最多 5 次（**默认拦截 https→http 降级**，`SetAllowHttpsToHttpDowngrade(true)` 放行）；303 改 GET（HEAD 保持），301/302 的非 GET/HEAD 改 GET，307/308 保留方法与 body；`Location` 支持绝对 URL、`/path`、相对路径；**复制非逐跳请求头**（跨源不携带 `Authorization`/`Cookie`，同源 = scheme+host+port 全等）；**307/308 保留自动构造的 form/multipart body**（重试同样保留）。池内会话失效（服务端刚好关闭）时自动换新连接重试一次。
+- **重定向**：自动跟随 301/302/303/307/308，最多 5 次（**默认拦截 https→http 降级**，`SetAllowHttpsToHttpDowngrade(true)` 放行）；303 改 GET（HEAD 保持），301/302 的非 GET/HEAD 改 GET，307/308 保留方法与 body；`Location` 支持绝对 URL、`/path`、相对路径、协议相对 `//host/path`（按当前 scheme 补全）、query-only `?k=v`（保留当前路径）并会剥离 `#fragment`；form 重定向/重试会保留 `Content-Type`；**复制非逐跳请求头**（跨源不携带 `Authorization`/`Cookie`，同源 = scheme+host+port 全等）；**307/308 保留自动构造的 form/multipart body**（重试同样保留）。池内会话失效（服务端刚好关闭）时自动换新连接重试一次。
 - **gzip**：请求默认带 `Accept-Encoding: gzip`；响应 `Content-Encoding: gzip` 自动解压。公共实现 `Impl/HttpGzip.h`（`3rd/miniz`）：支持**多 member 拼接**、逐成员校验 **CRC32/ISIZE**、容忍 0 填充、解压超限中止（防 zip bomb）。不支持 `br`（无依赖）。
 - **multipart/form-data**：`HttpRequest::AddFormFile(field, fileName, contentType, data)` 构造上传体（首次调用生成 boundary 并设置 `Content-Type`）；普通字段仍可用 `AddParam`（会一起进 multipart）。服务端解析 multipart 未提供。
 - **TLS 上下文按需创建**：base URL 为 `http://` 时，请求 `https://` URL（或跟随 http→https 重定向）会在 owner poller 上按需创建客户端 TLS 上下文并下发到 bridge。
@@ -191,10 +191,10 @@ void MyHost::OnRegisterComps()
 ## 6. 当前边界
 
 - 客户端内置 keep-alive 连接池（按 `scheme://host:port`，默认空闲 55s、单主机 8 个），支持串行复用；**不支持 HTTP pipelining**（同一连接同时只能有一个在途请求）。
-- gzip 由 `HttpGzip` 统一实现：多 member/CRC/ISIZE 已校验，客户端与服务端解压都有 `maxBodyBytes` 上限；`br` 不支持；成员间非 0 尾部垃圾会被判为坏包。
+- gzip 由 `HttpGzip` 统一实现：多 member/CRC/ISIZE 已校验，客户端与服务端解压都有 `maxBodyBytes` 上限；空 body 视为空；`br` 不支持；成员间非 0 尾部垃圾会被判为坏包。
 - 不支持即发即弃：`Request`/`AddListen` 必须 `co_await`（惰性协程，丢弃返回值不会执行）。
 - 不支持 HTTP/2、HTTP/3、WebSocket、代理、mTLS、`br` 压缩。
-- multipart：客户端 `AddFormFile` 构造，服务端 `HttpRequest::ParseMultipart` 解析（字段/附件，均整包进内存）；`Content-Disposition` 参数按 `;` 分段精确匹配（`name`/`filename`/`filename*`，`filename*` 走 RFC5987 百分号解码）。
+- multipart：客户端 `AddFormFile` 构造，服务端 `HttpRequest::ParseMultipart` 解析（字段/附件，均整包进内存）；`Content-Disposition` 参数按 `;` 分段（**引号内的 `;` 不切分**）精确匹配（`name`/`filename`/`filename*`，`filename*` 走 RFC5987 百分号解码）。
 - 解析失败按错误码回响应：`400 Bad Request`（格式错误/不支持的方法）、`413 Payload Too Large`（body 超限）、`431 Request Header Fields Too Large`（header 超限）；依赖"先发后关"的 I/O 投递顺序（已有裸 socket/裸 TLS 回归），**没有显式 flush 保证**。
 - 路径规范化会拒绝 `%00` 与控制字符（`<0x20`/`0x7f`），避免日志截断与比较异常。
 - 支持接收 chunked；发送既支持整包 `SetChunked(true)`，也支持流式 `SetBodyStream`（无背压）；客户端接收仍是整包缓冲。
@@ -275,7 +275,7 @@ testsuit_debug.exe --http-only
 - 通过标准：`========== OptionComp/Http test end, fail:0 ==========`；单条失败打印 `[FAIL] 用例名`。
 - 用例代码：`testsuit/testsuit/testinst/TestHttp.cpp`（`RunNetworkTests` 串行编排，`CheckTrue` 断言）。
 
-### 8.2 用例与特性对照（共 118 条断言，全绿）
+### 8.2 用例与特性对照（共 124 条断言，全绿）
 
 | 分组 | 代表用例 |
 |---|---|
@@ -288,7 +288,7 @@ testsuit_debug.exe --http-only
 | 客户端能力 | `client follows 302 redirect`、`client gunzip response body`、`client receives chunked stream response`、`client builds multipart form data`、`server inflates gzip request body` |
 | 并发/压力 | `concurrent short-connection requests`、`client create/destroy stress keeps requests working` |
 | 容量/超时策略 | `prefix route matches longest prefix`、`307 redirect keeps post body`、`server idle timeout closes keep-alive session`、`max session count rejects extra session`、`handler timeout returns 504` |
-| 重定向 body/解析边界 | `307 redirect keeps form post body`、`307 redirect keeps multipart body`、`pool retry keeps form post body`、`parser rejects percent-encoded nul path`、`multipart parses name/filename order and filename star`、`oversized header gets 431` |
+| 重定向 body/解析边界 | `307 redirect keeps form post body`、`307 redirect keeps multipart body`、`pool retry keeps form post body`、`parser rejects percent-encoded nul path`、`multipart parses name/filename order and filename star`、`oversized header gets 431`、`307 redirect keeps form content type`、`scheme relative redirect resolved as absolute`、`empty gzip body treated as empty`、`multipart quoted semicolon in name`、`redirect strips fragment`、`redirect query only keeps path`、`partial response and rst reports error promptly` |
 | 裸 socket/协议边界 | `parser options asterisk form`（`OPTIONS *`→`/*`）、`parser http1.0 keep-alive semantics`、`parser thousand small headers`、`connect method rejected with 400`、`trace method rejected with 400`、`oversized header gets 400` |
 | 容量/证书/版本 | `large streaming response delivered`（4MB/64 块）、`128 concurrent requests succeed`（两波 64）、`partial response and rst reports error`、`expired certificate rejected`、`tls negotiated version observable:0x304` |
 | 压力/边界 | `303 redirect keeps head method`、`redirect stops after 5 follows`、`options on existing path returns 405 with allow`、`pool max idle 0 closes session after response`、`concurrent requests on same client`、`oversized response rejected err:6301`、`dns failure reports error`、`tls handshake against plain http fails` |
@@ -385,10 +385,10 @@ res->SetBodyStream(producer);   // IDelegate<Int32, LibString&>, 空块结束（
 
 | 优先级 | 项 | 现状/说明 |
 |---|---|---|
-| P0 | 解析器去 front-erase | `HttpParser` 每个 token `_buffer.erase(0,n)`，chunked/流水线大 body 易退化 O(n²)；改"读偏移 + 阈值压缩" |
-| P0 | 接收侧响应移动 | `HttpPendingRequest::Complete` 复制整份响应到 `HttpResult`；改为所有权转移（`std::move`/内部重载） |
-| P1 | 发送分两次写 | `Serialize()` 拼 head+body，`Encode` 再整包写；改为 head 与 body 分别写，减少一次 body 拷贝 |
-| P1 | 读超时续期节流 | 每收到一块数据都 `_readTimer->Schedule`；改为剩余不足阈值才续期或周期扫描 deadline |
+| ✅ | 解析器去 front-erase（已完成） | `HttpParser` 改为 `_readPos` 读偏移 + 阈值压缩（≥64KB 或过半才 erase），消除 chunked/流水线的 O(n²) |
+| ✅ | 接收侧响应移动（已完成） | `HttpResponse::TakeFrom` 接管字段，`Complete` 不再整包拷贝 body |
+| ✅ | 发送分两次写（已完成） | `HttpResponse::SerializeHead()` + 重写 `Encode`：head 与 body 分两次写，非 chunked 不再拼整包 |
+| ✅ | 读超时续期节流（已完成） | 仅档位变化/首次/距上次续期 ≥timeout/4（≥10ms）时重排定时器 |
 | P2 | 服务端 pause/resume 按需 | 每请求 2 次 `_PostToIo`（超时全关时可跳过；同 poller 可直接调用） |
 | P2 | 减少每请求字符串构造 | 路由 key `AppendFormat`、池 key、`GetHeader` 的 `StripCrlf+tolower` |
 

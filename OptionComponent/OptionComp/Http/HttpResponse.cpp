@@ -44,6 +44,30 @@ void HttpResponse::SetStatusCode(Int32 statusCode)
     _reason = HttpStatusCode::Reason(statusCode);
 }
 
+void HttpResponse::TakeFrom(HttpResponse &other)
+{
+    if(this == &other)
+        return;
+
+    _version = std::move(other._version);
+    _headers = std::move(other._headers);
+    _body = std::move(other._body);
+    _chunked = other._chunked;
+    other._chunked = false;
+
+    _statusCode = other._statusCode;
+    _reason = std::move(other._reason);
+    _suppressBody = other._suppressBody;
+
+    if(_bodyStream)
+    {
+        _bodyStream->Release();
+        _bodyStream = NULL;
+    }
+    _bodyStream = other._bodyStream;
+    other._bodyStream = NULL;
+}
+
 HttpResponse::~HttpResponse()
 {
     if(_bodyStream)
@@ -77,6 +101,54 @@ void HttpResponse::SetReason(const LibString &reason) { _reason = _StripCrlf(rea
 const LibString &HttpResponse::GetReason() const { return _reason; }
 void HttpResponse::SetSuppressBody(bool suppress) { _suppressBody = suppress; }
 bool HttpResponse::IsSuppressBody() const { return _suppressBody; }
+
+LibString HttpResponse::SerializeHead() const
+{
+    const bool statusAllowsBody = !((_statusCode >= 100 && _statusCode < 200) || _statusCode == HttpStatusCode::NoContent || _statusCode == HttpStatusCode::NotModified);
+    const bool bodyAllowed = statusAllowsBody && !_suppressBody;
+    LibString startLine;
+    startLine.AppendFormat("%s %d %s", _version.c_str(), _statusCode, _reason.c_str());
+    return _BuildHead(startLine, bodyAllowed, statusAllowsBody, false);
+}
+
+template<typename StreamType>
+bool HttpResponse::_EncodeTo(StreamType &stream) const
+{
+    const LibString head = SerializeHead();
+    if(!head.empty() && !stream.Write(head.data(), static_cast<Int64>(head.size())))
+        return false;
+
+    const bool statusAllowsBody = !((_statusCode >= 100 && _statusCode < 200) || _statusCode == HttpStatusCode::NoContent || _statusCode == HttpStatusCode::NotModified);
+    if(!statusAllowsBody || _suppressBody)
+        return true;
+
+    if(_chunked)
+    {
+        if(!_body.empty())
+        {
+            LibString framed;
+            framed.AppendFormat("%llx\r\n", static_cast<UInt64>(_body.size()));
+            framed.AppendData(_body).AppendData("\r\n");
+            if(!stream.Write(framed.data(), static_cast<Int64>(framed.size())))
+                return false;
+        }
+
+        static const Byte8 endChunk[] = "0\r\n\r\n";
+        return stream.Write(endChunk, sizeof(endChunk) - 1);
+    }
+
+    return _body.empty() || stream.Write(_body.data(), static_cast<Int64>(_body.size()));
+}
+
+bool HttpResponse::Encode(LibStream<_Build::MT> &stream) const
+{
+    return _EncodeTo(stream);
+}
+
+bool HttpResponse::Encode(LibStream<_Build::TL> &stream) const
+{
+    return _EncodeTo(stream);
+}
 
 LibString HttpResponse::Serialize() const
 {

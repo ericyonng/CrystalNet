@@ -72,7 +72,7 @@ public:
 
 protected:
     // emitContentLength: 该状态允许携带 Content-Length(HEAD 为 true, 204/304 为 false)
-    LibString _BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength = true) const;
+    LibString _BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength = true, bool includeBody = true) const;
     static LibString _NormalizeHeaderName(const LibString &name);
     // 剥离 CR/LF, 防止 header 名/值/状态短语造成报文拆分注入
     static LibString _StripCrlf(const LibString &value);

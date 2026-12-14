@@ -44,6 +44,9 @@ public:
     HttpResponse();
     ~HttpResponse() override;
 
+    // 接管另一个响应的内容(移动字段, 源对象清空), 避免整包拷贝
+    void TakeFrom(HttpResponse &other);
+
     virtual void Release() override;
 
     void SetStatusCode(Int32 statusCode);
@@ -53,6 +56,10 @@ public:
     void SetSuppressBody(bool suppress);
     bool IsSuppressBody() const;
     LibString Serialize() const override;
+    // 只序列化 head(含 Content-Length/Transfer-Encoding), body 由调用方分两次写
+    LibString SerializeHead() const;
+    bool Encode(LibStream<_Build::MT> &stream) const override;
+    bool Encode(LibStream<_Build::TL> &stream) const override;
 
     // 流式响应体: producer 每次产出一块(空块表示结束), 由 SendHttpMsg 按 chunked 分块发送
     using BodyStream = IDelegate<Int32, LibString &>;
@@ -64,6 +71,9 @@ private:
     LibString _reason;
     bool _suppressBody;
     BodyStream *_bodyStream = NULL;
+
+    template<typename StreamType>
+    bool _EncodeTo(StreamType &stream) const;
 };
 
 KERNEL_END

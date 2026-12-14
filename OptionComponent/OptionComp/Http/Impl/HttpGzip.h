@@ -76,6 +76,10 @@ public:
     // 解压: 支持多 member 拼接、校验每成员 CRC32/ISIZE、容忍成员间 0 填充; 输出超 maxOutBytes 返回 TooLarge
     static Result Decompress(const LibString &in, LibString &out, UInt64 maxOutBytes)
     {
+        // 空 body(如 204/304 或服务端 gzip 了空内容)按空处理
+        if(in.empty())
+            return Ok;
+
         const UInt64 len = in.size();
         UInt64 pos = 0;
         bool anyMember = false;

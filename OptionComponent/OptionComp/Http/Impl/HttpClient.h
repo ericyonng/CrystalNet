@@ -83,7 +83,7 @@ public:
     Int32 Init() override;
 
 private:
-    void _CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, const HttpResponse *response = NULL);
+    void _CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, HttpResponse *response = NULL);
     void _OnSessionDestroyEv(LibEvent *ev);
     void _OnResponse(UInt64 sessionId, HttpResponse *response);
     void _OnTlsResult(UInt64 sessionId, Int32 errCode);

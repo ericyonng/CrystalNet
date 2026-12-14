@@ -111,6 +111,16 @@ Int32 HttpParser::Append(const Byte8 *data, UInt64 len)
     return Status::Success;
 }
 
+void HttpParser::_Consume(UInt64 len)
+{
+    _readPos = std::min<UInt64>(_buffer.size(), _readPos + len);
+    if((_readPos >= 64 * 1024) || ((_readPos > 0) && ((_readPos * 2) >= _buffer.size())))
+    {
+        _buffer.erase(0, _readPos);
+        _readPos = 0;
+    }
+}
+
 Int32 HttpParser::ParseNext(HttpMessage *&message)
 {
     message = NULL;
@@ -175,12 +185,13 @@ Int32 HttpParser::ParseNext(HttpMessage *&message)
         }
         case EofBody:
         {
-            if(!_buffer.empty())
+            const UInt64 remaining = _Remaining();
+            if(remaining != 0)
             {
-                if((_current->GetBody().size() + _buffer.size()) > _maxBodyBytes)
+                if((_current->GetBody().size() + remaining) > _maxBodyBytes)
                     return _Fail(Status::Http_BodyTooLarge);
-                _current->AppendBody(_buffer.data(), _buffer.size());
-                _buffer.clear();
+                _current->AppendBody(_ReadBegin(), remaining);
+                _Consume(remaining);
             }
             return Status::Success;
         }
@@ -204,7 +215,7 @@ Int32 HttpParser::FinishEof(HttpMessage *&message)
             return err;
         return _Complete(message);
     }
-    if(_current || !_buffer.empty())
+    if(_current || (_Remaining() != 0))
         return Status::Http_SessionClosed;
     return Status::Success;
 }
@@ -229,7 +240,7 @@ bool HttpParser::IsEofBody() const
 
 bool HttpParser::HasPendingData() const
 {
-    return (_stage != Start) || (!_buffer.empty());
+    return (_stage != Start) || (_Remaining() != 0);
 }
 
 bool HttpParser::IsReceivingHeader() const
@@ -338,20 +349,20 @@ bool HttpParser::NormalizePath(std::string_view path, LibString &out)
 
 Int32 HttpParser::_ParseStart(HttpMessage *&message)
 {
-    const auto headerEnd = _buffer.find("\r\n\r\n");
+    const auto headerEnd = _buffer.find("\r\n\r\n", _readPos);
     if(headerEnd == LibString::npos)
     {
-        if(_buffer.size() > _maxHeaderBytes)
+        if(_Remaining() > _maxHeaderBytes)
             return _Fail(Status::Http_HeaderTooLarge);
-        const auto firstLineEnd = _buffer.find("\r\n");
-        if((firstLineEnd == LibString::npos) && (_buffer.size() > HttpDefaultLimit::MAX_START_LINE_BYTES))
+        const auto firstLineEnd = _buffer.find("\r\n", _readPos);
+        if((firstLineEnd == LibString::npos) && (_Remaining() > HttpDefaultLimit::MAX_START_LINE_BYTES))
             return _Fail(Status::Http_HeaderTooLarge);
         return Status::Success;
     }
-    if((headerEnd + 4) > _maxHeaderBytes)
+    if(((headerEnd + 4) - _readPos) > _maxHeaderBytes)
         return _Fail(Status::Http_HeaderTooLarge);
 
-    std::string_view block(_buffer.data(), headerEnd);
+    std::string_view block(_ReadBegin(), headerEnd - _readPos);
     const auto firstEnd = block.find("\r\n");
     const std::string_view firstLine = firstEnd == std::string_view::npos ? block : block.substr(0, firstEnd);
     if(firstLine.empty() || (firstLine.size() > HttpDefaultLimit::MAX_START_LINE_BYTES))
@@ -441,7 +452,7 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         headers.remove_prefix(lineEnd + 2);
     }
 
-    _buffer.erase(0, headerEnd + 4);
+    _Consume(headerEnd + 4 - _readPos);
 
     // HTTP/1.1 请求必须带 Host
     if((_mode == HttpStackMode::Server) && (_current->GetVersion() == "HTTP/1.1") && !_current->GetHeader("host"))
@@ -511,11 +522,12 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
 
 Int32 HttpParser::_ParseFixedBody(HttpMessage *&message)
 {
-    if(!_buffer.empty())
+    const UInt64 remaining = _Remaining();
+    if(remaining != 0)
     {
-        const UInt64 take = std::min<UInt64>(_bodyRemaining, _buffer.size());
-        _current->AppendBody(_buffer.data(), take);
-        _buffer.erase(0, take);
+        const UInt64 take = std::min<UInt64>(_bodyRemaining, remaining);
+        _current->AppendBody(_ReadBegin(), take);
+        _Consume(take);
         _bodyRemaining -= take;
     }
     if(_bodyRemaining == 0)
@@ -525,14 +537,14 @@ Int32 HttpParser::_ParseFixedBody(HttpMessage *&message)
 
 Int32 HttpParser::_ParseChunkSize()
 {
-    const auto lineEnd = _buffer.find("\r\n");
+    const auto lineEnd = _buffer.find("\r\n", _readPos);
     if(lineEnd == LibString::npos)
     {
-        if(_buffer.size() > HttpDefaultLimit::MAX_CHUNKED_LINE_BYTES)
+        if(_Remaining() > HttpDefaultLimit::MAX_CHUNKED_LINE_BYTES)
             return _Fail(Status::Http_BadMessage);
         return Status::Success;
     }
-    std::string_view line(_buffer.data(), lineEnd);
+    std::string_view line(_ReadBegin(), lineEnd - _readPos);
     const auto extension = line.find(';');
     if(extension != std::string_view::npos)
         line = line.substr(0, extension);
@@ -543,7 +555,7 @@ Int32 HttpParser::_ParseChunkSize()
     const UInt64 bodySize = static_cast<UInt64>(_current->GetBody().size());
     if((chunkSize > _maxBodyBytes) || (bodySize > (_maxBodyBytes - chunkSize)))
         return _Fail(Status::Http_BodyTooLarge);
-    _buffer.erase(0, lineEnd + 2);
+    _Consume(lineEnd + 2 - _readPos);
     _chunkRemaining = chunkSize;
     _stage = chunkSize == 0 ? ChunkTrailer : ChunkData;
     return Status::Success;
@@ -551,11 +563,12 @@ Int32 HttpParser::_ParseChunkSize()
 
 Int32 HttpParser::_ParseChunkData()
 {
-    if(!_buffer.empty())
+    const UInt64 remaining = _Remaining();
+    if(remaining != 0)
     {
-        const UInt64 take = std::min<UInt64>(_chunkRemaining, _buffer.size());
-        _current->AppendBody(_buffer.data(), take);
-        _buffer.erase(0, take);
+        const UInt64 take = std::min<UInt64>(_chunkRemaining, remaining);
+        _current->AppendBody(_ReadBegin(), take);
+        _Consume(take);
         _chunkRemaining -= take;
     }
     if(_chunkRemaining == 0)
@@ -565,11 +578,11 @@ Int32 HttpParser::_ParseChunkData()
 
 Int32 HttpParser::_ParseChunkDataEnd()
 {
-    if(_buffer.size() < 2)
+    if(_Remaining() < 2)
         return Status::Success;
-    if((_buffer[0] != '\r') || (_buffer[1] != '\n'))
+    if((_ReadBegin()[0] != '\r') || (_ReadBegin()[1] != '\n'))
         return _Fail(Status::Http_BadMessage);
-    _buffer.erase(0, 2);
+    _Consume(2);
     _stage = ChunkSize;
     return Status::Success;
 }
@@ -578,25 +591,25 @@ Int32 HttpParser::_ParseChunkTrailer(HttpMessage *&message)
 {
     for(;;)
     {
-        const auto lineEnd = _buffer.find("\r\n");
+        const auto lineEnd = _buffer.find("\r\n", _readPos);
         if(lineEnd == LibString::npos)
         {
-            if((_trailerBytes + _buffer.size()) > _maxHeaderBytes)
+            if((_trailerBytes + _Remaining()) > _maxHeaderBytes)
                 return _Fail(Status::Http_HeaderTooLarge);
             return Status::Success;
         }
-        _trailerBytes += lineEnd + 2;
+        _trailerBytes += (lineEnd + 2 - _readPos);
         if(_trailerBytes > _maxHeaderBytes)
             return _Fail(Status::Http_HeaderTooLarge);
-        if(lineEnd == 0)
+        if(lineEnd == _readPos)
         {
-            _buffer.erase(0, 2);
+            _Consume(2);
             return _Complete(message);
         }
-        const std::string_view line(_buffer.data(), lineEnd);
+        const std::string_view line(_ReadBegin(), lineEnd - _readPos);
         if(line.find(':') == std::string_view::npos)
             return _Fail(Status::Http_BadMessage);
-        _buffer.erase(0, lineEnd + 2);
+        _Consume(lineEnd + 2 - _readPos);
     }
 }
 
@@ -625,6 +638,7 @@ void HttpParser::_ResetMessage()
         _current->Release();
     _current = NULL;
     _buffer.clear();
+    _readPos = 0;
     _stage = Start;
 }
 

@@ -48,7 +48,8 @@ public:
     ~HttpPendingRequest();
 
     void Release();
-    bool Complete(Int32 errCode, const HttpResponse *response = NULL);
+    // response 非空时接管其内容(移动), 调用方随后可安全 Release 空壳
+    bool Complete(Int32 errCode, HttpResponse *response = NULL);
     bool IsCompleted() const;
 
 public:

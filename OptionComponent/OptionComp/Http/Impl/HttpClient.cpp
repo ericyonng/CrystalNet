@@ -233,6 +233,10 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
             curBody = req->BuildFormBody();
         }
 
+        // 有效 body 非空但缺 Content-Type(form 由 Serialize 的副本补, 重定向/重试拿不到): 补到原请求上
+        if(!curBody.empty() && (req->GetHeader("content-type") == NULL))
+            req->SetHeader("Content-Type", "application/x-www-form-urlencoded");
+
         HttpUrl url;
         const Int32 resolveErr = _ResolveRequestUrl(req.AsSelf(), url);
         if(resolveErr != Status::Success)
@@ -308,6 +312,11 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
                     location = *loc;
             }
 
+            // 剥掉 fragment(#...) 后再处理
+            const auto fragmentPos = location.find('#');
+            if(fragmentPos != LibString::npos)
+                location = location.substr(0, fragmentPos);
+
             if(!location.empty())
             {
                 // 默认拦截 https -> http 降级重定向
@@ -335,7 +344,19 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
                 const bool sameHost = IsSameOriginLocation(location, url._host, url._isTls, url._port);
 
                 LibString nextPath = location;
-                if((location.find("://") == LibString::npos) && (location[0] != '/'))
+                const bool schemeRelative = (location.size() >= 2) && (location[0] == '/') && (location[1] == '/');
+                const bool queryOnly = (location[0] == '?');
+                if(queryOnly)
+                {
+                    // ?query: 保留当前路径, 只替换 query
+                    nextPath = curPath + location;
+                }
+                else if(schemeRelative)
+                {
+                    // //host/path: 用当前 scheme 补全成绝对 URL
+                    nextPath = LibString(url._isTls ? "https:" : "http:").AppendData(location);
+                }
+                else if((location.find("://") == LibString::npos) && (location[0] != '/'))
                 {
                     const auto slashPos = curPath.rfind('/');
                     nextPath = (slashPos == LibString::npos) ? (LibString("/") + location)
@@ -456,11 +477,16 @@ namespace
     // 同源 = scheme + host + port 全部相同; 相对 URL 视为同源
     bool IsSameOriginLocation(const LibString &location, const LibString &curHost, bool curIsTls, UInt16 curPort)
     {
+        const LibString curScheme = curIsTls ? "https" : "http";
+        LibString normalized = location;
+        // 协议相对 //host/path: 按当前 scheme 补全后再比较
+        if((normalized.size() >= 2) && (normalized[0] == '/') && (normalized[1] == '/'))
+            normalized = LibString(curScheme).AppendData(":").AppendData(location);
+
         UrlOrigin origin;
-        if(!ParseUrlOrigin(location, origin))
+        if(!ParseUrlOrigin(normalized, origin))
             return true;
 
-        const LibString curScheme = curIsTls ? "https" : "http";
         return (origin._scheme == curScheme) && (origin._host == curHost.tolower()) && (origin._port == curPort);
     }
 
@@ -659,7 +685,7 @@ void HttpClient::_CloseAllIdleSessions()
     _idleSessions.clear();
 }
 
-void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, const HttpResponse *response)
+void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, HttpResponse *response)
 {
     if(!pending->Complete(errCode, response))
     {
@@ -818,19 +844,20 @@ Int32 HttpClient::Init()
 void HttpClient::_OnSessionDestroyEv(LibEvent *ev)
 {
     auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
+    auto closeReason = ev->GetParam(EventParams::SESSION_CLOSE_REASON).AsInt32();
     _RemoveIdleSession(sessionId);
 
     auto iter = _sessionRefPending.find(sessionId);
     if(iter == _sessionRefPending.end())
         return;
-    
+
+    // 会话被销毁时一并完成 pending: 已发出的请求不应让调用方等满总超时
     auto pending = iter->second;
-    if(!pending->_requestSent)
-    {
-        _sessionRefPending.erase(iter);
-        pending->_sessionId = 0;
-        _CompleteRequest(pending, Status::Http_SessionClosed);
-    }
+    _sessionRefPending.erase(iter);
+    pending->_sessionId = 0;
+
+    const Int32 errCode = (closeReason != Status::Success) ? closeReason : Status::Http_SessionClosed;
+    _CompleteRequest(pending, errCode);
 }
 
 void HttpClient::_OnResponse(UInt64 sessionId, HttpResponse *response)

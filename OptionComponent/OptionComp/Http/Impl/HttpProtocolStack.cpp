@@ -31,6 +31,7 @@
 #include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
 #include <kernel/comp/NetEngine/LibSocket.h>
 #include <kernel/comp/LibStream.h>
+#include <kernel/comp/LibTime.h>
 #include <kernel/common/macro.h>
 #include <kernel/comp/Log/log.h>
 #include <openssl/err.h>
@@ -426,12 +427,30 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
     // header 阶段给较短的空闲时间, body 阶段放宽(大文件慢速上传反复重新计时)
     if(state._readTimer)
     {
-        state._readTimer->Cancel();
         if(state._parser->HasPendingData())
         {
             const Int64 timeoutMs = state._parser->IsReceivingHeader() ? state._readHeaderTimeoutMs : state._readBodyTimeoutMs;
             if(timeoutMs > 0)
-                state._readTimer->Schedule(TimeSlice::FromMilliSeconds(timeoutMs));
+            {
+                // 续期节流: 同档位下最多每 timeoutMs/4(且 >=10ms) 重排一次, 避免每包都 Cancel+Schedule
+                const Int64 now = LibTime::NowMilliTimestamp();
+                const Int64 minInterval = std::max<Int64>(10, timeoutMs / 4);
+                if((timeoutMs != state._lastReadTimerTimeoutMs)
+                    || (state._lastReadTimerArmMs == 0)
+                    || ((now - state._lastReadTimerArmMs) >= minInterval))
+                {
+                    state._readTimer->Cancel();
+                    state._readTimer->Schedule(TimeSlice::FromMilliSeconds(timeoutMs));
+                    state._lastReadTimerArmMs = now;
+                    state._lastReadTimerTimeoutMs = timeoutMs;
+                }
+            }
+        }
+        else
+        {
+            state._readTimer->Cancel();
+            state._lastReadTimerArmMs = 0;
+            state._lastReadTimerTimeoutMs = -1;
         }
     }
 

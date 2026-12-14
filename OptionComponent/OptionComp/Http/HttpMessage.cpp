@@ -141,7 +141,7 @@ bool HttpMessage::IsKeepAlive() const
     return _version == "HTTP/1.1";
 }
 
-LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength) const
+LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength, bool includeBody) const
 {
     LibString out(startLine);
     out.AppendData("\r\n");
@@ -204,7 +204,7 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, 
     }
     out.AppendData("\r\n");
 
-    if(!bodyAllowed)
+    if(!bodyAllowed || !includeBody)
         return out;
 
     if(bodyAllowedChunked)

@@ -29,6 +29,7 @@
 #include <pch.h>
 #include "TestHttp.h"
 #include <OptionComp/Http/Http.h>
+#include <kernel/comp/LibTime.h>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 #include <OptionComp/Http/Impl/HttpParser.h>
 #include <kernel/comp/Coroutines/Runner.h>
@@ -686,6 +687,49 @@ namespace
             server->SetIdleTimeout(75000);
         }
         {
+            // 307 重定向后自动补 form Content-Type
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/redir307-form-ct");
+            req->AddParam("a", "b");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success
+                && (res.GetBody().find("application/x-www-form-urlencoded") != KERNEL_NS::LibString::npos)
+                , "307 redirect keeps form content type");
+        }
+        {
+            // 协议相对 Location(//host/path) 应作为跨源绝对地址解析
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-scheme-relative"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello"
+                , "scheme relative redirect resolved as absolute");
+        }
+        {
+            // Location 中的 #fragment 应剥离
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-fragment"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "redirect strips fragment");
+        }
+        {
+            // query-only Location(?page=2) 保留当前路径, 替换 query
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-query-only"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "page2", "redirect query only keeps path");
+        }
+        {
+            // 空 gzip body 按空处理
+            KERNEL_NS::LibString emptyInflated;
+            CheckTrue(KERNEL_NS::HttpGzip::Decompress("", emptyInflated, 1024) == KERNEL_NS::HttpGzip::Ok
+                && emptyInflated.empty(), "empty gzip body treated as empty");
+        }
+        {
+            // 引号内的分号不应截断 multipart 参数
+            auto *mpReq = KERNEL_NS::HttpRequest::NewThreadLocal_HttpRequest(KERNEL_NS::HttpMethodType::Post, "/");
+            mpReq->SetHeader("Content-Type", "multipart/form-data; boundary=B");
+            mpReq->SetBody("--B\r\nContent-Disposition: form-data; name=\"a;b\"\r\n\r\nv\r\n--B--\r\n");
+
+            std::vector<KERNEL_NS::HttpRequest::FormPart> quotedParts;
+            const bool quotedOk = mpReq->ParseMultipart(quotedParts);
+            CheckTrue(quotedOk && (quotedParts.size() == 1) && (quotedParts[0]._name == "a;b")
+                , "multipart quoted semicolon in name");
+            mpReq->Release();
+        }
+        {
             // 服务端 keep-alive 空闲回收(100ms): 客户端池里的会话应被服务端关掉
             server->SetIdleTimeout(100);
             {
@@ -962,6 +1006,51 @@ namespace
             server->Route(KERNEL_NS::HttpMethodType::Get, "/method-header", methodHeader);
             server->Route(KERNEL_NS::HttpMethodType::Head, "/method-header", methodHeader);
         }
+
+        {
+            auto echoContentType = [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+            {
+                if(auto *contentType = req->GetHeader("content-type"))
+                    res->SetBody(*contentType);
+                co_return;
+            };
+            server->Route(KERNEL_NS::HttpMethodType::Get, "/echo-content-type", echoContentType);
+            server->Route(KERNEL_NS::HttpMethodType::Post, "/echo-content-type", echoContentType);
+        }
+
+        server->Post("/redir307-form-ct", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(307);
+            res->SetHeader("Location", "/echo-content-type");
+            co_return;
+        });
+
+        server->Get("/redir-fragment", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(302);
+            res->SetHeader("Location", "/hello#section");
+            co_return;
+        });
+
+        server->Get("/redir-query-only", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            if(req->GetQuery() == "page=2")
+            {
+                res->SetBody("page2");
+                co_return;
+            }
+
+            res->SetStatusCode(302);
+            res->SetHeader("Location", "?page=2");
+            co_return;
+        });
+
+        server->Get("/redir-scheme-relative", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(302);
+            res->SetHeader("Location", "//127.0.0.1:18080/hello");
+            co_return;
+        });
 
         server->Post("/redir307-form", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
         {
@@ -1451,8 +1540,11 @@ namespace
             rstClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
             rstClient->SetKeepAlivePool(false);
             rstClient->Init();
+            const Int64 rstStarted = KERNEL_NS::LibTime::NowMilliTimestamp();
             auto res = co_await rstClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
-            CheckTrue(res._errCode != Status::Success, "partial response and rst reports error");
+            const Int64 rstElapsedMs = KERNEL_NS::LibTime::NowMilliTimestamp() - rstStarted;
+            CheckTrue((res._errCode != Status::Success) && (rstElapsedMs < 1500)
+                , "partial response and rst reports error promptly");
         }
         {
             // 过期证书: 第二个 https server(18085), 客户端校验证书应失败
