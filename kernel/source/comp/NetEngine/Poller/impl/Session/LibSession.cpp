@@ -69,6 +69,7 @@ KERNEL_BEGIN
 ,_alreadySendBytes(0)
 ,_sendingBytes(0)
 ,_sendingTimeout(0)
+,_extensionCompObject(NULL)
 {
 
 }
@@ -85,12 +86,6 @@ Int32 LibSession::Init()
         g_Log->NetWarn(LOGFMT_OBJ_TAG("inited before session info:%s."), ToString().c_str());
         return Status::Repeat;
     }
-
-    if (!_protocolStack)
-    {
-        CLOG_ERROR("have no protocol stack please check session:%s.", ToString().c_str());
-        return Status::SockError_CreateSessionFail;
-    }
     
     _sendPacketList = LibList<LibPacket *>::New_LibList();
     _lastSendLeft = NULL;
@@ -99,19 +94,12 @@ Int32 LibSession::Init()
     _recvLastCpuTime.Update();
     _currentTokenNumber = _option._sessionRecvPacketSpeedLimit;
     
-    auto st = _protocolStack->InitSession(this);
-    if (st != Status::Success)
+    if (_protocolStack)
     {
-        CLOG_ERROR("InitSession fail st:%d, session:%s", st, ToString().c_str());
-        return st;
-    }
-    
-    if (_extensionCompObject)
-    {
-        st = _extensionCompObject->Init();
+        auto st = _protocolStack->InitSession(this);
         if (st != Status::Success)
         {
-            CLOG_ERROR("session extension init fail st:%d, session:%s, extension:%s", st, ToString().c_str(), _extensionCompObject->ToString().c_str());
+            CLOG_ERROR("InitSession fail st:%d, session:%s", st, ToString().c_str());
             return st;
         }
     }

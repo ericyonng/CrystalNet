@@ -36,6 +36,7 @@
 #include <kernel/comp/Poller/Poller.h>
 #include <kernel/comp/Log/log.h>
 #include <kernel/comp/Utils/RttiUtil.h>
+#include <kernel/comp/Utils/ContainerUtil.h>
 #include <algorithm>
 
 #include "service/common/EventParams.h"
@@ -106,6 +107,8 @@ Int32 HttpSessionBridge::_OnInit()
     _protocolStack = new HttpProtocolStack(_mode);
     _protocolStack->SetTlsContext(_tlsContext);
     _protocolStack->SetMaxBodyBytes(_maxBodyBytes);
+    _protocolStack->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
+    _protocolStack->SetPollerMgr(_pollerMgr);
 
     _protocolStack->Init();
     auto rawSend = [this](UInt64 pollerId, UInt64 sessionId, LibPacket *packet)
@@ -136,8 +139,8 @@ Int32 HttpSessionBridge::_OnInit()
     _protocolStack->SetCloseHandler(KERNEL_CREATE_CLOSURE_DELEGATE(closeHandler, void, UInt64, Int32));
 
     auto eventMgr = _bridgePoller->GetEventManager();
-    eventMgr->AddListener(EventEnums::SESSION_CREATED, this, &HttpSessionBridge::_OnSessionCreatedEv);
-    eventMgr->AddListener(EventEnums::SESSION_WILL_DESTROY, this, &HttpSessionBridge::_OnSessionDestroyEv);
+    _sessionCreatedListenerStub = eventMgr->AddListener(EventEnums::SESSION_CREATED, this, &HttpSessionBridge::_OnSessionCreatedEv);
+    _sessionWillDestroyListenerStub = eventMgr->AddListener(EventEnums::SESSION_WILL_DESTROY, this, &HttpSessionBridge::_OnSessionDestroyEv);
     return Status::Success;
 }
 
@@ -148,8 +151,26 @@ void HttpSessionBridge::_OnWillClose()
 
 void HttpSessionBridge::_Clear()
 {
+    // 先摘事件监听: bridge 释放后事件管理器仍会把会话事件派发过来
+    if(_bridgePoller && (_sessionCreatedListenerStub || _sessionWillDestroyListenerStub))
+    {
+        auto *eventMgr = _bridgePoller->GetEventManager();
+        if(_sessionCreatedListenerStub)
+        {
+            eventMgr->RemoveListener(_sessionCreatedListenerStub);
+            _sessionCreatedListenerStub = 0;
+        }
+        if(_sessionWillDestroyListenerStub)
+        {
+            eventMgr->RemoveListener(_sessionWillDestroyListenerStub);
+            _sessionWillDestroyListenerStub = 0;
+        }
+    }
+
     CloseProtocolStack();
     ClearHandlers();
+    
+    ContainerUtil::DelContainer2(_sessions);
 }
 
 
@@ -174,6 +195,14 @@ void HttpSessionBridge::SetMaxBodyBytes(UInt64 maxBodyBytes)
         _protocolStack->SetMaxBodyBytes(maxBodyBytes);
 }
 
+void HttpSessionBridge::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
+{
+    _readHeaderTimeoutMs = headerTimeoutMs;
+    _readBodyTimeoutMs = bodyTimeoutMs;
+    if(_protocolStack)
+        _protocolStack->SetReadTimeout(headerTimeoutMs, bodyTimeoutMs);
+}
+
 const HttpSessionInfo *HttpSessionBridge::GetSessionInfo(UInt64 sessionId) const
 {
     auto iter = _sessions.find(sessionId);
@@ -186,12 +215,24 @@ HttpSessionInfo *HttpSessionBridge::GetSessionInfo(UInt64 sessionId)
     return iter == _sessions.end() ? NULL : iter->second;
 }
 
+UInt64 HttpSessionBridge::GetLiveSessionCount() const
+{
+    return static_cast<UInt64>(_sessions.size());
+}
+
 
 bool HttpSessionBridge::SendHttpMsg(UInt64 sessionId, HttpMessage *message)
 {
     if(!message)
     {
         CLOG_ERROR("send a null http message session id:%llu", sessionId);
+        return false;
+    }
+
+    if(UNLIKELY(!_tcpPollerMgr))
+    {
+        CLOG_ERROR("have no tcp poller mgr, session id:%llu, message:%p", sessionId, message);
+        message->Release();
         return false;
     }
     
@@ -226,11 +267,17 @@ bool HttpSessionBridge::StartTlsClient(UInt64 sessionId, const LibString &host)
         CLOG_WARN("StartTlsClient fail session id:%llu, host:%s", sessionId, host.c_str());
     }
 
-    return true;
+    return st == Status::Success;
 }
 
 void HttpSessionBridge::CloseSession(UInt64 sessionId, Int64 delayMs)
 {
+    if(UNLIKELY(!_tcpPollerMgr))
+    {
+        CLOG_ERROR("have no tcp poller mgr, session id:%llu", sessionId);
+        return;
+    }
+
     auto sessionInfo = GetSessionInfo(sessionId);
     if(!sessionInfo)
         return;
@@ -240,7 +287,6 @@ void HttpSessionBridge::CloseSession(UInt64 sessionId, Int64 delayMs)
 
 void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkIntervalMs, Int64 maxWaitMs)
 {
-    HttpSessionInfo info;
     auto sessionInfo = GetSessionInfo(sessionId);
     if(!sessionInfo || !_tcpPollerMgr)
         return;
@@ -250,7 +296,7 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
     checkIntervalMs = std::max<Int64>(1, checkIntervalMs);
     maxWaitMs = std::max<Int64>(checkIntervalMs, maxWaitMs);
     auto *tcpPollerMgr = _tcpPollerMgr;
-    auto action = [this, tcpPollerMgr, sessionId, pollerId = info._pollerId, checkIntervalMs, maxWaitMs]() mutable
+    auto action = [this, tcpPollerMgr, sessionId, pollerId = sessionInfo->_pollerId, checkIntervalMs, maxWaitMs]() mutable
     {
         auto *tcpPoller = tcpPollerMgr->GetPoller(pollerId);
         auto *poller = tcpPoller ? tcpPoller->GetPoller() : NULL;
@@ -267,37 +313,36 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
             auto *tcpPoller = tcpPollerMgr->GetPoller(pollerId);
             auto *poller = tcpPoller ? tcpPoller->GetPoller() : NULL;
             auto *session = tcpPoller ? tcpPoller->GetSession(sessionId) : NULL;
-            if(!poller || !session)
+
+            do
             {
-                LibTimer::DeleteThreadLocal_LibTimer(timer);
-                return;
-            }
+                if(!poller || !session)
+                    break;
 
-           const bool expired = LibTime::NowMilliTimestamp() >= deadLineMs;
-           if(!session || session->WillSessionClose())
-           {
-               LibTimer::DeleteThreadLocal_LibTimer(timer);
-               return;
-           }
-           if(!expired && session->HasDataToSend())
-           {
-               return;
-           }
+                const bool expired = LibTime::NowMilliTimestamp() >= deadLineMs;
+                if(session->WillSessionClose())
+                    break;
 
-        #ifdef ENABLE_TEST_SERVICE
-           if(expired)
-               g_httpForceCloseCount.fetch_add(1, std::memory_order_acq_rel);
-        #endif
-           tcpPollerMgr->PostCloseSession(pollerId, 0, this
-               , sessionId, 0, true, expired);
+                // 还没发完且未到兜底时间: 周期定时器继续等
+                if(!expired && session->HasDataToSend())
+                    return;
 
+            #ifdef ENABLE_TEST_SERVICE
+                if(expired)
+                    g_httpForceCloseCount.fetch_add(1, std::memory_order_acq_rel);
+            #endif
+                tcpPollerMgr->PostCloseSession(pollerId, 0, this
+                    , sessionId, 0, true, expired);
+            } while(false);
+
+            // 末尾销毁定时器: 之后不再使用捕获对象
             LibTimer::DeleteThreadLocal_LibTimer(timer);
         });
         
         timer->Schedule(checkIntervalMs);
     };
     
-    if(!_PostToIo(info._pollerId, KERNEL_CREATE_CLOSURE_DELEGATE(action, void)))
+    if(!_PostToIo(sessionInfo->_pollerId, KERNEL_CREATE_CLOSURE_DELEGATE(action, void)))
     {
         _closingSessions.erase(sessionId);
     }
@@ -397,7 +442,7 @@ void HttpSessionBridge::_OnSessionCreatedEv(LibEvent *ev)
         _sessions[info->_sessionId] = info;
     }
 
-    CLOG_INFO("session created session id:%llu, remote:[%s]", sessionId, remote->_ipAndPort.c_str());
+    CLOG_INFO("session created session id:%llu, remote:[%s]", sessionId, remote ? remote->_ipAndPort.c_str() : "");
 }
 
 void HttpSessionBridge::_OnSessionDestroyEv(LibEvent *ev)
@@ -444,7 +489,7 @@ void HttpSessionBridge::_OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacke
         // 100 200之间的包忽略
         if(response && (response->GetStatusCode() >= 100) && (response->GetStatusCode() < 200))
         {
-            CLOG_DEBUG("status code in [100, 200), packet:%s response:%p", packet->ToString().c_str(), response);
+            CLOG_DEBUG("status code in [100, 200), opcode:%d response:%p", opcode, response);
             response->Release();
             return;
         }
@@ -480,6 +525,9 @@ void HttpSessionBridge::_OnStackPacket(LibPacket *packet)
 
 void HttpSessionBridge::_OnStackTlsResult(UInt64 sessionId, Int32 errCode)
 {
+    if(!_tlsResultHandler)
+        return;
+
     auto action = [this, sessionId, errCode]()
     {
         if(_tlsResultHandler)
@@ -493,6 +541,9 @@ void HttpSessionBridge::_OnStackTlsResult(UInt64 sessionId, Int32 errCode)
 
 void HttpSessionBridge::_OnStackClosed(UInt64 sessionId, Int32 errCode)
 {
+    if(!_stackCloseHandler)
+        return;
+
     auto action = [this, sessionId, errCode]()
     {
         if(_stackCloseHandler)

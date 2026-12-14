@@ -39,8 +39,6 @@
 
 KERNEL_BEGIN
 
-class HttpRuntime;
-
 struct HttpSessionInfo
 {
     POOL_CREATE_OBJ_DEFAULT(HttpSessionInfo);
@@ -78,8 +76,16 @@ public:
     IProtocolStack *GetProtocolStack(LibSession *session) override;
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
+    // 服务端读超时(毫秒), 0 表示对应阶段不限制
+    void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs);
     const HttpSessionInfo *GetSessionInfo(UInt64 sessionId) const;
     HttpSessionInfo *GetSessionInfo(UInt64 sessionId);
+    // 当前 bridge 里登记的会话数量(含监听会话), 供宿主判断是否可以安全释放
+    UInt64 GetLiveSessionCount() const;
+    // 正在跑的请求驱动协程数量(owner 线程独占), 释放 bridge 前需要等它归零
+    void AddDriver() { ++_inFlightDrivers; }
+    void RemoveDriver() { if(_inFlightDrivers > 0) --_inFlightDrivers; }
+    Int32 GetInFlightDriverCount() const { return _inFlightDrivers; }
     bool SendHttpMsg(UInt64 sessionId, HttpMessage *message);
     bool StartTlsClient(UInt64 sessionId, const LibString &host);
     void CloseSession(UInt64 sessionId, Int64 delayMs = 0);
@@ -120,6 +126,14 @@ private:
     HttpProtocolStack *_protocolStack;
     std::unordered_map<UInt64, HttpSessionInfo *> _sessions;
     std::unordered_set<UInt64> _closingSessions;
+    // 在跑的请求驱动协程数量(owner 线程独占)
+    Int32 _inFlightDrivers = 0;
+    // 读超时(毫秒), 0 表示对应阶段不限制
+    Int64 _readHeaderTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS);
+    Int64 _readBodyTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS);
+    // owner poller 上的会话事件监听; 释放 bridge 前必须摘除, 否则事件会打到已释放对象
+    UInt64 _sessionCreatedListenerStub = 0;
+    UInt64 _sessionWillDestroyListenerStub = 0;
 
     SessionCreatedHandler *_sessionCreatedHandler;
     SessionDestroyHandler *_sessionDestroyHandler;

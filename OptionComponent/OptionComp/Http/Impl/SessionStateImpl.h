@@ -38,6 +38,7 @@ KERNEL_BEGIN
 
 class HttpTlsContext;
 class HttpParser;
+class LibTimer;
 
 struct SessionStateImpl
 {
@@ -52,6 +53,7 @@ struct SessionStateImpl
     bool IsValid() const;
     
     const bool _useTls;
+    const Int32 _mode;
     const UInt64 _sessionId;
     const UInt64 _pollerId;
     HttpTlsContext *_tlsContext;
@@ -59,6 +61,10 @@ struct SessionStateImpl
     SSL *_ssl;
     BIO *_rbio;
     BIO *_wbio;
+    // 读超时: 请求收全前计时, 收全或会话结束时停止
+    LibTimer *_readTimer;
+    Int64 _readHeaderTimeoutMs;
+    Int64 _readBodyTimeoutMs;
     bool _handshakeStarted;
     bool _handshaked;
     bool _handshakeNotified;

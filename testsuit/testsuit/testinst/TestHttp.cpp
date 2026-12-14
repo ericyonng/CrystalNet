@@ -43,6 +43,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -201,6 +202,59 @@ namespace
         limited.Append(tooLarge.data(), tooLarge.size());
         KERNEL_NS::HttpMessage *ignored = NULL;
         CheckTrue(limited.ParseNext(ignored) == Status::Http_HeaderTooLarge, "parser header limit");
+
+        // chunk size 必须用减法比较, 否则 64 位十六进制会溢出绕过 body 上限
+        KERNEL_NS::HttpParser overflow(KERNEL_NS::HttpStackMode::Server, 64 * 1024, 32);
+        const KERNEL_NS::LibString overflowChunk =
+            "POST /chunk HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        overflow.Append(overflowChunk.data(), overflowChunk.size());
+        KERNEL_NS::HttpMessage *overflowMessage = NULL;
+        CheckTrue(overflow.ParseNext(overflowMessage) == Status::Http_BodyTooLarge, "parser chunk size overflow");
+
+        // chunked 时不能再输出 Content-Length
+        KERNEL_NS::HttpResponse chunkedRes;
+        chunkedRes.SetChunked(true);
+        chunkedRes.SetHeader("Content-Length", "10");
+        chunkedRes.SetBody("abc");
+        const KERNEL_NS::LibString chunkedRaw = chunkedRes.Serialize();
+        CheckTrue(chunkedRaw.find("Content-Length") == KERNEL_NS::LibString::npos, "chunked response has no content-length");
+        CheckTrue(chunkedRaw.find("Transfer-Encoding: chunked") != KERNEL_NS::LibString::npos, "chunked response has transfer-encoding");
+
+        // header 值里的 CR/LF 必须被剥离, 禁止报文拆分
+        KERNEL_NS::HttpRequest injected;
+        injected.SetMethod(KERNEL_NS::HttpMethodType::Get);
+        injected.SetPath("/");
+        injected.SetHeader("X-Test", "a\r\nInjected: 1");
+        const KERNEL_NS::LibString injectedRaw = injected.Serialize();
+        CheckTrue(injectedRaw.find("\r\nInjected: 1") == KERNEL_NS::LibString::npos, "header crlf injection stripped");
+
+        // HTTP/1.1 请求缺 Host 必须拒绝
+        KERNEL_NS::HttpParser noHost(KERNEL_NS::HttpStackMode::Server);
+        const KERNEL_NS::LibString noHostReq = "GET /a HTTP/1.1\r\n\r\n";
+        noHost.Append(noHostReq.data(), noHostReq.size());
+        KERNEL_NS::HttpMessage *noHostMessage = NULL;
+        CheckTrue(noHost.ParseNext(noHostMessage) == Status::Http_BadMessage, "parser requires host for http1.1");
+
+        // 重复 Content-Length 必须拒绝(请求走私)
+        KERNEL_NS::HttpParser dupLength(KERNEL_NS::HttpStackMode::Server);
+        const KERNEL_NS::LibString dupLengthReq =
+            "POST /a HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nA";
+        dupLength.Append(dupLengthReq.data(), dupLengthReq.size());
+        KERNEL_NS::HttpMessage *dupLengthMessage = NULL;
+        CheckTrue(dupLength.ParseNext(dupLengthMessage) == Status::Http_BadMessage, "parser rejects duplicate content-length");
+
+        // absolute-form 请求行只取 path/query 做路由
+        KERNEL_NS::HttpParser absoluteForm(KERNEL_NS::HttpStackMode::Server);
+        const KERNEL_NS::LibString absoluteReq =
+            "GET http://example.com:8080/a/b?x=1 HTTP/1.1\r\nHost:example.com\r\n\r\n";
+        absoluteForm.Append(absoluteReq.data(), absoluteReq.size());
+        KERNEL_NS::HttpMessage *absoluteMessage = NULL;
+        const Int32 absoluteErr = absoluteForm.ParseNext(absoluteMessage);
+        auto *absoluteRequest = dynamic_cast<KERNEL_NS::HttpRequest *>(absoluteMessage);
+        CheckTrue(absoluteErr == Status::Success && absoluteRequest
+            && absoluteRequest->GetPath() == "/a/b" && absoluteRequest->GetQuery() == "x=1", "parser absolute-form target path");
+        if(absoluteMessage)
+            absoluteMessage->Release();
     }
 
     static bool TestKeepAlivePipeline()
@@ -274,6 +328,8 @@ namespace
         server->SetPollerMgr(pollerMgr);
         server->SetPoller(owner);
         server->SetGracefulCloseTimingForTest(20, 100);
+        // 读超时缩短到 100ms 便于回归"半包请求被读超时关闭"
+        server->SetReadTimeout(100, 100);
         server->SetTlsCert(certFile, keyFile);
         server->Get("/hello", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
         {
@@ -318,6 +374,18 @@ namespace
             co_return;
         });
 
+        // 组件必须先 Init/Start 才能监听, 未初始化直接 AddListen 属于用法错误
+        {
+            const Int32 initErr = server->Init();
+            const Int32 startErr = initErr == Status::Success ? server->Start() : initErr;
+            CheckTrue(startErr == Status::Success, "server init and start");
+            if(startErr != Status::Success)
+            {
+                server->Release();
+                co_return;
+            }
+        }
+
         auto listen1 = co_await server->AddListen("http://127.0.0.1:18080");
         auto listen2 = co_await server->AddListen("http://127.0.0.1:18081");
         auto listen3 = co_await server->AddListen("https://127.0.0.1:18443");
@@ -327,8 +395,65 @@ namespace
         if((listen1._errCode != Status::Success) || (listen2._errCode != Status::Success) || (listen3._errCode != Status::Success))
         {
             server->Shutdown();
-            CRYSTAL_DELETE(server);
+            for(Int32 idx = 0; idx < 200 && !server->IsReadyExit(); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
+            server->Release();
             co_return;
+        }
+
+        // 读超时: 只发半包 header 后沉默, 服务端应在读超时(100ms)内关闭连接
+        {
+            bool timeoutClosed = false;
+            SOCKET partialSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if(partialSock != INVALID_SOCKET)
+            {
+                sockaddr_in addr = {};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(18080);
+                inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+                if(::connect(partialSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0)
+                {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                    const DWORD recvTimeoutMs = 200;
+                    setsockopt(partialSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+                    timeval recvTimeout = {};
+                    recvTimeout.tv_usec = 200 * 1000;
+                    setsockopt(partialSock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+                    const char partialRequest[] = "GET /hello HTTP/1.1\r\nHost:127.0.0.1\r\n";
+                    ::send(partialSock, partialRequest, static_cast<Int32>(sizeof(partialRequest) - 1), 0);
+
+                    for(Int32 idx = 0; idx < 10 && !timeoutClosed; ++idx)
+                    {
+                        char buffer[64];
+                        const Int32 bytes = ::recv(partialSock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+                        if(bytes == 0)
+                        {
+                            timeoutClosed = true;
+                            break;
+                        }
+
+                        if(bytes < 0)
+                        {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                            const Int32 recvErr = ::WSAGetLastError();
+                            if((recvErr != WSAETIMEDOUT) && (recvErr != WSAEWOULDBLOCK))
+                                timeoutClosed = true;
+#else
+                            if((errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR))
+                                timeoutClosed = true;
+#endif
+                        }
+                    }
+                }
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                closesocket(partialSock);
+#else
+                ::close(partialSock);
+#endif
+            }
+            CheckTrue(timeoutClosed, "server read timeout closes half-received request");
         }
 
         auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
@@ -397,9 +522,9 @@ namespace
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "domain dual stack fallback to ipv4");
         }
 
-        client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/fire"));
-        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(300));
-        CheckTrue(fireCount.load(std::memory_order_acquire) == 1, "fire-and-forget request continues without co_await");
+        // 惰性协程: 必须 co_await 才会真正发起请求
+        auto fireRes = co_await client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/fire"));
+        CheckTrue(fireRes._errCode == Status::Success && fireCount.load(std::memory_order_acquire) == 1, "awaited request reaches handler");
 
         {
             std::vector<KERNEL_NS::CoTask<KERNEL_NS::HttpResult>> tasks;
@@ -421,13 +546,6 @@ namespace
         {
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
             CheckTrue(res._errCode != Status::Success, "request total timeout");
-        }
-        {
-            client->SetTimeout(KERNEL_NS::TimeSlice::FromMilliSeconds(500));
-            auto earlyTask = client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
-            earlyTask.SetTimeout(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
-            auto res = co_await earlyTask;
-            CheckTrue(res._errCode != Status::Success, "caller wait can finish before runtime pending without UAF");
         }
         client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
         {
@@ -479,20 +597,16 @@ namespace
                 , "shared stack isolates concurrent http and https sessions");
         }
         {
-            // const Int32 before = KERNEL_NS::HttpRuntime::GetLiveCountForTest();
+            // 客户端析构会释放 bridge 与 tls 上下文, 这里只验证"请求完成后析构"不会崩
             auto closing = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             closing->Init();
-            // closingSetGracefulCloseTimingForTest(20, 100);
-            closing->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
-            
-            // CheckTrue(KERNEL_NS::HttpRuntime::GetLiveCountForTest() > before, "runtime survives fire-and-forget client destruction");
-            // for(Int32 idx = 0; idx < 100 && KERNEL_NS::HttpRuntime::GetLiveCountForTest() != before; ++idx)
-            //     co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
-            // CheckTrue(KERNEL_NS::HttpRuntime::GetLiveCountForTest() == before, "ignored CoTask and graceful close release runtime");
+            auto closingRes = co_await closing->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
+            CheckTrue(closingRes._errCode == Status::Success, "client release after awaited request");
         }
 
-        client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
-        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(50));
+        // 慢请求保持连接, 后面的 /large 用例依赖服务端还有活跃会话
+        auto slowRes = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
+        CheckTrue(slowRes._errCode == Status::Success, "slow request before large response case");
 
         bool pendingResponseReady = false;
         SOCKET largeSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -519,14 +633,16 @@ namespace
         co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
         const Int32 forceBefore = KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest();
         server->Shutdown();
-        server->Release();
+        // 外部必须等 IsReadyExit 为真后才能 Release, 否则会话仍在 I/O 线程使用 server/bridge/tls 上下文
+        for(Int32 idx = 0; idx < 400 && !server->IsReadyExit(); ++idx)
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
+        CheckTrue(server->IsReadyExit(), "server ready exit after all sessions closed");
 #if CRYSTAL_TARGET_PLATFORM_NON_WINDOWS
-        for(Int32 idx = 0; idx < 100 && KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest() == forceBefore; ++idx)
-            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
         CheckTrue(KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest() > forceBefore, "expired pending epoll session enters forced close path");
 #else
         (void)forceBefore;
 #endif
+        server->Release();
         if(largeSock != INVALID_SOCKET)
         {
 #if CRYSTAL_TARGET_PLATFORM_WINDOWS

@@ -88,6 +88,8 @@ private:
     HttpTlsContext *_tlsContext = NULL;
     bool _isInited = false;
     HttpSessionBridge *_sessionBridge = NULL;
+    // SESSION_WILL_DESTROY 监听(释放时必须摘除: 释放后会话仍在异步关闭, 事件不能再打到本对象)
+    UInt64 _sessionDestroyListenerStub = 0;
 
     bool _closing = false;
     UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;

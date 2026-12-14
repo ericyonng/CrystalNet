@@ -73,6 +73,8 @@ public:
 protected:
     LibString _BuildHead(const LibString &startLine, bool bodyAllowed) const;
     static LibString _NormalizeHeaderName(const LibString &name);
+    // 剥离 CR/LF, 防止 header 名/值/状态短语造成报文拆分注入
+    static LibString _StripCrlf(const LibString &value);
 
 protected:
     LibString _version;

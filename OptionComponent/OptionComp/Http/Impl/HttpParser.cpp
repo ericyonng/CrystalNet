@@ -225,6 +225,17 @@ bool HttpParser::IsEofBody() const
     return _stage == EofBody;
 }
 
+bool HttpParser::HasPendingData() const
+{
+    return (_stage != Start) || (!_buffer.empty());
+}
+
+bool HttpParser::IsReceivingHeader() const
+{
+    // Start 表示还在等起始行/header; 其它 stage(FixedBody/Chunk*/EofBody) 是 body 阶段
+    return _stage == Start;
+}
+
 Int32 HttpParser::_ParseStart(HttpMessage *&message)
 {
     const auto headerEnd = _buffer.find("\r\n\r\n");
@@ -253,13 +264,20 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         if((firstSpace == std::string_view::npos) || (lastSpace == firstSpace))
             return _Fail(Status::Http_BadMessage);
         const auto methodText = firstLine.substr(0, firstSpace);
-        const auto target = firstLine.substr(firstSpace + 1, lastSpace - firstSpace - 1);
+        std::string_view target = firstLine.substr(firstSpace + 1, lastSpace - firstSpace - 1);
         const auto version = firstLine.substr(lastSpace + 1);
         const Int32 method = HttpMethodType::FromString(methodText.data(), methodText.size());
         if((method == HttpMethodType::Unknown) || target.empty())
             return _Fail(Status::Http_BadMessage);
         if((version != "HTTP/1.1") && (version != "HTTP/1.0"))
             return _Fail(Status::Http_BadMessage);
+
+        // 代理可能用 absolute-form(http://host[:port]/path), 只取 path 部分做路由
+        if(const auto schemePos = target.find("://"); schemePos != std::string_view::npos)
+        {
+            const auto pathPos = target.find('/', schemePos + 3);
+            target = (pathPos == std::string_view::npos) ? std::string_view("/") : target.substr(pathPos);
+        }
 
         auto *request = HttpRequest::NewThreadLocal_HttpRequest(method);
         request->SetVersion(ToHttpString(version));
@@ -309,13 +327,24 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         const auto value = TrimHttpOws(line.substr(colon + 1));
         if(name.empty())
             return _Fail(Status::Http_BadMessage);
-        _current->SetHeader(ToHttpString(name), ToHttpString(value));
+
+        // 重复的 content-length/transfer-encoding 是请求走私向量, 直接拒
+        const LibString headerName = ToHttpString(name);
+        if(const auto lowerName = headerName.tolower();
+            ((lowerName == "content-length") || (lowerName == "transfer-encoding")) && _current->GetHeader(headerName))
+            return _Fail(Status::Http_BadMessage);
+
+        _current->SetHeader(headerName, ToHttpString(value));
         if(lineEnd == std::string_view::npos)
             break;
         headers.remove_prefix(lineEnd + 2);
     }
 
     _buffer.erase(0, headerEnd + 4);
+
+    // HTTP/1.1 请求必须带 Host
+    if((_mode == HttpStackMode::Server) && (_current->GetVersion() == "HTTP/1.1") && !_current->GetHeader("host"))
+        return _Fail(Status::Http_BadMessage);
 
     UInt64 contentLength = 0;
     bool hasContentLength = false;
@@ -409,7 +438,9 @@ Int32 HttpParser::_ParseChunkSize()
     UInt64 chunkSize = 0;
     if(!ParseHttpUInt64(line, chunkSize, 16))
         return _Fail(Status::Http_BadMessage);
-    if((_current->GetBody().size() + chunkSize) > _maxBodyBytes)
+    // 用减法比较避免 body.size() + chunkSize 溢出导致上限失效
+    const UInt64 bodySize = static_cast<UInt64>(_current->GetBody().size());
+    if((chunkSize > _maxBodyBytes) || (bodySize > (_maxBodyBytes - chunkSize)))
         return _Fail(Status::Http_BodyTooLarge);
     _buffer.erase(0, lineEnd + 2);
     _chunkRemaining = chunkSize;

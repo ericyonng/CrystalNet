@@ -33,7 +33,9 @@
 #include "OptionComp/Http/Impl/HttpParser.h"
 #include "OptionComp/Http/HttpDefs.h"
 #include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
+#include <kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h>
 #include <kernel/comp/NetEngine/LibPacket.h>
+#include <kernel/comp/Timer/LibTimer.h>
 
 #include "OptionComp/Http/Impl/HttpProtocolStack.h"
 
@@ -62,14 +64,62 @@ HttpSessionStateComp *HttpSessionStateComp::Create(Int32 mode, bool useTls, UInt
     return HttpSessionStateComp::NewThreadLocal_HttpSessionStateComp(mode, useTls, sessionId, pollerId, tlsContext, maxBodyBytes);
 }
 
+void HttpSessionStateComp::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
+{
+    if(UNLIKELY(!_impl))
+        return;
+
+    _impl->_readHeaderTimeoutMs = headerTimeoutMs;
+    _impl->_readBodyTimeoutMs = bodyTimeoutMs;
+}
+
 Int32 HttpSessionStateComp::_OnInit()
 {
-    if (_impl->IsValid())
+    if (!_impl->IsValid())
     {
         CLOG_ERROR("_impl is not valid session id:%llu", _impl->_sessionId);
         return Status::ParamError;
     }
     
+    return Status::Success;
+}
+
+Int32 HttpSessionStateComp::_OnStart()
+{
+    // 只有服务端需要防 slowloris: 一个请求收全前超时就关会话;
+    // 收全后停止计时, 所以不会打断慢 handler(空闲 keep-alive 也不计时)
+    // 客户端的响应等待由 Request 的 TimeWait 负责, 这里不重复计时
+    if(UNLIKELY(!_impl) || (_impl->_mode != HttpStackMode::Server) || !_tcpPollerMgr || !_session || _impl->_readTimer)
+        return Status::Success;
+
+    const Int64 timeoutMs = (_impl->_readHeaderTimeoutMs > 0) ? _impl->_readHeaderTimeoutMs : _impl->_readBodyTimeoutMs;
+    if(timeoutMs <= 0)
+        return Status::Success;
+
+    auto *timer = LibTimer::NewThreadLocal_LibTimer();
+    if(UNLIKELY(!timer))
+    {
+        CLOG_WARN("create read timeout timer fail session id:%llu", _impl->_sessionId);
+        return Status::Success;
+    }
+
+    auto *state = _impl;
+    auto *tcpPollerMgr = _tcpPollerMgr;
+    auto *bridge = _session->GetBridge();
+    timer->SetTimeOutHandler([state, tcpPollerMgr, bridge](LibTimer *timer)
+    {
+        CLOG_WARN_GLOBAL(HttpSessionStateComp, "http session read timeout, will close session:%llu, poller:%llu", state->_sessionId, state->_pollerId);
+
+        if(LIKELY(tcpPollerMgr))
+            tcpPollerMgr->PostCloseSession(state->_pollerId, 0, bridge, state->_sessionId, 0, true, false);
+
+        // 末尾销毁定时器: 之后不再使用捕获对象
+        state->_readTimer = NULL;
+        LibTimer::DeleteThreadLocal_LibTimer(timer);
+    });
+
+    state->_readTimer = timer;
+    timer->Schedule(TimeSlice::FromMilliSeconds(timeoutMs));
     return Status::Success;
 }
 
@@ -79,6 +129,14 @@ void HttpSessionStateComp::_OnWillClose()
     {
         CLOG_WARN("have no SessionStateImpl");
         return;
+    }
+
+    // 关闭流程里不再需要读超时
+    if(_impl->_readTimer)
+    {
+        _impl->_readTimer->Cancel();
+        LibTimer::DeleteThreadLocal_LibTimer(_impl->_readTimer);
+        _impl->_readTimer = NULL;
     }
 
     auto stack = _session->GetProtocolStack();

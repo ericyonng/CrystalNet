@@ -46,11 +46,11 @@ void HttpResponse::SetStatusCode(Int32 statusCode)
 
 void HttpResponse::Release()
 {
-    HttpResponse::Delete_HttpResponse(this);
+    HttpResponse::DeleteThreadLocal_HttpResponse(this);
 }
 
 Int32 HttpResponse::GetStatusCode() const { return _statusCode; }
-void HttpResponse::SetReason(const LibString &reason) { _reason = reason; }
+void HttpResponse::SetReason(const LibString &reason) { _reason = _StripCrlf(reason); }
 const LibString &HttpResponse::GetReason() const { return _reason; }
 void HttpResponse::SetSuppressBody(bool suppress) { _suppressBody = suppress; }
 bool HttpResponse::IsSuppressBody() const { return _suppressBody; }

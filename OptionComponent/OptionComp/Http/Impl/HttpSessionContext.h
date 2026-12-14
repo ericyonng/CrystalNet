@@ -46,7 +46,6 @@ struct HttpSessionContext
     void Release();
 
     UInt64 _sessionId = 0;
-    UInt64 _pollerId = 0;
     // 协程处理中
     bool _handling = false;
     bool _closed = false;

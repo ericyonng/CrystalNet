@@ -56,9 +56,16 @@ public:
     virtual void SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) = 0;
     virtual void SetTlsCert(const LibString &certFile, const LibString &keyFile) = 0;
     virtual void SetMaxBodyBytes(UInt64 maxBodyBytes) = 0;
+    // 服务端读超时(毫秒): header 阶段/body 阶段各自的"空闲"上限, 每次收到数据重新计时;
+    // 请求收全后停表, 所以不会打断慢 handler. 传 0 表示关闭对应阶段, 只影响之后建立的会话
+    virtual void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs) = 0;
+    // 外部在即将结束服务时务必调用(必须在owner poller上), 幂等且非阻塞; 调用后不再接受新监听/请求
     virtual void Shutdown() = 0;
     
-    // 是否准备退出完成
+    // 是否准备退出完成: 必须先调用过Shutdown, 且所有会话/监听/未决监听/在跑handler协程都已结束,
+    // 并且底层bridge里不再有存活会话时才返回true. 外部应在owner poller上轮询该接口, 等到true后再Release,
+    // 否则会话可能仍在I/O线程使用本对象及其tls上下文.
+    // 注意: 优雅关闭最长会等待graceful close的max wait时间(默认120秒)
     virtual bool IsReadyExit() const = 0;
     
     virtual  Int32 GetLiveCountForTest() const = 0;

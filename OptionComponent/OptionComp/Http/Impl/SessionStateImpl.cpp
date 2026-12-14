@@ -31,6 +31,7 @@
 
 #include "OptionComp/Http/HttpDefs.h"
 #include <OptionComp/Http/Impl/HttpParser.h>
+#include <kernel/comp/Timer/LibTimer.h>
 #include <openssl/err.h>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 
@@ -38,6 +39,7 @@ KERNEL_BEGIN
 
 SessionStateImpl::SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes)
 :_useTls(useTls)
+,_mode(mode)
 ,_sessionId(sessionId)
 ,_pollerId(pollerId)
 ,_tlsContext(tlsContext)
@@ -45,6 +47,9 @@ SessionStateImpl::SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UI
 ,_ssl(NULL)
 ,_rbio(NULL)
 ,_wbio(NULL)
+,_readTimer(NULL)
+,_readHeaderTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS))
+,_readBodyTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS))
 ,_handshakeStarted(false)
 ,_handshaked(false)
 ,_handshakeNotified(false)
@@ -83,6 +88,12 @@ SessionStateImpl::SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UI
 
 SessionStateImpl::~SessionStateImpl()
 {
+    if(_readTimer)
+    {
+        LibTimer::DeleteThreadLocal_LibTimer(_readTimer);
+        _readTimer = NULL;
+    }
+
     if(_ssl)
         SSL_free(_ssl);
     _ssl = NULL;

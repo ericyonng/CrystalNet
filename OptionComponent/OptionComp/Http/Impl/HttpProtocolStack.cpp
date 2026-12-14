@@ -47,10 +47,13 @@ KERNEL_BEGIN
     :_mode(mode)
     ,_tlsContext(NULL)
     ,_maxBodyBytes(HttpDefaultLimit::MAX_BODY_BYTES)
+    ,_readHeaderTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS))
+    ,_readBodyTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS))
     ,_rawSendHandler(NULL)
     ,_tlsHandshakeHandler(NULL)
     ,_packetHandler(NULL)
     ,_closeHandler(NULL)
+    ,_pollerMgr(NULL)
 {
 }
 
@@ -81,6 +84,8 @@ Int32 HttpProtocolStack::InitSession(LibSession *session)
         , _tlsContext.load(std::memory_order_acquire), _maxBodyBytes.load(std::memory_order_acquire));
 
     httpComp->SetSession(session);
+    httpComp->SetTcpPollerMgr(_pollerMgr ? _pollerMgr->GetComp<TcpPollerMgr>() : NULL);
+    httpComp->SetReadTimeout(_readHeaderTimeoutMs.load(std::memory_order_acquire), _readBodyTimeoutMs.load(std::memory_order_acquire));
     
     auto st = httpComp->Init();
     if (st != Status::Success)
@@ -122,6 +127,12 @@ void HttpProtocolStack::SetTlsContext(HttpTlsContext *tlsContext)
 void HttpProtocolStack::SetMaxBodyBytes(UInt64 maxBodyBytes)
 {
     _maxBodyBytes.store(maxBodyBytes ? maxBodyBytes : HttpDefaultLimit::MAX_BODY_BYTES, std::memory_order_release);
+}
+
+void HttpProtocolStack::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
+{
+    _readHeaderTimeoutMs.store(headerTimeoutMs, std::memory_order_release);
+    _readBodyTimeoutMs.store(bodyTimeoutMs, std::memory_order_release);
 }
 
 Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL> &stream, UInt64 &handledBytes, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
@@ -250,34 +261,48 @@ Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const
     auto poller = _pollerMgr->GetComp<TcpPollerMgr>()->GetPoller(pollerId);
     if (UNLIKELY(!poller))
     {
+        // 交给调用方按错误返回处理(StartTlsClient 返回失败, 请求直接结束)
         CLOG_NET_WARN("have no poller, poller id:%llu, sessionId:%llu, host:%s", pollerId, sessionId, host.c_str());
         return Status::Http_TlsFail;
     }
     
-    auto session = poller->GetSession(sessionId);
-    if (UNLIKELY(!session))
+    auto mode = _mode;
+    poller->GetPoller()->Push([this, mode, poller, pollerId, sessionId, host]()
     {
-        CLOG_NET_WARN("have no session, poller id:%llu, sessionId:%llu, host:%s", pollerId, sessionId, host.c_str());
-        return Status::Http_TlsFail;
-    }
-    auto *state = session->GetExtensionComp()->CastTo<HttpSessionStateComp>()->GetStateImpl();
-    if(!state || (_mode != HttpStackMode::Client))
-    {
-        CLOG_NET_WARN("session state not found, poller id:%llu, sessionId:%llu, host:%s, session:%s", pollerId, sessionId, host.c_str(), session->ToString().c_str());
-        if(_tlsHandshakeHandler)
-            _tlsHandshakeHandler->Invoke(sessionId, Status::Http_TlsFail);
-        return Status::Http_TlsFail;
-    }
+        // AsyncConnect 成功返回后 session 必然已建立, 这里只处理"正在关闭"的极端情况
+        auto session = poller->GetSession(sessionId);
+        if (UNLIKELY(!session))
+        {
+            CLOG_NET_WARN("have no session, poller id:%llu, sessionId:%llu, host:%s", pollerId, sessionId, host.c_str());
+            return ;
+        }
+        auto *state = session->GetExtensionComp()->CastTo<HttpSessionStateComp>()->GetStateImpl();
+        if(!state || (mode != HttpStackMode::Client))
+        {
+            CLOG_NET_WARN("session state not found, poller id:%llu, sessionId:%llu, host:%s, session:%s", pollerId, sessionId, host.c_str(), session->ToString().c_str());
+            _NotifyHandshake(sessionId, Status::Http_TlsFail);
+            return;
+        }
+
+        if(!state->_tlsContext || !state->_ssl)
+        {
+            CLOG_NET_WARN("tls context or ssl is null, poller id:%llu, sessionId:%llu, host:%s, session:%s", pollerId, sessionId, host.c_str(), session->ToString().c_str());
+            _NotifyHandshake(*state, Status::Http_TlsFail);
+            return;
+        }
+            
+        Int32 err = state->_tlsContext->ConfigureClient(state->_ssl, host);
+        if(err != Status::Success)
+        {
+            CLOG_NET_WARN("ConfigureClient fail err:%d,  poller id:%llu, sessionId:%llu, host:%s, session:%s", err, pollerId, sessionId, host.c_str(), session->ToString().c_str());
+            _NotifyHandshake(*state, err);
+            return;
+        }
+        state->_handshakeStarted = true;
+        _DriveHandshake(*state);
+    });
     
-    Int32 err = state->_tlsContext->ConfigureClient(state->_ssl, host);
-    if(err != Status::Success)
-    {
-        CLOG_NET_WARN("ConfigureClient fail err:%d,  poller id:%llu, sessionId:%llu, host:%s, session:%s", err, pollerId, sessionId, host.c_str(), session->ToString().c_str());
-        _NotifyHandshake(*state, err);
-        return err;
-    }
-    state->_handshakeStarted = true;
-    return _DriveHandshake(*state);
+    return Status::Success;
 }
 
 void HttpProtocolStack::SetRawSendHandler(RawSendHandler *handler)
@@ -326,10 +351,11 @@ Int32 HttpProtocolStack::_DriveHandshake(SessionStateImpl &state)
     }
 
     const Int32 sslErr = SSL_get_error(state._ssl, ret);
-    CLOG_NET_WARN("connect or accept error, err:%d, session id:%llu", sslErr, state._sessionId);
     _FlushWbio(state, NULL);
     if((sslErr == SSL_ERROR_WANT_READ) || (sslErr == SSL_ERROR_WANT_WRITE))
         return Status::Success;
+
+    CLOG_NET_WARN("connect or accept error, err:%d, session id:%llu", sslErr, state._sessionId);
     _NotifyHandshake(state, Status::Http_TlsFail);
     return Status::Http_TlsFail;
 }
@@ -338,11 +364,9 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
 {
     Int32 err = state._parser->Append(data, len);
     if(err != Status::Success)
-        return err;
-    if((_mode == HttpStackMode::Server) && state._parser->ConsumeExpect100Continue())
     {
-        static const Byte8 continueData[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        _SendRaw(state, continueData, sizeof(continueData) - 1, HttpOpcode::HttpLayerData);
+        _SendErrorResponse(state, err);
+        return err;
     }
 
     for(;;)
@@ -350,10 +374,33 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
         HttpMessage *message = NULL;
         err = state._parser->ParseNext(message);
         if(err != Status::Success)
+        {
+            _SendErrorResponse(state, err);
             return err;
+        }
         if(!message)
             break;
         _PushMessage(state, message, session, packetCount, recvPacketsBatch);
+    }
+
+    // 读超时: 报文还没收全就继续计时, 收全后停止(不打断业务处理);
+    // header 阶段给较短的空闲时间, body 阶段放宽(大文件慢速上传反复重新计时)
+    if(state._readTimer)
+    {
+        state._readTimer->Cancel();
+        if(state._parser->HasPendingData())
+        {
+            const Int64 timeoutMs = state._parser->IsReceivingHeader() ? state._readHeaderTimeoutMs : state._readBodyTimeoutMs;
+            if(timeoutMs > 0)
+                state._readTimer->Schedule(TimeSlice::FromMilliSeconds(timeoutMs));
+        }
+    }
+
+    // 解析完 header 但 body 还没到(Expect: 100-continue)才需要先回 100, 整包已到会被 _Complete 清掉标志
+    if((_mode == HttpStackMode::Server) && state._parser->ConsumeExpect100Continue())
+    {
+        static const Byte8 continueData[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        _SendRaw(state, continueData, sizeof(continueData) - 1, HttpOpcode::HttpLayerData);
     }
     return Status::Success;
 }
@@ -458,6 +505,20 @@ void HttpProtocolStack::_SendRaw(SessionStateImpl &state, const Byte8 *data, UIn
         packet->Release();
 }
 
+void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCode)
+{
+    // 只有服务端且明文(已握手)时才回错误响应; 之后调用方会关闭会话, 这里尽力而为
+    if((_mode != HttpStackMode::Server) || state._useTls)
+        return;
+
+    static const Byte8 badRequest[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    static const Byte8 payloadTooLarge[] = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const bool tooLarge = (errCode == Status::Http_BodyTooLarge);
+    const Byte8 *data = tooLarge ? payloadTooLarge : badRequest;
+    const UInt64 len = tooLarge ? (sizeof(payloadTooLarge) - 1) : (sizeof(badRequest) - 1);
+    _SendRaw(state, data, len, HttpOpcode::HttpLayerData);
+}
+
 void HttpProtocolStack::_NotifyHandshake(SessionStateImpl &state, Int32 errCode)
 {
     if(state._handshakeNotified)
@@ -466,6 +527,13 @@ void HttpProtocolStack::_NotifyHandshake(SessionStateImpl &state, Int32 errCode)
     state._handshakeNotified = true;
     if(_tlsHandshakeHandler)
         _tlsHandshakeHandler->Invoke(state._sessionId, errCode);
+}
+
+// session state 还没建立时只能按 session id 通知, 避免等待方一直等到超时
+void HttpProtocolStack::_NotifyHandshake(UInt64 sessionId, Int32 errCode)
+{
+    if(_tlsHandshakeHandler)
+        _tlsHandshakeHandler->Invoke(sessionId, errCode);
 }
 
 KERNEL_END

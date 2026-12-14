@@ -39,8 +39,6 @@
 
 KERNEL_BEGIN
 
-class HttpRuntime;
-
 class HttpPendingRequest
 {
     POOL_CREATE_OBJ_DEFAULT(HttpPendingRequest);
@@ -57,9 +55,10 @@ public:
     SmartPtr<HttpRequest, AutoDelMethods::Release> _request;
     HttpUrl _url;
     TimeSlice _timeout;
+    // 总超时截止时间(毫秒), 连接/握手/等响应共享同一个预算
+    Int64 _deadLineMs = 0;
     UInt64 _sessionId = 0;
     UInt64 _pollerId = 0;
-    Int32 _closeReason = Status::Success;
     CoLocker *_resultLocker = NULL;
     CoLocker *_handshakeLocker = NULL;
     Int32 _handshakeErr = Status::Success;
@@ -69,36 +68,6 @@ public:
 private:
     bool _completed;
 };
-
-template<typename ResultType>
-CoTask<ResultType> MakeHttpResult(NoWaitAtInitialSuspend, Int32 errCode)
-{
-    ResultType result;
-    result._errCode = errCode;
-    co_return result;
-}
-
-template<typename ResultType, typename PendingType>
-CoTask<ResultType> WaitHttpResult(NoWaitAtInitialSuspend, PendingType *pending, TimeSlice timeout)
-{
-    if(!pending)
-    {
-        ResultType result;
-        result._errCode = Status::ParamError;
-        co_return result;
-    }
-
-    Int32 waitErr = Status::Success;
-    if(!pending->IsCompleted() && pending->_resultLocker)
-        waitErr = co_await pending->_resultLocker->TimeWait(timeout);
-
-    if(pending->IsCompleted())
-        co_return std::move(pending->_result);
-
-    ResultType result;
-    result._errCode = waitErr == Status::Success ? Status::CoTaskTimeout : waitErr;
-    co_return result;
-}
 
 KERNEL_END
 

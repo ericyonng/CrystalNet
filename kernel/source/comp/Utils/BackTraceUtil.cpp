@@ -155,16 +155,6 @@ static LONG WINAPI __AppCrashHandler(::EXCEPTION_POINTERS *exception)
     dmpInfo.ThreadId = ::GetCurrentThreadId();
     dmpInfo.ClientPointers = TRUE;
 
-    ::MiniDumpWriteDump(::GetCurrentProcess(),
-                        ::GetCurrentProcessId(),
-                        dmpFile,
-                        (MINIDUMP_TYPE)CRYSTAL_CFG_APP_DUMPFILE_DUMPTYPES,
-                        &dmpInfo,
-                        NULL,
-                        NULL);
-
-    ::CloseHandle(dmpFile);
-
     KERNEL_NS::LibString errMsg;
     errMsg << "Unhandled exception!\n";
     errMsg.AppendFormat("Mini dump file path:%s\n", __dumpFileName.c_str());
@@ -175,6 +165,16 @@ static LONG WINAPI __AppCrashHandler(::EXCEPTION_POINTERS *exception)
     s_BackTraceLog->Sys(LOGFMT_NON_OBJ_TAG(KERNEL_NS::BackTraceUtil, "will crash."));
     s_BackTraceLog->Crash("\n[ ******** crash info ******** ]%s\n[ ******** End ******** ]\n", errMsg.c_str());
     s_BackTraceLog->FlushAll();
+
+    ::MiniDumpWriteDump(::GetCurrentProcess(),
+                        ::GetCurrentProcessId(),
+                        dmpFile,
+                        (MINIDUMP_TYPE)CRYSTAL_CFG_APP_DUMPFILE_DUMPTYPES,
+                        &dmpInfo,
+                        NULL,
+                        NULL);
+
+    ::CloseHandle(dmpFile);
 
     s_CrashDestroy->Invoke();
     // s_BackTraceLog->Close();

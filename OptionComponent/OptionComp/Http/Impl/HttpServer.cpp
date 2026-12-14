@@ -33,6 +33,7 @@
 #include "OptionComp/Http/Impl/HttpUrl.h"
 #include <OptionComp/Http/Impl/HttpSessionContext.h>
 #include <OptionComp/Http/HttpDefs.h>
+#include <kernel/comp/Timer/LibTimer.h>
 
 #include "service/common/EventParams.h"
 
@@ -46,6 +47,29 @@ KERNEL_BEGIN
 
 HttpServer::~HttpServer()
 {
+    // 契约要求先 Shutdown 再 Release; 漏调时这里兜底发起关闭(不等会话结束)
+    if(!_closing)
+    {
+        CLOG_WARN("http server release without shutdown, will shutdown now");
+        Shutdown();
+    }
+
+    // 释放后事件管理器仍会把其它会话的事件派发过来, 先摘监听
+    if(_ownerPoller && (_sessionCreatedListenerStub || _sessionWillDestroyListenerStub))
+    {
+        auto *eventMgr = _ownerPoller->GetEventManager();
+        if(_sessionCreatedListenerStub)
+        {
+            eventMgr->RemoveListener(_sessionCreatedListenerStub);
+            _sessionCreatedListenerStub = 0;
+        }
+        if(_sessionWillDestroyListenerStub)
+        {
+            eventMgr->RemoveListener(_sessionWillDestroyListenerStub);
+            _sessionWillDestroyListenerStub = 0;
+        }
+    }
+
     if (_tlsContext)
     {
         HttpTlsContext::DeleteThreadLocal_HttpTlsContext(_tlsContext);
@@ -82,6 +106,14 @@ void HttpServer::SetPoller(Poller *poller)
 
 CoTask<HttpListenResult> HttpServer::AddListen(const LibString& url)
 {
+    // 监听超时由组件内部的等待负责, 不接受对返回的 CoTask 再 SetTimeout(任务级超时会靠 ForceAwake 打断本协程)
+    if(auto *selfParam = KERNEL_NS::CoTaskParam::GetCurrentCoParam(); (selfParam != NULL) && selfParam->_endTime)
+    {
+        CLOG_ERROR("do not SetTimeout on http AddListen task, ignore it. url:%s", url.c_str());
+        if(selfParam->_timeout)
+            selfParam->_timeout->Cancel();
+    }
+
     HttpListenResult result;
     auto curPoller = KERNEL_NS::TlsUtil::GetPoller();
     if (curPoller != _ownerPoller)
@@ -100,14 +132,11 @@ CoTask<HttpListenResult> HttpServer::AddListen(const LibString& url)
         co_return result;
     }
 
-    if (listenUrl._isTls)
+    if (listenUrl._isTls && !_tlsContext)
     {
-        if (!_tlsContext)
-        {
-            CLOG_ERROR("add listen a https url:%s %s:%hu, have no tls context", listenUrl._host.c_str(), listenUrl._path.c_str(), listenUrl._port);
-            result._errCode = Status::Http_HaveNoTlsContexts;
-            co_return result;
-        }
+        CLOG_ERROR("add listen a https url:%s %s:%hu, have no tls context", listenUrl._host.c_str(), listenUrl._path.c_str(), listenUrl._port);
+        result._errCode = Status::Http_HaveNoTlsContexts;
+        co_return result;
     }
 	
     SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending = HttpPendingListen::NewThreadLocal_HttpPendingListen();
@@ -127,12 +156,15 @@ CoTask<HttpListenResult> HttpServer::AddListen(const LibString& url)
     // 完成返回结果
     if (pending->IsCompleted())
     {
-        CLOG_INFO("Add listen success url:%s", url.c_str());
+        if(pending->_result._errCode == Status::Success)
+            CLOG_INFO("Add listen success url:%s", url.c_str());
         co_return std::move(pending->_result);
     }
     
     // pending没完成即使被唤醒也是超时
     result._errCode = err == Status::Success ? Status::CoTaskTimeout : err;
+    // 超时的 pending 必须从集合摘掉, 否则 _DriveListen 后续完成时无法回收, IsReadyExit 会一直为假
+    _CompleteListen(pending, result._errCode, std::vector<UInt64>());
     co_return result;
 }
 
@@ -162,16 +194,17 @@ CoTask<void> HttpServer::_DriveListen(SmartPtr<HttpPendingListen, AutoDelMethods
 
 void HttpServer::_CompleteListen(SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending, Int32 errCode, const std::vector<UInt64> &sessionIds)
 {
+    // 可能已被 AddListen 超时分支先完成, 这里保持幂等
+    if(!pending->IsCompleted())
+        pending->Complete(errCode, sessionIds);
+
     _pendingListens.erase(pending);
-    
-    pending->Complete(errCode, sessionIds);
 }
 
 void HttpServer::_OnSessionCreatedEv(LibEvent *ev)
 {
     auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     auto pollerId = ev->GetParam(EventParams::SESSION_POLLER_ID).AsUInt64();
-    auto protocolType = ev->GetParam(EventParams::PROTOCOL_TYPE).AsInt32();
     auto isFromConnect = ev->GetParam(EventParams::IS_FROM_CONNECT).AsBool();
     auto isLinker = ev->GetParam(EventParams::IS_LINKER).AsBool();
 
@@ -187,10 +220,9 @@ void HttpServer::_OnSessionCreatedEv(LibEvent *ev)
     
     SmartPtr<HttpSessionContext, AutoDelMethods::Release> context = HttpSessionContext::NewThreadLocal_HttpSessionContext();
     context->_sessionId = sessionId;
-    context->_pollerId = pollerId;
     _sessions[context->_sessionId] = context;
         
-    CLOG_INFO("http session created session id:%llu, poller id:%llu");
+    CLOG_INFO("http session created session id:%llu, poller id:%llu", sessionId, pollerId);
 }
 
 void HttpServer::_OnSessionDestroyEv(LibEvent *ev)
@@ -229,7 +261,7 @@ void HttpServer::Route(Int32 method, const LibString& path,
 
 void HttpServer::SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest*, HttpResponse*>* handler)
 {
-    if (_notFoundHandler)
+    if (_notFoundHandler && handler)
     {
         CLOG_WARN("remove old not found handler:%s to new handler:%s", _notFoundHandler->GetCallbackRtti().c_str(), handler->GetCallbackRtti().c_str());
     }
@@ -252,16 +284,30 @@ void HttpServer::SetMaxBodyBytes(UInt64 maxBodyBytes)
         bridge->SetMaxBodyBytes(_maxBodyBytes);
 }
 
+void HttpServer::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
+{
+    _readHeaderTimeoutMs = headerTimeoutMs;
+    _readBodyTimeoutMs = bodyTimeoutMs;
+    auto bridge = GetComp<HttpSessionBridge>();
+    if(LIKELY(bridge))
+        bridge->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
+}
+
 void HttpServer::Shutdown()
 {
     if(_closing)
         return;
     _closing = true;
 
+    CLOG_INFO("http server shutdown, sessions:%llu, listen sessions:%llu, pending listens:%llu"
+        , static_cast<UInt64>(_sessions.size()), static_cast<UInt64>(_listenSessionIds.size()), static_cast<UInt64>(_pendingListens.size()));
+
+    // 未决监听直接失败返回, 不再等待
     const std::vector<SmartPtr<HttpPendingListen, AutoDelMethods::Release>> pendings(_pendingListens.begin(), _pendingListens.end());
     for(auto &pending : pendings)
         _CompleteListen(pending, Status::Http_SessionClosed, std::vector<UInt64>());
 
+    // 只发起关闭, _sessions 由 SESSION_WILL_DESTROY 事件摘除, IsReadyExit 负责拖住外部
     auto bridge = GetComp<HttpSessionBridge>();
     if(bridge)
         bridge->CloseAllSessions(true, _closeCheckIntervalMs, _closeMaxWaitMs);
@@ -269,12 +315,23 @@ void HttpServer::Shutdown()
 
 bool HttpServer::IsReadyExit() const
 {
-    return _sessions.empty() && _pendingListens.empty() && _listenSessionIds.empty();
+    // 严格口径: 必须先 Shutdown, 且所有会话/监听/未决监听/在跑 handler 都结束, bridge 里也不再有存活会话
+    if(!_closing)
+        return false;
+
+    if(!_sessions.empty() || !_listenSessionIds.empty() || !_pendingListens.empty())
+        return false;
+
+    if(_inFlightHandlers != 0)
+        return false;
+
+    const auto *bridge = GetComp<HttpSessionBridge>();
+    return bridge->GetLiveSessionCount() == 0;
 }
 
 Int32 HttpServer::GetLiveCountForTest() const
 {
-    return static_cast<Int32>(_sessions.size() + _listenSessionIds.size());
+    return static_cast<Int32>(_sessions.size() + _listenSessionIds.size() + _inFlightHandlers);
 }
 void HttpServer::SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs)
 {
@@ -287,12 +344,6 @@ Int32 HttpServer::_OnHostInit()
     if (!_pollerMgr || !_ownerPoller)
     {
         CLOG_ERROR("http lack poller mgr or owner poller");
-        return Status::ConfigError;
-    }
-    
-    if (_certFile.empty() || _keyFile.empty())
-    {
-        CLOG_ERROR("http lack cert/key file");
         return Status::ConfigError;
     }
     
@@ -320,8 +371,10 @@ Int32 HttpServer::_OnCompsCreated()
     auto bridge = GetComp<HttpSessionBridge>();
     bridge->SetNetConfig(*config);
     bridge->SetTcpPollerMgr(tcpPollerMgr);
+    bridge->SetPollerMgr(_pollerMgr);
     bridge->SetPoller(_ownerPoller);
     bridge->SetMaxBodyBytes(_maxBodyBytes);
+    bridge->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
     bridge->SetMode(HttpStackMode::Server);
     
     if (_tlsContext)
@@ -331,8 +384,8 @@ Int32 HttpServer::_OnCompsCreated()
     
     // 会话创建
     auto eventMgr = _ownerPoller->GetEventManager();
-    eventMgr->AddListener(EventEnums::SESSION_CREATED, this, &HttpServer::_OnSessionCreatedEv);
-    eventMgr->AddListener(EventEnums::SESSION_WILL_DESTROY, this, &HttpServer::_OnSessionDestroyEv);
+    _sessionCreatedListenerStub = eventMgr->AddListener(EventEnums::SESSION_CREATED, this, &HttpServer::_OnSessionCreatedEv);
+    _sessionWillDestroyListenerStub = eventMgr->AddListener(EventEnums::SESSION_WILL_DESTROY, this, &HttpServer::_OnSessionDestroyEv);
 
     // 处理请求
     auto request = [this](UInt64 sessionId, HttpRequest *req)
@@ -340,6 +393,24 @@ Int32 HttpServer::_OnCompsCreated()
         _OnRequest(sessionId, req);
     };
     bridge->SetRequestHandler(KERNEL_CREATE_CLOSURE_DELEGATE(request, void, UInt64, HttpRequest *));
+
+    // 握手结果/协议栈关闭只做诊断, 失败会由 ParsingPacket 错误关闭会话, 关闭清理由 SESSION_WILL_DESTROY 驱动
+    auto tlsResult = [this](UInt64 sessionId, Int32 errCode)
+    {
+        if(errCode == Status::Success)
+            CLOG_DEBUG("http server tls handshake success session id:%llu", sessionId);
+        else
+            CLOG_WARN("http server tls handshake fail err:%d, session id:%llu", errCode, sessionId);
+    };
+    bridge->SetTlsResultHandler(KERNEL_CREATE_CLOSURE_DELEGATE(tlsResult, void, UInt64, Int32));
+
+    auto stackClose = [this](UInt64 sessionId, Int32 errCode)
+    {
+        // 正常关闭(errCode == Success)不打, 半包/解析中断等异常关闭需要能看到
+        if(errCode != Status::Success)
+            CLOG_WARN("http server session stack closed with err:%d, session id:%llu", errCode, sessionId);
+    };
+    bridge->SetStackCloseHandler(KERNEL_CREATE_CLOSURE_DELEGATE(stackClose, void, UInt64, Int32));
     
     return Status::Success;
 }
@@ -388,6 +459,8 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
     context->_requests.pop_front();
     context->_handling = true;
     auto *response = HttpResponse::NewThreadLocal_HttpResponse();
+    // 记录在跑的处理协程, 供 IsReadyExit 判断是否可以安全释放
+    ++_inFlightHandlers;
     RunRightNow([this, context, request, response]() -> CoTask<void>
     {
         co_await _HandleRequest(context, request, response);
@@ -429,6 +502,8 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
             bridge->CloseSession(context->_sessionId, 100);
     }
     _FinishRequest(context);
+    if(_inFlightHandlers > 0)
+        --_inFlightHandlers;
     co_return;
 }
 

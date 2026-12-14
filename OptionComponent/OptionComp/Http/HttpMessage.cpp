@@ -56,24 +56,28 @@ bool HttpMessage::Encode(LibStream<_Build::TL> &stream) const
 bool HttpMessage::Decode(const LibStream<_Build::MT> &stream)
 {
     (void)stream;
+    CLOG_ERROR_GLOBAL(HttpMessage, "HttpMessage::Decode is not supported, use HttpParser");
     return false;
 }
 
 bool HttpMessage::Decode(const LibStream<_Build::TL> &stream)
 {
     (void)stream;
+    CLOG_ERROR_GLOBAL(HttpMessage, "HttpMessage::Decode is not supported, use HttpParser");
     return false;
 }
 
 bool HttpMessage::Decode(LibStream<_Build::MT> &stream)
 {
     (void)stream;
+    CLOG_ERROR_GLOBAL(HttpMessage, "HttpMessage::Decode is not supported, use HttpParser");
     return false;
 }
 
 bool HttpMessage::Decode(LibStream<_Build::TL> &stream)
 {
     (void)stream;
+    CLOG_ERROR_GLOBAL(HttpMessage, "HttpMessage::Decode is not supported, use HttpParser");
     return false;
 }
 
@@ -82,18 +86,18 @@ const LibString &HttpMessage::GetVersion() const { return _version; }
 
 void HttpMessage::SetHeader(const LibString &name, const LibString &value)
 {
-    _headers[_NormalizeHeaderName(name)] = value;
+    _headers[_NormalizeHeaderName(_StripCrlf(name))] = _StripCrlf(value);
 }
 
 const LibString *HttpMessage::GetHeader(const LibString &name) const
 {
-    auto iter = _headers.find(_NormalizeHeaderName(name));
+    auto iter = _headers.find(_NormalizeHeaderName(_StripCrlf(name)));
     return iter == _headers.end() ? NULL : &iter->second;
 }
 
 bool HttpMessage::RemoveHeader(const LibString &name)
 {
-    return _headers.erase(_NormalizeHeaderName(name)) != 0;
+    return _headers.erase(_NormalizeHeaderName(_StripCrlf(name))) != 0;
 }
 
 const std::map<LibString, LibString> &HttpMessage::GetHeaders() const { return _headers; }
@@ -149,7 +153,8 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed) 
         else if(iter.first == "transfer-encoding")
             hasTransferEncoding = true;
 
-        if(_chunked && iter.first == "transfer-encoding")
+        // chunked 时不能再带 content-length, 否则会同时出现 CL 与 TE
+        if(_chunked && ((iter.first == "transfer-encoding") || (iter.first == "content-length")))
             continue;
         out.AppendData(iter.first).AppendData(": ").AppendData(iter.second).AppendData("\r\n");
     }
@@ -186,6 +191,24 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed) 
 LibString HttpMessage::_NormalizeHeaderName(const LibString &name)
 {
     return name.tolower();
+}
+
+// header 名/值/状态短语里出现 CR/LF 会造成报文拆分注入, 统一剥离
+LibString HttpMessage::_StripCrlf(const LibString &value)
+{
+    if((value.find('\r') == LibString::npos) && (value.find('\n') == LibString::npos))
+        return value;
+
+    LibString out;
+    for(UInt64 idx = 0; idx < value.size(); ++idx)
+    {
+        const Byte8 ch = value[idx];
+        if((ch == '\r') || (ch == '\n'))
+            continue;
+
+        out.AppendData(&ch, 1);
+    }
+    return out;
 }
 
 KERNEL_END

@@ -67,6 +67,8 @@ public:
     Int32 Init();
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
+    // 服务端读超时(毫秒), 0 表示对应阶段不限制; 只影响之后建立的会话
+    void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs);
     
     Int32 StartTlsClient(UInt64 pollerId, UInt64 sessionId, const LibString &host);
     void SetRawSendHandler(RawSendHandler *handler);
@@ -87,12 +89,18 @@ private:
     void _PushMessage(SessionStateImpl &state, HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
     void _FlushWbio(SessionStateImpl &state, LibStream<_Build::TL> *stream);
     void _SendRaw(SessionStateImpl &state, const Byte8 *data, UInt64 len, Int32 opcode);
+    // 解析失败时尽力回一个错误响应(之后由调用方关闭会话)
+    void _SendErrorResponse(SessionStateImpl &state, Int32 errCode);
     void _NotifyHandshake(SessionStateImpl &state, Int32 errCode);
+    void _NotifyHandshake(UInt64 sessionId, Int32 errCode);
 
 private:
     const Int32 _mode;
     std::atomic<HttpTlsContext *> _tlsContext;
     std::atomic<UInt64> _maxBodyBytes;
+    // 读超时(毫秒), 0 表示对应阶段不限制
+    std::atomic<Int64> _readHeaderTimeoutMs;
+    std::atomic<Int64> _readBodyTimeoutMs;
 
     // 回调
     RawSendHandler *_rawSendHandler;

@@ -2,13 +2,11 @@
 
 `OptionComp/Http` 是基于 CrystalNet NetEngine、`ISessionBridge`、C++20 `CoTask` 和 `CoLocker` 的 HTTP/1.1 组件，支持：
 
-- HTTP/HTTPS 客户端，至少 GET/POST，也保留其他常见方法的请求对象能力。
-- `co_await client->Request(req)` 协程等待结果。
-- `client->Request(req)` 忽略返回值，立即发起请求但不等待结果（fire-and-forget）。
-- 多地址、多端口 HTTP/HTTPS 服务器。
-- 返回 `CoTask<void>` 的协程路由 handler。
-- Content-Length、chunked、半包、粘包、1xx、204、304、HEAD 和连接关闭型响应 Body。
-- 客户端短连接；服务端 HTTP/1.1 Keep-Alive，同一 Session 的请求严格串行处理。
+- HTTP/HTTPS 客户端：GET/POST/PUT/PATCH/HEAD/DELETE/OPTIONS。
+- `co_await client->Request(req)` 等待结果；**必须 `co_await`**（惰性协程，丢弃返回值请求不会发出）。
+- 多地址、多端口 HTTP/HTTPS 服务器，协程路由（`CoTask<void>` handler）。
+- Content-Length、chunked、半包、粘包、1xx、204、304、HEAD、连接关闭型 Body。
+- 客户端短连接；服务端 HTTP/1.1 Keep-Alive，同一 Session 请求严格串行。
 - OpenSSL memory-BIO、SNI、CA 与主机名校验。
 
 组件入口：
@@ -17,127 +15,93 @@
 #include <OptionComp/Http/Http.h>
 ```
 
-## 1. 线程与协程原理
+## 1. 线程与协程约束
 
-每个 `HttpClient` 或 `HttpService` 内部持有一个 `HttpRuntime`，但不创建任何线程、`PollerMgr` 或 `TcpPollerMgr`。使用前必须把外部已有的 `Poller` 和 `IPollerMgr` 注入实例：
+组件本身不创建线程、`PollerMgr` 或 `TcpPollerMgr`，必须注入外部已有的 `Poller` 与 `IPollerMgr`：
 
-1. `SetNetworkEnv(ownerPoller, pollerMgr)` 在 owner Poller 上调用，且必须先于首次 `Request`/`AddListen`；`IApplication` 已创建的 PollerMgr 可直接复用。
-2. `HttpSessionBridge` 在同一个 owner Poller 上接管 `AsyncConnect`、`AddTcpListen`、Session 创建/销毁以及网络消息，实际 I/O 使用外部 PollerMgr 已有的 DataTransfer 线程。
-3. Bridge 初始化时只创建一个共享 `HttpProtocolStack`，`GetProtocolStack` 直接返回该对象。每个非监听 Session 仅有独立的增量 Parser、可选 `SSL` 状态等 `SessionState`，并按所属 I/O Poller 分片，解析和序列化热路径不使用互斥锁。
-4. 调用 `Request` 时，请求所有权立即转给 Runtime Pending，并在 owner 上启动连接、TLS 握手和发送协程，不向私有 Runtime 线程投递。
-5. 请求/监听最终结果由 Pending 内的 `CoLocker` 和 `Waiting` 完成协程等待；owner 与 Runtime 是同一个 Poller，不跨线程传递 Pending。
-6. TLS 握手以及 `AsyncConnect`/`AddTcpListen` 内部同样使用 `CoLocker` 等待异步流程回执，它们是协程续接设施，不承担共享 Stack 的同步。
+- 客户端：`HttpClientFactory::Create(pollerMgr, url)` 注入 PollerMgr，owner Poller 取自当前线程（`Init()` 必须在 owner Poller 上调用）。
+- 服务端：`SetPollerMgr(pollerMgr)` + `SetPoller(ownerPoller)`，都必须在 `Init()` 之前。
+- `HttpSessionBridge` 在 owner Poller 上接管 `AsyncConnect`、`AddTcpListen`、Session 创建/销毁与网络消息；实际 I/O 使用外部 PollerMgr 的 DataTransfer 线程。
+- 共享一个 `HttpProtocolStack`，每个非监听 Session 有独立的增量 Parser 与可选 SSL 状态，解析/序列化热路径不加互斥锁。
 
-同一实例采用单 owner Poller 契约：网络环境注入、配置、请求/监听、Shutdown 和析构均由该 owner 串行执行；其他线程必须先投递到 owner，不能直接并发调用同一实例。外部 Poller 与 PollerMgr 的生命周期必须覆盖 HTTP 延迟关闭和 Runtime 最终释放。
+同一实例采用单 owner Poller 契约：配置、请求/监听、`Shutdown`、`Release` 均由该 owner 串行执行；其他线程必须先投递到 owner。
 
-`Request` 返回的 `CoTask` 只承担“可选等待”职责。网络请求在 `Request` 调用时已经启动，因此忽略返回值不会取消请求。
+外部 `Poller` 与 `PollerMgr` 的生命周期必须覆盖 HTTP 的关闭与延迟清理。
 
 ## 2. 客户端
 
 ### 2.1 协程 GET/POST
 
-以下代码需要运行在具有 Poller 的协程上下文中。示例中的 `ownerPoller` 是当前 Poller，`pollerMgr` 是应用已创建并持有的 `IPollerMgr`：
-
 ```cpp
-auto *httpClient = new KERNEL_NS::HttpClient("http://127.0.0.1:18080");
-httpClient->SetNetworkEnv(ownerPoller, pollerMgr);
+KERNEL_NS::SmartPtr<KERNEL_NS::IHttpClient, KERNEL_NS::AutoDelMethods::Release> client =
+    KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(10));
+if(client->Init() != Status::Success)
+    return;
 
-auto *req = new KERNEL_NS::HttpPost("/echo");
+auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
 req->AddParam("name", "crystal net");
 req->AddParam("value", "a&b=1");
-// 也可以 req->SetBody("raw body"); req->SetHeader("Content-Type", "text/plain");
 
-auto res = co_await httpClient->Request(req);
+auto res = co_await client->Request(req);
 if(res._errCode == Status::Success)
 {
-    // HTTP 404/500 也是传输成功，单独判断状态码。
-    if(res._hasResponse && res._response.GetStatusCode() == KERNEL_NS::HttpStatusCode::Ok)
+    // HTTP 404/500 也是传输成功, 单独判断状态码
+    if(res._hasResponse && res.GetStatusCode() == KERNEL_NS::HttpStatusCode::Ok)
     {
-        const auto &body = res._response.GetBody();
+        const auto &body = res.GetBody();
     }
 }
-else
-{
-    // DNS、连接、TLS、超时、Session 关闭等传输错误。
-}
+// 传输错误: DNS/连接/TLS/超时/Session 关闭等
 
-httpClient->Shutdown();
-CRYSTAL_DELETE(httpClient);
-```
-
-GET 的 `AddParam` 参数进入 Query；POST/PUT/PATCH 在未设置原始 Body 时按 `application/x-www-form-urlencoded` 编码。参数名和值分别进行 URL 编码。
-
-基础 URL 可以带路径：
-
-```cpp
-KERNEL_NS::HttpClient client("http://127.0.0.1:18080/api");
-client.SetNetworkEnv(ownerPoller, pollerMgr);
-auto res = co_await client.Request(new KERNEL_NS::HttpGet("health")); // /api/health
-```
-
-`HttpRequest::SetPath` 也接受完整 `http://` 或 `https://` URL，此时覆盖客户端基础 URL。
-
-### 2.2 即发即弃
-
-```cpp
-auto *client = new KERNEL_NS::HttpClient("http://127.0.0.1:18080");
-client->SetNetworkEnv(ownerPoller, pollerMgr);
-client->Request(new KERNEL_NS::HttpPost("/fire-and-forget"));
-
-// 程序退出前仍应调用 Shutdown，让在途请求按关闭流程结束。
 client->Shutdown();
-CRYSTAL_DELETE(client);
+// SmartPtr 析构走 Release(); 也可显式 client->Release()
 ```
 
-返回对象被忽略时只放弃等待权，不会取消 Pending。响应完成后由组件自行释放。
+- `Request` 调用后立即取得 `req` 所有权，成功/失败/丢弃返回值都不要再用或释放该请求。
+- GET 的 `AddParam` 进入 Query；POST/PUT/PATCH 在未设置原始 Body 时按 `application/x-www-form-urlencoded` 编码。
+- 基础 URL 可带路径：`http://host/api` + `HttpGet("health")` → `/api/health`；`SetPath` 也接受完整 `http://`/`https://` URL 覆盖基础 URL（此时仍要求客户端已按基础 URL 初始化好对应的 TLS 上下文）。
+- `SetTimeout` 是**唯一的总超时**：连接、TLS 握手、等待响应共享同一份剩余预算。超时只由它负责，**不要对 `Request` 返回的 `CoTask` 再调 `SetTimeout`**：任务级超时用 `ForceAwake` 打断协程，会与 Http 的等待/回收流程冲突（组件检测到会告警并忽略）。
 
-### 2.3 超时与 HTTPS
+### 2.2 必须 co_await（不支持即发即弃）
 
 ```cpp
-client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(10));
+auto res = co_await client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/post"));
+```
 
-// 默认开启证书和主机名校验，使用系统默认 CA。
+`CoTask` 默认在 initial suspend 挂起，协程体要等 `co_await` 才执行。因此**不能丢弃 `Request` 的返回值**：丢弃后请求不会发出，协程帧与其持有的请求对象会泄漏。超时也依赖协程体内的 `TimeWait`，丢弃后不存在任何客户端侧截止时间。
+
+需要"发出去不管结果"的场景请自行 `co_await` 后忽略结果，或把请求包进一个 `PostCaller` 里执行。
+
+程序退出前仍应调用 `Shutdown()`，让在途请求按关闭流程结束。
+
+### 2.3 HTTPS 与域名解析
+
+```cpp
+// 默认校验证书与主机名, 使用系统默认 CA
 client->SetTlsVerifyPeer(true);
-
-// 自签证书测试可指定 CA；仅测试环境也可显式关闭校验。
+// 自签证书测试: 指定 CA
 client->SetTlsVerifyPeer(true, "test-ca.pem");
-// client->SetTlsVerifyPeer(false);
+// 仅测试环境: 关闭校验
+client->SetTlsVerifyPeer(false);
 ```
 
-总超时覆盖连接、TLS 和响应等待；即使调用方不等待，网络侧定时器也会让请求结束。`HttpResult::_errCode` 表示传输结果，`_hasResponse` 表示是否收到最终 HTTP 响应。
-
-### 2.4 IPv6 与域名解析
-
-- URL 支持 IPv6 字面量括号形式，例如 `http://[::1]:18080`、`https://[240e::1]`；`Host` 头会自动补回方括号。
-- 域名解析地址族可配置，默认「优先 IPv6，解析不到时回退 IPv4」；首选族地址全部连接失败后，会在重试次数内切换到备选族地址。
-- 需要强制只走 IPv4（例如规避 IPv6 连通性问题）：
-
-```cpp
-client->SetIpv4Only(true);
-// 恢复默认策略
-client->SetIpv4Only(false);
-```
-
-- 需要更细粒度控制时使用 `SetIpPreference`，取值与 `KERNEL_NS::AddrIpConfig::IpPreference` 一致：
-
-```cpp
-client->SetIpPreference(KERNEL_NS::AddrIpConfig::Ipv4First); // 优先 IPv4，解析不到回退 IPv6
-client->SetIpPreference(KERNEL_NS::AddrIpConfig::Ipv6Only);  // 仅 IPv6
-```
-
-- 该配置只影响之后发起的请求，应在首次 `Request` 前设置，且与其他配置接口一样在 owner Poller 线程调用。
+- 需在 `Init()` 前设置；`Init()` 时按基础 URL 的 scheme 决定是否创建 TLS 上下文。
+- 域名解析默认「优先 IPv4，解析不到回退 IPv6」；`SetIpv4Only(true)` 只走 IPv4，`SetIpv4Only(false)` 恢复默认；更细粒度用 `SetIpPreference(AddrIpConfig::Ipv6Only / Ipv4First / Ipv6First)`。
+- IPv6 字面量用方括号：`http://[::1]:18080`，`Host` 头会自动补方括号。
 
 ## 3. 服务器
 
-### 3.1 多监听与协程路由
+### 3.1 初始化、多监听与协程路由
 
 ```cpp
-auto *server = new KERNEL_NS::HttpService();
-server->SetNetworkEnv(ownerPoller, pollerMgr);
+auto *server = KERNEL_NS::HttpServerFactory().Create()->CastTo<KERNEL_NS::IHttpServer>();
+server->SetPollerMgr(pollerMgr);      // 必须在 Init 之前
+server->SetPoller(ownerPoller);       // 必须在 Init 之前
+server->SetTlsCert("server.crt", "server.key");   // 需要 HTTPS 时必须, 纯 HTTP 可不设
 
-server->Get("/hello", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+server->Get("/hello", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
 {
-    // 可继续 co_await 数据库、RPC、CoDelay 等异步操作。
     res->SetHeader("Content-Type", "text/plain; charset=utf-8");
     res->SetBody("hello");
     co_return;
@@ -149,65 +113,78 @@ server->Post("/echo", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *r
     co_return;
 });
 
-// AddListen 在调用时立即提交，可忽略返回值；协程中也可等待监听回执。
-auto listenResult = co_await server->AddListen("http://127.0.0.1:18080");
-auto secondListen = co_await server->AddListen("http://127.0.0.1:18081");
+if(server->Init() != Status::Success || server->Start() != Status::Success)
+    return;
 
-server->Shutdown();
-CRYSTAL_DELETE(server);
+auto listen1 = co_await server->AddListen("http://127.0.0.1:18080");
+auto listen2 = co_await server->AddListen("https://127.0.0.1:18443");
 ```
 
-- 多次 `AddListen` 可监听不同 IP/端口。
-- 监听 URL 不允许域名、路径或 Query；例如使用 `http://0.0.0.0:18080`。
-- 路由是 `method + path` 精确匹配，未匹配时默认返回 404。
-- 每个 Session 有 FIFO 队列，前一个 handler 完成并投递响应后才处理下一个请求，防止 pipelined 响应乱序。
+- 组件必须 `Init()/Start()` 后才能 `AddListen`。
+- 监听 URL 不允许域名、路径或 Query；例如 `http://0.0.0.0:18080`。
+- 路由是 `method + path` 精确匹配；未匹配走 `SetNotFoundHandler`，默认 404。
+- 每个 Session 有 FIFO 队列（上限 `MAX_REQUEST_QUEUE_SIZE_PER_SESSION`），前一个 handler 完成并投递响应后才处理下一个请求，防止 pipelined 响应乱序。
 - handler 内的 `req`、`res` 由组件持有，禁止在 handler 返回后继续保存或使用。
+- 无证书时只能监听 `http://`；监听 `https://` 会返回 `Status::Http_HaveNoTlsContexts`。
 
-### 3.2 HTTPS 监听
-
-证书必须在首个 HTTPS 监听前配置：
+### 3.2 关闭与退出契约
 
 ```cpp
-auto *server = new KERNEL_NS::HttpService();
-server->SetNetworkEnv(ownerPoller, pollerMgr);
-server->SetTlsCert("server.crt", "server.key"); // PEM 证书链与私钥
-auto listenResult = co_await server->AddListen("https://127.0.0.1:18443");
+server->Shutdown();                       // 幂等、非阻塞, 只发起关闭
+while(!server->IsReadyExit())             // 必须等在 owner poller 上轮询
+    co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
+server->Release();                        // 此时才能释放
 ```
 
-当前服务级证书配置应用于该 `HttpService` 的 HTTPS 监听。TLS 最低版本为 1.2。
+`IsReadyExit()` 为真的条件（严格口径）：
 
-## 4. 所有权与关闭
+1. 已调用过 `Shutdown()`；
+2. `_sessions`（已接受连接）、监听 Session、未决监听全部为空；
+3. 没有正在执行的路由 handler 协程；
+4. 底层 bridge 里不再有存活会话。
 
-- `Request(req)` 调用后立即取得 `req` 所有权；成功、失败或即发即弃都不要再释放或访问该请求。
+注意：
+
+- `Shutdown()` 只发起关闭，`_sessions` 的摘除由 `SESSION_WILL_DESTROY` 事件驱动。
+- 优雅关闭会等待 Session 可发送数据排空，最长 `_closeMaxWaitMs`（默认 120 秒，测试可用 `SetGracefulCloseTimingForTest` 调整），期间 `IsReadyExit()` 为 false。
+- 未等 `IsReadyExit()` 就 `Release()` 会让仍在 I/O 线程上的会话访问已释放的 server/bridge/TLS 上下文（析构里只会打 WARN 并兜底 `Shutdown`，不会等待）。
+
+## 4. 所有权与弃用说明
+
+- `AddListen` 返回 `HttpListenResult`（传输/监听错误码 + 监听 Session Id 列表）；同样必须 `co_await`。
 - `HttpResult` 是值对象，响应保存在 `_response` 中，协程返回后可安全使用。
-- `AddListen` 返回 `HttpListenResult`，包含传输/监听错误码和监听 Session ID。
-- `Shutdown()` 是幂等、非阻塞关闭接口；对象析构也会调用。可以使用 `delete`/`CRYSTAL_DELETE`，或使用 `Release()`。
-- Shutdown 和析构必须在 owner Poller 所在线程执行。门面析构后，Pending、Session 和关闭 Timer 会通过引用计数维持内部 Runtime，最终在 owner 上延迟释放；门面析构不等于网络资源已同步释放。
-- 普通 Session 优雅关闭只在 HTTP Bridge 中向 owning I/O Poller 投递一次 Action，由该 Action 创建周期 `LibTimer`：默认每 5 秒检查 `HasDataToSend()`，无内核可见待发送数据后走现有 `CloseSession`，最长等待 120 秒后禁止继续写入并关闭；不扩展 `TcpPollerMgr`、IOCP/epoll 的关闭流程。已被其他路径标记为 `WillSessionClose` 的 Session 交还原有关闭流程，不重复接管。
-- 外部 owner Poller 与 PollerMgr 必须先于 HTTP 启动、后于所有 HTTP 延迟清理结束而销毁。应用退出时应先 Shutdown HTTP，继续驱动外部 Poller 直至连接和关闭 Timer 清理完成，再关闭 PollerMgr。
-- 配置接口（路由、TLS、Body 上限、基础 URL）应在首次请求或监听前完成，不要在运行中并发修改。
+- 配置接口（路由、TLS、Body 上限、基础 URL、超时）应在首次请求/监听前完成，不要运行中并发修改。
+- `Request` / `AddListen` 都是惰性协程，必须 `co_await`；丢弃返回值请求不会发出（见 §2.2）。
+- **客户端关闭与释放**：
+  1. `Shutdown()` 完成在途请求、清空 bridge 上的所有回调（回调都捕获了 client），并对所有 Session 做**优雅关闭**（请求不一定已全部发出，要等可发送数据排空；最长 `_closeMaxWaitMs`）。
+  2. `~HttpClient` 不阻塞释放 bridge 与 TLS 上下文：它们在 owner poller 上由一个周期 `LibTimer` 轮询释放，条件是**所有 Session 已销毁且所有请求驱动协程已退出**（会话关闭是投递到 I/O poller 异步完成的）；最长等待 `_closeMaxWaitMs`，超时仍未清空会打 ERROR 后强制释放。
+  3. 因此 `~HttpClient` 返回时网络资源可能还在延迟释放中，但不会再回调已释放的 client；`Shutdown()` 仍然是推荐的显式关闭入口。
 
 ## 5. 工厂与宿主组件
 
-简单使用场景可以直接 `new`。需要接入 `CompHostObject` 时可注册：
+简单场景可直接 `HttpServerFactory().Create()` / `HttpClientFactory::Create(...)`。需要接入 `CompHostObject` 时注册工厂：
 
 ```cpp
 void MyHost::OnRegisterComps()
 {
-    RegisterComp<KERNEL_NS::HttpServiceFactory>();
+    RegisterComp<KERNEL_NS::HttpServerFactory>();
     // 或 RegisterComp<KERNEL_NS::HttpClientFactory>();
 }
 ```
 
-然后按接口获取 `IHttpService` / `IHttpClient`，并在 owner Poller 上调用 `SetNetworkEnv`。工厂创建的空 URL 客户端还需要先调用 `SetBaseUrl`。
+然后按接口获取 `IHttpServer` / `IHttpClient`，并在 owner Poller 上完成 `SetPoller/SetPollerMgr` 与 `Init`。
 
 ## 6. 当前边界
 
-- 客户端首版为每请求一个 TCP/TLS 连接，没有 Keep-Alive 连接池和 HTTP pipelining。
-- 域名解析默认 IPv6 优先、失败回退 IPv4；监听地址仍必须是 IP 字面量，监听 `http://[::]` 时未显式设置 `IPV6_V6ONLY`（双栈行为取决于系统默认），也不支持 IPv6 zone id（如 `[fe80::1%25eth0]`）。
-- 不支持 HTTP/2、HTTP/3、WebSocket、代理、自动重定向和 multipart 解析。
-- 支持接收 chunked；发送整包 chunked 可通过 `SetChunked(true)`，暂未提供流式 chunk 发送 API。
-- 报文默认上限：Header 64KB、Body 16MB，可通过 `SetMaxBodyBytes` 调整 Body 上限。
-- 本组件不抛业务异常，错误通过 `Status` 和结果对象返回。
+- 客户端为每请求一条 TCP/TLS 连接，没有 Keep-Alive 连接池与 HTTP pipelining。
+- 不支持即发即弃：`Request`/`AddListen` 必须 `co_await`（惰性协程，丢弃返回值不会执行）。
+- 不支持 HTTP/2、HTTP/3、WebSocket、代理、自动重定向、multipart 解析。
+- 支持接收 chunked；发送整包 chunked 用 `SetChunked(true)`（此时不会输出 `Content-Length`），暂无流式 chunk 发送 API。
+- 报文默认上限：Header 64KB、Body 16MB（`SetMaxBodyBytes` 可调）。
+- Header 名/值与响应状态短语会剥离 `\r`/`\n`，避免报文拆分注入。
+- **服务端读超时**：每个服务端会话有一个 `LibTimer`，按"两个阶段"给空闲上限——header 阶段 `READ_HEADER_TIMEOUT_MS`（默认 10s），body 阶段 `READ_BODY_TIMEOUT_MS`（默认 60s，每次收到数据重新计时）。**报文收全后停止计时**，所以不会打断慢 handler，空闲 keep-alive 也不计时；超时（连上不发数据、半包 header/body、TLS 握手不推进）投递 `PostCloseSession` 关会话。可用 `SetReadTimeout(headerMs, bodyMs)` 调整（0 = 关闭对应阶段，只影响之后建立的会话）。客户端不启用该定时器，响应等待由 `Request` 的总超时负责。
+- 请求侧硬化：HTTP/1.1 缺 `Host` 直接拒绝；重复的 `Content-Length`/`Transfer-Encoding` 直接拒绝（请求走私）；absolute-form 请求行（`GET http://host/path`）只取 path/query 做路由。明文解析失败时会**尽力**回 `400 Bad Request`（body 超限回 `413 Payload Too Large`），随后关闭连接；TLS 会话不在错误路径上再写响应。
+- 域名解析默认 IPv4 优先、解析不到回退 IPv6（`SetIpPreference`/`SetIpv4Only` 可改）；监听地址必须是 IP 字面量，不支持 IPv6 zone id。
+- 本组件不抛业务异常，错误通过 `Status` 与结果对象返回。
 
-测试入口位于 `testsuit/testsuit/testinst/TestHttp.cpp`。Windows 构建后可在输出目录执行 `testsuit_debug.exe --http-only`，独立运行 HTTP/HTTPS、64 路并发、CoLocker 结果等待、即发即弃、优雅关闭及 Runtime 延迟释放回归。
+测试入口：`testsuit/testsuit/testinst/TestHttp.cpp`；Windows 构建后在输出目录执行 `testsuit_debug.exe --http-only`。

@@ -344,8 +344,13 @@ Int32 UnifiedService::_OnServiceCompsCreated()
     _updateTimer = KERNEL_NS::LibTimer::NewThreadLocal_LibTimer();
     _updateTimer->SetTimeOutHandler(this, &UnifiedService::_OnFrameTimer);
 
+    auto *config = _pollerMgr->GetConfig();
+
     auto sessionBridge = GetComp<KERNEL_NS::ISessionBridge>();
     sessionBridge->SetPoller(_poller);
+    sessionBridge->SetNetConfig(*config);
+    sessionBridge->SetTcpPollerMgr(_tcpPollerMgr);
+    sessionBridge->SetPollerMgr(_pollerMgr);
 
     auto err = _OnUnifiedServiceCompsCreated();
     if (err != Status::Success)

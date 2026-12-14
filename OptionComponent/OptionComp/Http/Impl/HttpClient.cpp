@@ -29,6 +29,8 @@
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpClient.h>
 #include <kernel/comp/Utils/RttiUtil.h>
+#include <kernel/comp/LibTime.h>
+#include <kernel/comp/Coroutines/CoDelay.h>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 
 #include "HttpPendingRequest.h"
@@ -36,7 +38,8 @@
 #include "service/common/EventParams.h"
 
 KERNEL_BEGIN
-    HttpClient::HttpClient(IPollerMgr *pollerMgr, const LibString &url)
+
+HttpClient::HttpClient(IPollerMgr *pollerMgr, const LibString &url)
     :_pollerMgr(pollerMgr)
 {
     SetBaseUrl(url);
@@ -44,8 +47,59 @@ KERNEL_BEGIN
 
 HttpClient::~HttpClient()
 {
-    //TODO:
+    // 先发起关闭: 完成在途请求、摘掉回调、优雅关闭会话
     Shutdown();
+
+    // 释放后会话仍在 I/O 线程异步关闭, 必须摘掉本对象的会话销毁监听, 否则事件会打到已释放的 client
+    if(_ownerPoller && _sessionDestroyListenerStub)
+    {
+        _ownerPoller->GetEventManager()->RemoveListener(_sessionDestroyListenerStub);
+        _sessionDestroyListenerStub = 0;
+    }
+
+    if(!_active.empty())
+        CLOG_ERROR("release http client with pendings:%llu, network callback may touch released object", static_cast<UInt64>(_active.size()));
+
+    auto *bridge = _sessionBridge;
+    auto *tlsContext = _tlsContext;
+    _sessionBridge = NULL;
+    _tlsContext = NULL;
+    if(!bridge && !tlsContext)
+        return;
+
+    if(!bridge)
+    {
+        // 没有 bridge 时 TLS 上下文没有会话在用, 直接释放
+        HttpTlsContext::DeleteThreadLocal_HttpTlsContext(tlsContext);
+        return;
+    }
+
+    // 会话关闭是投递到 I/O poller 异步完成的, 这里 post 一个异步协程轮询等待
+    // "会话清空 + 请求驱动协程退出"后再释放 bridge(内含协议栈)与 TLS 上下文, 不阻塞 owner poller
+    // 截止时间要比优雅关闭的兜底时间更长, 让优雅关闭先走完
+    const Int64 deadLineMs = LibTime::NowMilliTimestamp() + _closeMaxWaitMs + 5000;
+    PostCaller([bridge, tlsContext, deadLineMs]() -> CoTask<void>
+    {
+        while(((bridge->GetLiveSessionCount() != 0) || (bridge->GetInFlightDriverCount() != 0)))
+        {
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+        }
+
+        if((bridge->GetLiveSessionCount() != 0) || (bridge->GetInFlightDriverCount() != 0))
+        {
+            CLOG_ERROR_GLOBAL(HttpClient, "release http bridge while sessions:%llu, drivers:%d still alive"
+                , bridge->GetLiveSessionCount(), bridge->GetInFlightDriverCount());
+        }
+
+        bridge->WillClose();
+        bridge->Close();
+        bridge->Release();
+
+        if(tlsContext)
+            HttpTlsContext::DeleteThreadLocal_HttpTlsContext(tlsContext);
+
+        co_return;
+    });
 }
 
 void HttpClient::Release()
@@ -84,7 +138,7 @@ void HttpClient::SetIpPreference(Int32 preference)
 
 void HttpClient::SetIpv4Only(bool enable)
 {
-    _ipPreference = enable ? static_cast<Int32>(AddrIpConfig::Ipv4Only) : static_cast<Int32>(AddrIpConfig::Ipv6First);
+    _ipPreference = enable ? static_cast<Int32>(AddrIpConfig::Ipv4Only) : static_cast<Int32>(AddrIpConfig::Ipv4First);
 }
 
 void HttpClient::SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile)
@@ -132,21 +186,41 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
         co_return res;
     }
 
+    if(_closing)
+    {
+        CLOG_ERROR("http client is closing, url:%s req:%s", _baseUrl.ToString().c_str(), req->GetPath().c_str());
+        res._errCode = Status::Http_SessionClosed;
+        co_return res;
+    }
+
     // 解析url
     HttpUrl url;
-    Int32 err = _closing ? Status::Http_SessionClosed : _ResolveRequestUrl(req.AsSelf(), url);
+    Int32 err = _ResolveRequestUrl(req.AsSelf(), url);
     if(err != Status::Success)
     {
-        CLOG_ERROR("_ResolveRequestUrl fail err:%d or is closing:%d, url:%s, req:%s", err, _closing, _baseUrl.ToString().c_str(), req->GetPath().c_str());
+        CLOG_ERROR("_ResolveRequestUrl fail err:%d, url:%s, req:%s", err, _baseUrl.ToString().c_str(), req->GetPath().c_str());
         res._errCode = err;
         co_return res;
     }
 
+    // 超时统一由 HttpClient::SetTimeout 负责(唯一超时源), 不接受对返回的 CoTask 再 SetTimeout:
+    // 两个超时源会互相冲突, 且任务级超时是靠 ForceAwake 打断协程, 会与 Http 的等待/回收流程打架.
+    // 检测到误用就摘掉它的定时器并告警, 回退到 client 超时
+    if(auto *selfParam = KERNEL_NS::CoTaskParam::GetCurrentCoParam(); (selfParam != NULL) && selfParam->_endTime)
+    {
+        CLOG_ERROR("do not SetTimeout on http request task, timeout is managed by HttpClient::SetTimeout, ignore it. url:%s"
+            , _baseUrl.ToString().c_str());
+        if(selfParam->_timeout)
+            selfParam->_timeout->Cancel();
+    }
+
     // 未决请求
+    auto nowTime = LibTime::NowMilliTimestamp();
     SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending = HttpPendingRequest::NewThreadLocal_HttpPendingRequest();
     pending->_request = req.pop();
     pending->_url = url;
     pending->_timeout = _timeout;
+    pending->_deadLineMs =  nowTime + _timeout.GetTotalMilliSeconds();
     _active.insert(pending);
 
     // 异步请求
@@ -155,10 +229,13 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
         co_await _DriveRequest(pending);
     });
 
-    // 等待response返回
+    // 等待response返回(用剩余预算, 连接/握手/Https 都算在同一次超时里)
     Int32 waitErr = Status::Success;
     if(!pending->IsCompleted())
-        waitErr = co_await pending->_resultLocker->TimeWait(_timeout);
+    {
+        const Int64 leftMs = std::max<Int64>(1, pending->_deadLineMs - nowTime);
+        waitErr = co_await pending->_resultLocker->TimeWait(TimeSlice::FromMilliSeconds(leftMs));
+    }
 
     // request完成
     if(pending->IsCompleted())
@@ -166,10 +243,9 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
         co_return std::move(pending->_result);
     }
 
-    // 没完成就是超时
+    // 调用方等不到(总超时): 按超时结束请求, 回收 session
     res._errCode = waitErr == Status::Success ? Status::CoTaskTimeout : waitErr;
     _CompleteRequest(pending, Status::CoTaskTimeout);
-
     co_return res;
 }
 
@@ -182,13 +258,16 @@ bool HttpClient::IsOwnerThread() const
 void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, const HttpResponse *response)
 {
     if(!pending->Complete(errCode, response))
+    {
         return;
+    }
     
     if(pending->_handshakeLocker)
         pending->_handshakeLocker->Broadcast();
     if(pending->_sessionId)
     {
         _sessionRefPending.erase(pending->_sessionId);
+        // 关闭中走优雅关闭: 请求不一定已经全部发出, 要等可发送数据排空再关
         if(_closing)
             _sessionBridge->CloseSessionGracefully(pending->_sessionId, _closeCheckIntervalMs, _closeMaxWaitMs);
         else
@@ -217,11 +296,20 @@ void HttpClient::Shutdown()
         _CompleteRequest(pending, Status::Http_SessionClosed);
 
     if(_sessionBridge)
+    {
+        // 先摘掉所有回调(其中都捕获了 this), 保证释放后网络线程不会再回调本对象
+        _sessionBridge->ClearHandlers();
+        // 客户端必须优雅关闭: 请求不一定已经全部发出, 要等可发送数据排空再真正关会话
         _sessionBridge->CloseAllSessions(true, _closeCheckIntervalMs, _closeMaxWaitMs);
+    }
 }
 
 Int32 HttpClient::Init()
 {
+    // 重复 Init 会重建 tls 上下文/session bridge 并重复注册监听, 这里保持幂等
+    if(_isInited)
+        return Status::Success;
+
     if(UNLIKELY(!_pollerMgr))
     {
         CLOG_ERROR("have no owner poller, poller mgr");
@@ -266,12 +354,13 @@ Int32 HttpClient::Init()
         _sessionBridge->SetTlsContext(_tlsContext);
     _sessionBridge->SetNetConfig(*config);
     _sessionBridge->SetTcpPollerMgr(tcpPollerMgr);
+    _sessionBridge->SetPollerMgr(_pollerMgr);
     _sessionBridge->SetPoller(_ownerPoller);
     _sessionBridge->SetMaxBodyBytes(_maxBodyBytes);
 
     // 会话创建
     auto eventMgr = _ownerPoller->GetEventManager();
-    eventMgr->AddListener(EventEnums::SESSION_WILL_DESTROY, this, &HttpClient::_OnSessionDestroyEv);
+    _sessionDestroyListenerStub = eventMgr->AddListener(EventEnums::SESSION_WILL_DESTROY, this, &HttpClient::_OnSessionDestroyEv);
 
     // sessio bridge 回调
     auto response = [this](UInt64 sessionId, HttpResponse *res)
@@ -313,14 +402,12 @@ Int32 HttpClient::Init()
 void HttpClient::_OnSessionDestroyEv(LibEvent *ev)
 {
     auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
-    auto closeReason = ev->GetParam(EventParams::SESSION_CLOSE_REASON).AsInt32();
 
     auto iter = _sessionRefPending.find(sessionId);
     if(iter == _sessionRefPending.end())
         return;
     
     auto pending = iter->second;
-    pending->_closeReason = closeReason;
     if(!pending->_requestSent)
     {
         _sessionRefPending.erase(iter);
@@ -397,6 +484,12 @@ Int32 HttpClient::_ResolveRequestUrl(HttpRequest *request, HttpUrl &out)
             request->SetPath(path);
         }
     }
+    // 单请求可以用完整 url 覆盖基础 url, 但 TLS 上下文只在 Init 时按基础 url 创建
+    if(out._isTls && !_tlsContext)
+    {
+        CLOG_ERROR("request url is https but client have no tls context, url:%s", out.ToString().c_str());
+        return Status::Http_HaveNoTlsContexts;
+    }
     request->SetHeader("Host", out.MakeHostHeader());
     request->SetKeepAlive(false);
     return Status::Success;
@@ -405,25 +498,30 @@ Int32 HttpClient::_ResolveRequestUrl(HttpRequest *request, HttpUrl &out)
 
 CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending)
 {
+    // 捕获 bridge 而不是每次走 this->_sessionBridge: client 析构后 bridge 由延迟释放保证活到
+    // 所有会话关闭与驱动协程退出, 本协程恢复时只碰 bridge/pending 就不会踩到已释放的 client
+    auto *bridge = _sessionBridge;
+    bridge->AddDriver();
+
     do
     {
         if(pending->IsCompleted())
             break;
 
-        // 发起连接
-        const Int64 timeoutMs = std::max<Int64>(1, std::min<Int64>(1000, pending->_timeout.GetTotalMilliSeconds()));
+        // 发起连接(用剩余预算, 不再固定截断到 1 秒)
+        const Int64 timeoutMs = std::max<Int64>(1, pending->_deadLineMs - LibTime::NowMilliTimestamp());
         auto targetAddr = pending->_url.MakeAddrConfig();
         targetAddr._ipPreference = static_cast<AddrIpConfig::IpPreference>(_ipPreference);
-        auto connectResult = co_await _sessionBridge->AsyncConnect(targetAddr, pending->_url._port
+        auto connectResult = co_await bridge->AsyncConnect(targetAddr, pending->_url._port
             , pending->_url._isTls ? HttpProtocolStackType::HTTPS : HttpProtocolStackType::HTTP
             , AddrIpConfig(), 0, PacketOptions(), 1, timeoutMs, NULL);
 
         // 请求完成
         if(pending->IsCompleted())
         {
-            // 优雅关闭连接
+            // 请求可能还有数据没发完, 走优雅关闭
             if(connectResult._errCode == Status::Success)
-                _sessionBridge->CloseSessionGracefully(connectResult._sessionId, _closeCheckIntervalMs, _closeMaxWaitMs);
+                bridge->CloseSessionGracefully(connectResult._sessionId, _closeCheckIntervalMs, _closeMaxWaitMs);
 
             CLOG_DEBUG("http pending request is completed url:%s", pending->_url.ToString().c_str());
             break;
@@ -440,7 +538,7 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
 
         // 连接请求完成获取session信息
         pending->_sessionId = connectResult._sessionId;
-        auto sessionInfo = _sessionBridge->GetSessionInfo(connectResult._sessionId);
+        auto sessionInfo = bridge->GetSessionInfo(connectResult._sessionId);
         if(!sessionInfo)
         {
             CLOG_DEBUG("http pending request session not exists session id:%llu, connectResult err:%d url:%s", connectResult._sessionId, connectResult._errCode, pending->_url.ToString().c_str());
@@ -459,7 +557,7 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
         {
             pending->_handshakeLocker = CoLocker::NewThreadLocal_CoLocker();
             // 初始化tls 客户端
-            if(!_sessionBridge->StartTlsClient(pending->_sessionId, pending->_url._host))
+            if(!bridge->StartTlsClient(pending->_sessionId, pending->_url._host))
             {
                 CLOG_DEBUG("http pending request StartTlsClient fail session id:%llu, connectResult err:%d url:%s", connectResult._sessionId, connectResult._errCode, pending->_url.ToString().c_str());
 
@@ -482,7 +580,7 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
 
         if(pending->IsCompleted())
             break;
-        if(!_sessionBridge->SendHttpMsg(pending->_sessionId, pending->_request.pop()))
+        if(!bridge->SendHttpMsg(pending->_sessionId, pending->_request.pop()))
         {
             _CompleteRequest(pending, Status::Http_SessionClosed);
             break;
@@ -495,6 +593,8 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
         pending->_handshakeLocker->Release();
         pending->_handshakeLocker = NULL;
     }
+
+    bridge->RemoveDriver();
     co_return;
 }
 

@@ -53,6 +53,7 @@ KERNEL_BEGIN
     ,_bridgePoller(NULL)
     ,_netConfig(NULL)
     ,_tcpPollerMgr(NULL)
+    ,_pollerMgr(NULL)
     ,_eventMgr(NULL)
 {
         

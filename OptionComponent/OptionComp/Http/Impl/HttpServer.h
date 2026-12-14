@@ -57,6 +57,7 @@ public:
     void SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) override;
     void SetTlsCert(const LibString &certFile, const LibString &keyFile) override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
+    void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs) override;
 
     // 外部在即将结束服务时务必调用Shutdown
     void Shutdown() override;
@@ -104,6 +105,9 @@ private:
     HttpTlsContext *_tlsContext = NULL;
 
     UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
+    // 读超时(毫秒), 0 表示对应阶段不限制
+    Int64 _readHeaderTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS);
+    Int64 _readBodyTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS);
     // 证书等
     LibString _certFile;
     LibString _keyFile;
@@ -111,6 +115,11 @@ private:
     Int64 _closeCheckIntervalMs = 5000;
     Int64 _closeMaxWaitMs = 120000;
     bool _closing = false;
+    // owner poller 上的会话事件监听; 释放前必须摘除, 否则事件会打到已释放的 server
+    UInt64 _sessionCreatedListenerStub = 0;
+    UInt64 _sessionWillDestroyListenerStub = 0;
+    // 正在跑的路由 handler 协程数量, IsReadyExit 需要等它归零
+    Int32 _inFlightHandlers = 0;
 
     std::unordered_map<LibString, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *> _routes;
     IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *_notFoundHandler = NULL;

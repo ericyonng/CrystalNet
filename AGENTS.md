@@ -138,6 +138,14 @@ KERNEL_END
 | 宏 | `KERNEL_` / `CRYSTAL_` 前缀（对象池宏除外） | `KERNEL_EXPORT`、`CRYSTAL_DELETE`、`POOL_CREATE_OBJ_DEFAULT` |
 | 枚举 | PascalCase，`: Int32` 指定底层类型 | `enum StatusEnum : Int32` |
 
+### 2.2.1 接口类与对象池（唯一允许的例外）
+
+- 接口类默认只声明纯虚接口与极少量内联转发，不得携带业务实现。
+- **唯一例外**：具体实现类以 `POOL_CREATE_OBJ_DEFAULT_P1/P2/P3/P4(接口类, 实现类)` 池化派生时，接口类**必须**挂对应的 `POOL_CREATE_OBJ_DEFAULT*` 宏。
+- 原因：派生宏会展开出 `this->ObjPoolCollect_<接口类>(collector)` 与 `this->ObjPoolCollectThreadLocal_<接口类>(collector)`（见 `kernel/include/kernel/comp/memory/Defs/Defs.h` 的 `*_ADD_PARANT`），这两个函数只由父类自己的池化宏生成；缺失即编译失败，对象池统计/自检链也会断。
+- 抽象接口挂池化宏不会实例化抽象类（`New_/NewThreadLocal_<接口类>` 是模板，未被调用就不实例化），因此是安全的；但**禁止**对抽象接口调用 `New_/NewThreadLocal_<接口名>`，创建一律走工厂 + 实现类的 `NewByAdapter_实现类`。
+- 参考实现：`OptionComponent/OptionComp/Http/Interface/IHttpClient.h` 的 `POOL_CREATE_OBJ_DEFAULT(IHttpClient)` ↔ `Impl/HttpClient.h` 的 `POOL_CREATE_OBJ_DEFAULT_P1(IHttpClient, HttpClient)`；`IHttpServer`/`HttpServer` 同理（池化链：`IObject` → `CompObject` → `CompHostObject` → `IHttpServer` → `HttpServer`）。
+
 ### 2.3 错误码
 
 - **函数通过 `Int32` 返回值报告错误**，返回值为 `kernel/include/kernel/common/status.h` 中 `Status::StatusEnum` 的常量（`Status::Success = 0` 成功，其余为错误码）。
@@ -438,7 +446,7 @@ auto *log = GetComp<LibLog>();
 
 ## 6. 速查清单（每次提交前自检）
 
-1. 头文件在 `kernel/include/`、实现在 `kernel/source/`，新组件在 `comp/` 独立子目录
+1. 头文件在 `kernel/include/`、实现在 `kernel/source/`，新组件在 `comp/` 独立子目录；接口类若作为池化基类（`POOL_CREATE_OBJ_DEFAULT_P1(接口类, 实现类)`）必须挂池化宏（§2.2.1）
 2. 对外符号带 `KERNEL_EXPORT`
 3. 全部代码包裹在 `KERNEL_BEGIN`/`KERNEL_END`，外部引用带 `KERNEL_NS::`
 4. 日志只用 `CLOG_XXX`，无 printf/std::cout

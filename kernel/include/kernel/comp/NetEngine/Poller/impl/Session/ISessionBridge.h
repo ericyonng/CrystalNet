@@ -47,6 +47,7 @@ struct NetConfig;
 class TcpPollerMgr;
 class EventManager;
 class LibPacket;
+class IPollerMgr;
 
 // session 桥接器, 如果是Listener 那么给Accept产生的SessionBridge, 如果是Connect创建的，由发起Connect方提供
 class KERNEL_EXPORT ISessionBridge : public CompObject
@@ -110,6 +111,7 @@ public:
         );
 
     void SetTcpPollerMgr(TcpPollerMgr *tcpMgr);
+    void SetPollerMgr(IPollerMgr *pollerMgr);
     
 protected:
     Int32 _OnInit() override;
@@ -132,6 +134,7 @@ protected:
     Poller *_bridgePoller;
     NetConfig *_netConfig;
     TcpPollerMgr *_tcpPollerMgr;
+    IPollerMgr *_pollerMgr;
     std::unordered_map<Int32, KERNEL_NS::IDelegate<void, KERNEL_NS::PollerEvent *&> *> _pollerEventHandler;
     KERNEL_NS::EventManager *_eventMgr;
 };
@@ -140,6 +143,12 @@ ALWAYS_INLINE void ISessionBridge::SetTcpPollerMgr(TcpPollerMgr *tcpMgr)
 {
     _tcpPollerMgr = tcpMgr;
 }
+
+ALWAYS_INLINE void ISessionBridge::SetPollerMgr(IPollerMgr *pollerMgr)
+{
+    _pollerMgr = pollerMgr;
+}
+
 
 template<typename ObjType>
 ALWAYS_INLINE void ISessionBridge::Subscribe(Int32 eventType, ObjType *obj, void (ObjType::*handler)(KERNEL_NS::PollerEvent *&))

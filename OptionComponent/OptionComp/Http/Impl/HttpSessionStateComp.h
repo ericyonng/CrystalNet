@@ -38,6 +38,7 @@ KERNEL_BEGIN
 struct SessionStateImpl;
 class HttpTlsContext;
 class LibSession;
+class TcpPollerMgr;
 
 class HttpSessionStateComp : public CompObject
 {
@@ -54,13 +55,19 @@ public:
     const SessionStateImpl *GetStateImpl() const;
 
     void SetSession(LibSession *session);
+    // 读超时需要把超时会话投递关闭到所属 I/O poller
+    void SetTcpPollerMgr(TcpPollerMgr *tcpPollerMgr);
+    // 读超时(毫秒), 0 表示对应阶段不限制; 必须在 Start 之前设置
+    void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs);
     
 private:
     virtual Int32 _OnInit() override;
+    virtual Int32 _OnStart() override;
     virtual void _OnWillClose() override;
 
     SessionStateImpl *_impl;
-    LibSession *_session;
+    LibSession *_session = NULL;
+    TcpPollerMgr *_tcpPollerMgr = NULL;
 };
 
 ALWAYS_INLINE SessionStateImpl *HttpSessionStateComp::GetStateImpl()
@@ -76,6 +83,11 @@ ALWAYS_INLINE const SessionStateImpl *HttpSessionStateComp::GetStateImpl() const
 ALWAYS_INLINE void HttpSessionStateComp::SetSession(LibSession *session)
 {
     _session = session;
+}
+
+ALWAYS_INLINE void HttpSessionStateComp::SetTcpPollerMgr(TcpPollerMgr *tcpPollerMgr)
+{
+    _tcpPollerMgr = tcpPollerMgr;
 }
 
 KERNEL_END
