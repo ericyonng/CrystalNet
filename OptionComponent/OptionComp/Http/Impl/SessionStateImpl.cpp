@@ -50,6 +50,7 @@ SessionStateImpl::SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UI
 ,_readTimer(NULL)
 ,_readHeaderTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS))
 ,_readBodyTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS))
+,_idleTimeoutMs(static_cast<Int64>(HttpDefaultLimit::IDLE_TIMEOUT_MS))
 ,_handshakeStarted(false)
 ,_handshaked(false)
 ,_handshakeNotified(false)

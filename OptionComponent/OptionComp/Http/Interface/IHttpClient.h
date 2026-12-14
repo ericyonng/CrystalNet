@@ -47,6 +47,14 @@ class IHttpClient
     
 public:
     // client需要Init后才能使用,Init建议不要在运行时Init, 应该在程序启动时加载, 避免加载ca证书耗时, 并且client可以重复使用
+    // keep-alive 连接池(默认开启): 同一 scheme://host:port 复用会话, 空闲超过 idleTimeoutMs 关闭
+    virtual void SetKeepAlivePool(bool enable) = 0;
+    virtual void SetPoolIdleTimeout(Int64 idleTimeoutMs) = 0;
+    virtual void SetPoolMaxIdlePerHost(Int32 maxIdlePerHost) = 0;
+    // 观测: 池中空闲会话数 / 复用次数
+    virtual Int32 GetPooledSessionCountForTest() const = 0;
+    virtual Int32 GetReusedSessionCountForTest() const = 0;
+
     virtual Int32 Init() = 0;
     
     // 设置请求超时

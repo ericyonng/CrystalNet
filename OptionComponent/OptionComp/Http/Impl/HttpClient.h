@@ -31,6 +31,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include <OptionComp/Http/Interface/IHttpClient.h>
 
 #include "HttpUrl.h"
@@ -63,6 +65,12 @@ public:
     void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs);
 #endif
 
+    void SetKeepAlivePool(bool enable) override;
+    void SetPoolIdleTimeout(Int64 idleTimeoutMs) override;
+    void SetPoolMaxIdlePerHost(Int32 maxIdlePerHost) override;
+    Int32 GetPooledSessionCountForTest() const override;
+    Int32 GetReusedSessionCountForTest() const override;
+
     
     CoTask<HttpResult> Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req) override;
 
@@ -80,7 +88,15 @@ private:
     void _OnTlsResult(UInt64 sessionId, Int32 errCode);
     void _OnStackClosed(UInt64 sessionId, Int32 errCode);
     Int32 _ResolveRequestUrl(HttpRequest *request, HttpUrl &out);
+    // 按需创建客户端 TLS 上下文(http base 跟随 https 重定向时用), 必须在 owner poller 上调用
+    Int32 _EnsureTlsContext();
     CoTask<void> _DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending);
+    LibString _MakePoolKey(const HttpUrl &url) const;
+    bool _TakeIdleSession(const LibString &key, UInt64 &sessionId, UInt64 &pollerId);
+    void _ReturnIdleSession(const LibString &key, UInt64 sessionId, UInt64 pollerId);
+    void _RemoveIdleSession(UInt64 sessionId);
+    void _CleanupIdleSessions();
+    void _CloseAllIdleSessions();
 
 private:
     Poller *_ownerPoller = NULL;
@@ -103,6 +119,21 @@ private:
     TimeSlice _timeout = TimeSlice::FromSeconds(30);
     // 优先解析ipv4
     Int32 _ipPreference = AddrIpConfig::Ipv4First;
+    struct HttpIdleSession
+    {
+        UInt64 _sessionId = 0;
+        UInt64 _pollerId = 0;
+        Int64 _lastUsedMs = 0;
+    };
+
+    // keep-alive 连接池: key = scheme://host:port
+    bool _keepAlivePool = true;
+    Int64 _poolIdleTimeoutMs = 55000;
+    Int32 _poolMaxIdlePerHost = 8;
+    Int32 _reusedSessionCount = 0;
+    LibTimer *_poolSweepTimer = NULL;
+    std::unordered_map<LibString, std::vector<HttpIdleSession>> _idleSessions;
+
     std::set<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> _active;
     std::unordered_map<UInt64, SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> _sessionRefPending;
 };

@@ -59,6 +59,8 @@ public:
     void SetTcpPollerMgr(TcpPollerMgr *tcpPollerMgr);
     // 读超时(毫秒), 0 表示对应阶段不限制; 必须在 Start 之前设置
     void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs);
+    // keep-alive 空闲超时(毫秒), 0 表示不限
+    void SetIdleTimeout(Int64 idleTimeoutMs);
     
 private:
     virtual Int32 _OnInit() override;

@@ -34,6 +34,7 @@
 #include <OptionComp/Http/HttpDefs.h>
 #include <OptionComp/Http/HttpMessage.h>
 #include <OptionComp/Http/HttpRequest.h>
+#include <OptionComp/Http/HttpUriEncode.h>
 #include <OptionComp/Http/HttpResponse.h>
 #include <OptionComp/Http/HttpResult.h>
 #include <OptionComp/Http/Interface/IHttpClient.h>

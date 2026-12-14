@@ -32,6 +32,7 @@
 #pragma once
 
 #include <OptionComp/Http/HttpMessage.h>
+#include <OptionComp/Http/HttpUriEncode.h>
 #include <vector>
 
 KERNEL_BEGIN
@@ -54,7 +55,11 @@ public:
     void SetQuery(const LibString &query);
     const LibString &GetQuery() const;
     void AddParam(const LibString &name, const LibString &value);
+    // 追加 RFC3986 编码的 query 参数(空格 %20, 平台签名场景用这个, 不要用 AddParam)
+    void AddQueryParamRfc3986(const LibString &name, const LibString &value);
     void ClearParams();
+    // multipart/form-data: 添加表单文件/字段; 首次调用会生成 boundary 并设置 Content-Type
+    void AddFormFile(const LibString &field, const LibString &fileName, const LibString &contentType, const LibString &data);
     LibString BuildRequestTarget() const;
     LibString BuildFormBody() const;
     LibString Serialize() const override;
@@ -64,6 +69,18 @@ private:
     LibString _path;
     LibString _query;
     std::vector<std::pair<LibString, LibString>> _params;
+
+    struct FormFile
+    {
+        LibString _field;
+        LibString _fileName;
+        LibString _contentType;
+        LibString _data;
+    };
+
+    LibString BuildMultipartBody() const;
+    LibString _boundary;
+    std::vector<FormFile> _files;
 };
 
 class HttpGet : public HttpRequest

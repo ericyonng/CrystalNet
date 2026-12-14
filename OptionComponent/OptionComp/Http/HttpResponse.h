@@ -32,6 +32,7 @@
 #pragma once
 
 #include <OptionComp/Http/HttpMessage.h>
+#include <kernel/comp/Delegate/IDelegate.h>
 
 KERNEL_BEGIN
 
@@ -41,7 +42,7 @@ class HttpResponse : public HttpMessage
     
 public:
     HttpResponse();
-    ~HttpResponse() override = default;
+    ~HttpResponse() override;
 
     virtual void Release() override;
 
@@ -53,10 +54,16 @@ public:
     bool IsSuppressBody() const;
     LibString Serialize() const override;
 
+    // 流式响应体: producer 每次产出一块(空块表示结束), 由 SendHttpMsg 按 chunked 分块发送
+    using BodyStream = IDelegate<Int32, LibString &>;
+    void SetBodyStream(BodyStream *stream);
+    BodyStream *GetBodyStream() const;
+
 private:
     Int32 _statusCode;
     LibString _reason;
     bool _suppressBody;
+    BodyStream *_bodyStream = NULL;
 };
 
 KERNEL_END

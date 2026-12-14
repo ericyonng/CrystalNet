@@ -77,6 +77,9 @@ HttpServer::~HttpServer()
     }
     
     ContainerUtil::DelContainer2(_routes);
+    for(auto &route : _wildcardRoutes)
+        CRYSTAL_RELEASE_SAFE(route._handler);
+    _wildcardRoutes.clear();
     CRYSTAL_RELEASE_SAFE(_notFoundHandler);
     _sessions.clear();
     
@@ -211,10 +214,13 @@ void HttpServer::_OnSessionCreatedEv(LibEvent *ev)
     if(isLinker || isFromConnect)
         return;
         
-    if(_closing)
+    auto bridge = GetComp<HttpSessionBridge>();
+    if(_closing || (_maxSessionCount > 0 && static_cast<Int32>(_sessions.size()) >= _maxSessionCount))
     {
-        auto bridge = GetComp<HttpSessionBridge>();
-        bridge->CloseSession(sessionId);
+        if(_maxSessionCount > 0)
+            CLOG_WARN("http server reach max session count:%d, reject session id:%llu", _maxSessionCount, sessionId);
+        if(bridge)
+            bridge->CloseSession(sessionId);
         return;
     }
     
@@ -247,6 +253,29 @@ void HttpServer::Route(Int32 method, const LibString& path,
     if(!handler)
         return;
     
+    // 以 '*' 结尾的路由做前缀匹配(/static/*)
+    if(!path.empty() && (path[path.size() - 1] == '*'))
+    {
+        const LibString prefix = path.substr(0, path.size() - 1);
+        for(auto &route : _wildcardRoutes)
+        {
+            if((route._method == method) && (route._prefix == prefix))
+            {
+                CLOG_WARN("route wildcard:%s remove old handler:%s to new handler:%s", path.c_str(), route._handler->GetCallbackRtti().c_str(), handler->GetCallbackRtti().c_str());
+                route._handler->Release();
+                route._handler = handler;
+                return;
+            }
+        }
+
+        HttpWildcardRoute route;
+        route._method = method;
+        route._prefix = prefix;
+        route._handler = handler;
+        _wildcardRoutes.push_back(route);
+        return;
+    }
+
     const LibString key = _MakeRouteKey(method, path);
     auto iter = _routes.find(key);
     if(iter != _routes.end())
@@ -293,6 +322,24 @@ void HttpServer::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
         bridge->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
 }
 
+void HttpServer::SetMaxSessionCount(Int32 maxSessionCount)
+{
+    _maxSessionCount = (maxSessionCount > 0) ? maxSessionCount : 0;
+}
+
+void HttpServer::SetIdleTimeout(Int64 idleTimeoutMs)
+{
+    _idleTimeoutMs = (idleTimeoutMs > 0) ? idleTimeoutMs : 0;
+    auto bridge = GetComp<HttpSessionBridge>();
+    if(LIKELY(bridge))
+        bridge->SetIdleTimeout(_idleTimeoutMs);
+}
+
+void HttpServer::SetHandlerTimeout(Int64 handlerTimeoutMs)
+{
+    _handlerTimeoutMs = (handlerTimeoutMs > 0) ? handlerTimeoutMs : 0;
+}
+
 void HttpServer::Shutdown()
 {
     if(_closing)
@@ -326,7 +373,7 @@ bool HttpServer::IsReadyExit() const
         return false;
 
     const auto *bridge = GetComp<HttpSessionBridge>();
-    return bridge->GetLiveSessionCount() == 0;
+    return bridge ? (bridge->GetLiveSessionCount() == 0) : true;
 }
 
 Int32 HttpServer::GetLiveCountForTest() const
@@ -375,6 +422,7 @@ Int32 HttpServer::_OnCompsCreated()
     bridge->SetPoller(_ownerPoller);
     bridge->SetMaxBodyBytes(_maxBodyBytes);
     bridge->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
+    bridge->SetIdleTimeout(_idleTimeoutMs);
     bridge->SetMode(HttpStackMode::Server);
     
     if (_tlsContext)
@@ -461,6 +509,58 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
     auto *response = HttpResponse::NewThreadLocal_HttpResponse();
     // 记录在跑的处理协程, 供 IsReadyExit 判断是否可以安全释放
     ++_inFlightHandlers;
+    context->_timedOut = false;
+
+    auto *bridge = GetComp<HttpSessionBridge>();
+    // 请求处理期间暂停读/空闲计时, 避免慢 handler 被会话超时提前关掉
+    if(bridge)
+        bridge->PauseSessionReadTimeout(context->_sessionId);
+
+    // handler 执行超时: 回 504 并关闭会话; handler 协程无法强杀, 其结果丢弃
+    if(_handlerTimeoutMs > 0)
+    {
+        auto *timer = LibTimer::NewThreadLocal_LibTimer(_ownerPoller->GetTimerMgr());
+        if(LIKELY(timer))
+        {
+            timer->SetTimeOutHandler([this, context, timer](LibTimer *) mutable
+            {
+                if(context->_handlerTimer == timer)
+                    context->_handlerTimer = NULL;
+
+                if(context->_timedOut || context->_closed || !context->_handling)
+                {
+                    LibTimer::DeleteThreadLocal_LibTimer(timer);
+                    return;
+                }
+
+                context->_timedOut = true;
+                CLOG_WARN("http handler timeout session:%llu", context->_sessionId);
+
+                auto *timeoutRes = HttpResponse::NewThreadLocal_HttpResponse();
+                timeoutRes->SetStatusCode(HttpStatusCode::GatewayTimeout);
+                timeoutRes->SetHeader("Content-Type", "text/plain; charset=utf-8");
+                timeoutRes->SetBody("504 Gateway Timeout");
+                timeoutRes->SetKeepAlive(false);
+
+                auto *bridge = GetComp<HttpSessionBridge>();
+                if(bridge)
+                {
+                    bridge->SendHttpMsg(context->_sessionId, timeoutRes);
+                    bridge->CloseSession(context->_sessionId);
+                }
+                else
+                {
+                    timeoutRes->Release();
+                }
+
+                LibTimer::DeleteThreadLocal_LibTimer(timer);
+            });
+
+            context->_handlerTimer = timer;
+            timer->Schedule(TimeSlice::FromMilliSeconds(_handlerTimeoutMs));
+        }
+    }
+
     RunRightNow([this, context, request, response]() -> CoTask<void>
     {
         co_await _HandleRequest(context, request, response);
@@ -470,15 +570,89 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
 
 CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request, HttpResponse *response)
 {
-    auto iter = _routes.find(_MakeRouteKey(request->GetMethod(), request->GetPath()));
-    auto *handler = iter == _routes.end() ? _notFoundHandler : iter->second;
-    if(handler)
-        co_await handler->Invoke(request, response);
+    const Int32 method = request->GetMethod();
+    const LibString &path = request->GetPath();
+    IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler = NULL;
+
+    auto iter = _routes.find(_MakeRouteKey(method, path));
+    if(iter != _routes.end())
+    {
+        handler = iter->second;
+    }
     else
     {
-        response->SetStatusCode(HttpStatusCode::NotFound);
-        response->SetHeader("Content-Type", "text/plain; charset=utf-8");
-        response->SetBody("404 Not Found");
+        // 前缀路由: 取最长命中
+        UInt64 bestPrefixLen = 0;
+        for(const auto &route : _wildcardRoutes)
+        {
+            if((route._method != method) || (route._prefix.size() < bestPrefixLen))
+                continue;
+            if(path.compare(0, route._prefix.size(), route._prefix) != 0)
+                continue;
+
+            handler = route._handler;
+            bestPrefixLen = route._prefix.size();
+        }
+    }
+
+    if(!handler)
+    {
+        // 路径存在但方法不匹配 → 405 + Allow
+        static const Int32 knownMethods[] =
+        {
+            HttpMethodType::Get, HttpMethodType::Post, HttpMethodType::Put, HttpMethodType::Patch,
+            HttpMethodType::Delete, HttpMethodType::Head, HttpMethodType::Options
+        };
+
+        LibString allow;
+        for(Int32 knownMethod : knownMethods)
+        {
+            if(_routes.find(_MakeRouteKey(knownMethod, path)) == _routes.end())
+                continue;
+
+            if(!allow.empty())
+                allow.AppendData(",");
+            allow.AppendData(HttpMethodType::ToString(knownMethod));
+        }
+
+        if(!allow.empty())
+        {
+            response->SetStatusCode(HttpStatusCode::MethodNotAllowed);
+            response->SetHeader("Allow", allow);
+            response->SetHeader("Content-Type", "text/plain; charset=utf-8");
+            response->SetBody("405 Method Not Allowed");
+        }
+        else if(_notFoundHandler)
+        {
+            handler = _notFoundHandler;
+        }
+        else
+        {
+            response->SetStatusCode(HttpStatusCode::NotFound);
+            response->SetHeader("Content-Type", "text/plain; charset=utf-8");
+            response->SetBody("404 Not Found");
+        }
+    }
+
+    if(handler)
+        co_await handler->Invoke(request, response);
+
+    if(context->_handlerTimer)
+    {
+        context->_handlerTimer->Cancel();
+        LibTimer::DeleteThreadLocal_LibTimer(context->_handlerTimer);
+        context->_handlerTimer = NULL;
+    }
+
+    if(context->_timedOut)
+    {
+        // 会话已由超时逻辑回 504 并关闭, handler 的结果直接丢弃
+        request->Release();
+        response->Release();
+        context->_handling = false;
+        if(_inFlightHandlers > 0)
+            --_inFlightHandlers;
+        co_return;
     }
 
     const bool keepAlive = request->IsKeepAlive() && response->IsKeepAlive() && !context->_closed && !_closing;
@@ -515,6 +689,14 @@ void HttpServer::_FinishRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Rel
         return;
     
     _StartNext(context);
+
+    // 没有待处理请求时开始 keep-alive 空闲计时
+    if(!context->_handling && !context->_closed)
+    {
+        auto bridge = GetComp<HttpSessionBridge>();
+        if(bridge)
+            bridge->ResumeSessionIdleTimeout(context->_sessionId);
+    }
 }
 
 LibString HttpServer::_MakeRouteKey(Int32 method, const LibString &path) const

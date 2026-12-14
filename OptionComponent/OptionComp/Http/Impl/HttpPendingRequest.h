@@ -63,6 +63,8 @@ public:
     CoLocker *_handshakeLocker = NULL;
     Int32 _handshakeErr = Status::Success;
     bool _requestSent = false;
+    // 响应允许复用连接(keep-alive)时, 完成后把会话放回池
+    bool _reusable = false;
     HttpResult _result;
 
 private:

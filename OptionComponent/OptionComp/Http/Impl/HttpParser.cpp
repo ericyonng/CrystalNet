@@ -28,6 +28,8 @@
 
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpParser.h>
+#include <string>
+#include <vector>
 #include <kernel/common/macro.h>
 #include <charconv>
 #include <string_view>
@@ -236,6 +238,99 @@ bool HttpParser::IsReceivingHeader() const
     return _stage == Start;
 }
 
+bool HttpParser::NormalizePath(std::string_view path, LibString &out)
+{
+    std::string decoded;
+    decoded.reserve(path.size());
+    for(UInt64 idx = 0; idx < path.size(); ++idx)
+    {
+        const char ch = path[idx];
+        if((ch != '%') || (idx + 2 >= path.size()))
+        {
+            decoded.push_back(ch);
+            continue;
+        }
+
+        const auto hexValue = [](char value) -> Int32
+        {
+            if((value >= '0') && (value <= '9')) return value - '0';
+            if((value >= 'a') && (value <= 'f')) return value - 'a' + 10;
+            if((value >= 'A') && (value <= 'F')) return value - 'A' + 10;
+            return -1;
+        };
+
+        const Int32 hi = hexValue(path[idx + 1]);
+        const Int32 lo = hexValue(path[idx + 2]);
+        if((hi < 0) || (lo < 0))
+            return false;
+
+        const char code = static_cast<char>((hi << 4) | lo);
+        // 不把编码后的分隔符解码成分隔符, 避免 /a%2F..%2Fb 绕过路由
+        if((code == '/') || (code == '\\'))
+        {
+            decoded.append(path.substr(idx, 3));
+        }
+        else
+        {
+            decoded.push_back(code);
+        }
+        idx += 2;
+    }
+
+    std::vector<std::string> segments;
+    std::string segment;
+    const bool trailingSlash = (!decoded.empty() && (decoded.back() == '/'));
+    for(char ch : decoded)
+    {
+        if(ch == '/')
+        {
+            if(segment.empty())
+                continue;
+            if(segment == "..")
+            {
+                if(segments.empty())
+                    return false;
+                segments.pop_back();
+            }
+            else if(segment != ".")
+            {
+                segments.push_back(segment);
+            }
+            segment.clear();
+            continue;
+        }
+
+        segment.push_back(ch);
+    }
+
+    if(!segment.empty())
+    {
+        if(segment == "..")
+        {
+            if(segments.empty())
+                return false;
+            segments.pop_back();
+        }
+        else if(segment != ".")
+        {
+            segments.push_back(segment);
+        }
+    }
+
+    out = "/";
+    for(UInt64 idx = 0; idx < segments.size(); ++idx)
+    {
+        if(idx != 0)
+            out.AppendData("/");
+        out.AppendData(segments[idx].c_str());
+    }
+
+    if(trailingSlash && !segments.empty())
+        out.AppendData("/");
+
+    return true;
+}
+
 Int32 HttpParser::_ParseStart(HttpMessage *&message)
 {
     const auto headerEnd = _buffer.find("\r\n\r\n");
@@ -279,16 +374,17 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
             target = (pathPos == std::string_view::npos) ? std::string_view("/") : target.substr(pathPos);
         }
 
+        const auto queryPos = target.find('?');
+        const std::string_view rawPath = (queryPos == std::string_view::npos) ? target : target.substr(0, queryPos);
+        LibString normalizedPath;
+        if(!NormalizePath(rawPath, normalizedPath))
+            return _Fail(Status::Http_BadMessage);
+
         auto *request = HttpRequest::NewThreadLocal_HttpRequest(method);
         request->SetVersion(ToHttpString(version));
-        const auto queryPos = target.find('?');
-        if(queryPos == std::string_view::npos)
-            request->SetPath(ToHttpString(target));
-        else
-        {
-            request->SetPath(ToHttpString(target.substr(0, queryPos)));
+        request->SetPath(normalizedPath);
+        if(queryPos != std::string_view::npos)
             request->SetQuery(ToHttpString(target.substr(queryPos + 1)));
-        }
         _current = request;
     }
     else

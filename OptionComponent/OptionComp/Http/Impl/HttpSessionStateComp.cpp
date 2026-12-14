@@ -73,6 +73,14 @@ void HttpSessionStateComp::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeo
     _impl->_readBodyTimeoutMs = bodyTimeoutMs;
 }
 
+void HttpSessionStateComp::SetIdleTimeout(Int64 idleTimeoutMs)
+{
+    if(UNLIKELY(!_impl))
+        return;
+
+    _impl->_idleTimeoutMs = idleTimeoutMs;
+}
+
 Int32 HttpSessionStateComp::_OnInit()
 {
     if (!_impl->IsValid())
@@ -92,7 +100,8 @@ Int32 HttpSessionStateComp::_OnStart()
     if(UNLIKELY(!_impl) || (_impl->_mode != HttpStackMode::Server) || !_tcpPollerMgr || !_session || _impl->_readTimer)
         return Status::Success;
 
-    const Int64 timeoutMs = (_impl->_readHeaderTimeoutMs > 0) ? _impl->_readHeaderTimeoutMs : _impl->_readBodyTimeoutMs;
+    const Int64 timeoutMs = (_impl->_readHeaderTimeoutMs > 0) ? _impl->_readHeaderTimeoutMs
+        : ((_impl->_readBodyTimeoutMs > 0) ? _impl->_readBodyTimeoutMs : _impl->_idleTimeoutMs);
     if(timeoutMs <= 0)
         return Status::Success;
 

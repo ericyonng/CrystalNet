@@ -28,8 +28,10 @@
 
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
+#include <OptionComp/Http/Impl/HttpCaBundle.h>
 #include <kernel/comp/Utils/SocketUtil.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/x509v3.h>
 
 KERNEL_BEGIN
@@ -47,6 +49,37 @@ HttpTlsContext::~HttpTlsContext()
     _ctx = NULL;
 }
 
+namespace
+{
+    // 把内存中的 PEM bundle 灌进 SSL_CTX 的证书库
+    Int32 LoadPemBundleToStore(SSL_CTX *ctx, const char *pem)
+    {
+        X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+        if(!store)
+            return 0;
+
+        BIO *bio = BIO_new_mem_buf(pem, -1);
+        if(!bio)
+            return 0;
+
+        Int32 loaded = 0;
+        for(;;)
+        {
+            X509 *cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+            if(!cert)
+                break;
+
+            if(X509_STORE_add_cert(store, cert) == 1)
+                ++loaded;
+            X509_free(cert);
+        }
+
+        BIO_free(bio);
+        ERR_clear_error();
+        return loaded;
+    }
+}
+
 Int32 HttpTlsContext::InitClient(bool verifyPeer, const LibString &caFile)
 {
     if(_ctx)
@@ -59,9 +92,26 @@ Int32 HttpTlsContext::InitClient(bool verifyPeer, const LibString &caFile)
     SSL_CTX_set_options(_ctx, SSL_OP_NO_COMPRESSION);
     if(verifyPeer)
     {
-        const Int32 ret = caFile.empty()
-            ? SSL_CTX_set_default_verify_paths(_ctx)
-            : SSL_CTX_load_verify_locations(_ctx, caFile.c_str(), NULL);
+        Int32 ret = 0;
+        if(caFile.empty())
+        {
+            // 默认用内置 Mozilla CA bundle(部署零依赖, 行为跨平台一致)
+            if(LoadPemBundleToStore(_ctx, g_HttpCaBundlePem) > 0)
+            {
+                ret = 1;
+            }
+            else
+            {
+                CLOG_WARN("load embedded ca bundle fail, fallback to default verify paths");
+                ret = SSL_CTX_set_default_verify_paths(_ctx);
+            }
+        }
+        else
+        {
+            // 显式指定 CA(自签/企业代理/内网根证书)
+            ret = SSL_CTX_load_verify_locations(_ctx, caFile.c_str(), NULL);
+        }
+
         if(ret != 1)
             return Status::Http_TlsFail;
         SSL_CTX_set_verify(_ctx, SSL_VERIFY_PEER, NULL);

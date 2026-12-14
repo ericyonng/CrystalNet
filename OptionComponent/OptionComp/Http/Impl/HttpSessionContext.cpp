@@ -29,6 +29,7 @@
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpSessionContext.h>
 #include <kernel/common/macro.h>
+#include <kernel/comp/Timer/LibTimer.h>
 
 KERNEL_BEGIN
 
@@ -38,6 +39,13 @@ HttpSessionContext::HttpSessionContext()
 
 HttpSessionContext::~HttpSessionContext()
 {
+    if(_handlerTimer)
+    {
+        _handlerTimer->Cancel();
+        LibTimer::DeleteThreadLocal_LibTimer(_handlerTimer);
+        _handlerTimer = NULL;
+    }
+
     for(auto *request : _requests)
         request->Release();
     _requests.clear();

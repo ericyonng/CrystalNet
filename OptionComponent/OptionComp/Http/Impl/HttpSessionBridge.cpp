@@ -33,10 +33,16 @@
 #include <kernel/comp/NetEngine/Poller/impl/Tcp/EpollTcpPoller.h>
 #include <kernel/comp/NetEngine/Poller/impl/Tcp/IocpTcpSession.h>
 #include <kernel/comp/NetEngine/Poller/impl/Tcp/EpollTcpSession.h>
+#include <kernel/comp/NetEngine/LibPacket.h>
 #include <kernel/comp/Poller/Poller.h>
 #include <kernel/comp/Log/log.h>
 #include <kernel/comp/Utils/RttiUtil.h>
 #include <kernel/comp/Utils/ContainerUtil.h>
+#include <kernel/comp/Timer/LibTimer.h>
+#include <OptionComp/Http/Impl/HttpSessionStateComp.h>
+#include <OptionComp/Http/HttpRawCoder.h>
+#include <OptionComp/Http/HttpResponse.h>
+#include <OptionComp/Http/Impl/SessionStateImpl.h>
 #include <algorithm>
 
 #include "service/common/EventParams.h"
@@ -203,6 +209,63 @@ void HttpSessionBridge::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutM
         _protocolStack->SetReadTimeout(headerTimeoutMs, bodyTimeoutMs);
 }
 
+void HttpSessionBridge::SetIdleTimeout(Int64 idleTimeoutMs)
+{
+    _idleTimeoutMs = idleTimeoutMs;
+    if(_protocolStack)
+        _protocolStack->SetIdleTimeout(idleTimeoutMs);
+}
+
+void HttpSessionBridge::PauseSessionReadTimeout(UInt64 sessionId)
+{
+    auto *sessionInfo = GetSessionInfo(sessionId);
+    if(!sessionInfo || !_tcpPollerMgr)
+        return;
+
+    auto *tcpPollerMgr = _tcpPollerMgr;
+    const UInt64 pollerId = sessionInfo->_pollerId;
+    auto action = [tcpPollerMgr, pollerId, sessionId]()
+    {
+        auto *tcpPoller = tcpPollerMgr->GetPoller(pollerId);
+        auto *session = tcpPoller ? tcpPoller->GetSession(sessionId) : NULL;
+        if(!session)
+            return;
+
+        auto *comp = session->GetExtensionComp()->CastTo<HttpSessionStateComp>();
+        auto *state = comp ? comp->GetStateImpl() : NULL;
+        if(state && state->_readTimer)
+            state->_readTimer->Cancel();
+    };
+
+    if(!_PostToIo(pollerId, KERNEL_CREATE_CLOSURE_DELEGATE(action, void)))
+        CLOG_DEBUG("post pause read timeout fail session:%llu", sessionId);
+}
+
+void HttpSessionBridge::ResumeSessionIdleTimeout(UInt64 sessionId)
+{
+    auto *sessionInfo = GetSessionInfo(sessionId);
+    if(!sessionInfo || !_tcpPollerMgr)
+        return;
+
+    auto *tcpPollerMgr = _tcpPollerMgr;
+    const UInt64 pollerId = sessionInfo->_pollerId;
+    auto action = [tcpPollerMgr, pollerId, sessionId]()
+    {
+        auto *tcpPoller = tcpPollerMgr->GetPoller(pollerId);
+        auto *session = tcpPoller ? tcpPoller->GetSession(sessionId) : NULL;
+        if(!session)
+            return;
+
+        auto *comp = session->GetExtensionComp()->CastTo<HttpSessionStateComp>();
+        auto *state = comp ? comp->GetStateImpl() : NULL;
+        if(state && state->_readTimer && (state->_idleTimeoutMs > 0))
+            state->_readTimer->Schedule(TimeSlice::FromMilliSeconds(state->_idleTimeoutMs));
+    };
+
+    if(!_PostToIo(pollerId, KERNEL_CREATE_CLOSURE_DELEGATE(action, void)))
+        CLOG_DEBUG("post resume idle timeout fail session:%llu", sessionId);
+}
+
 const HttpSessionInfo *HttpSessionBridge::GetSessionInfo(UInt64 sessionId) const
 {
     auto iter = _sessions.find(sessionId);
@@ -244,6 +307,49 @@ bool HttpSessionBridge::SendHttpMsg(UInt64 sessionId, HttpMessage *message)
         return false;
     }
     
+    // 流式响应: 先发 head(chunked, 无 body), 再逐块发送, 最后发结束块
+    auto *response = dynamic_cast<HttpResponse *>(message);
+    auto *bodyStream = response ? response->GetBodyStream() : NULL;
+    if(bodyStream)
+    {
+        response->SetChunked(true);
+        LibString head = response->Serialize();
+        static const LibString endChunk("0\r\n\r\n");
+        const auto tailPos = head.rfind(endChunk);
+        if(tailPos != LibString::npos)
+            head = head.substr(0, tailPos);
+
+        _SendRawPacket(sessionInfo->_pollerId, sessionId, head.c_str(), head.size());
+
+        LibString chunk;
+        Int32 chunkCount = 0;
+        for(;;)
+        {
+            chunk.clear();
+            const Int32 sizeOrErr = bodyStream->Invoke(chunk);
+            if((sizeOrErr != Status::Success) || chunk.empty())
+                break;
+
+            LibString framed;
+            framed.AppendFormat("%llx\r\n", static_cast<UInt64>(chunk.size()));
+            framed.AppendData(chunk).AppendData("\r\n");
+            _SendRawPacket(sessionInfo->_pollerId, sessionId, framed.c_str(), framed.size());
+
+            if(++chunkCount > 1000000)
+            {
+                CLOG_ERROR("http response body stream too many chunks, session:%llu", sessionId);
+                break;
+            }
+        }
+
+        static const Byte8 endChunkBytes[] = "0\r\n\r\n";
+        _SendRawPacket(sessionInfo->_pollerId, sessionId, endChunkBytes, sizeof(endChunkBytes) - 1);
+
+        response->SetBodyStream(NULL);
+        message->Release();
+        return true;
+    }
+
     auto *packet = LibPacket::New_LibPacket();
     packet->SetSessionId(sessionId);
     packet->SetOpcode(HttpOpcode::Message);
@@ -553,6 +659,18 @@ void HttpSessionBridge::_OnStackClosed(UInt64 sessionId, Int32 errCode)
     actionEvent->_action = KERNEL_CREATE_CLOSURE_DELEGATE(action, void);
     if(!_bridgePoller->Push(actionEvent))
         CLOG_WARN("drop stack close because bridge poller is closing, session:%llu", sessionId);
+}
+
+void HttpSessionBridge::_SendRawPacket(UInt64 pollerId, UInt64 sessionId, const Byte8 *data, UInt64 len)
+{
+    if(!_tcpPollerMgr || !data || (len == 0))
+        return;
+
+    auto *packet = LibPacket::New_LibPacket();
+    packet->SetSessionId(sessionId);
+    packet->SetOpcode(HttpOpcode::HttpLayerData);
+    packet->SetCoder(HttpRawCoder::Create(data, len));
+    _tcpPollerMgr->PostSend(pollerId, sessionId, packet);
 }
 
 bool HttpSessionBridge::_PostToIo(UInt64 pollerId, IDelegate<void> *action)

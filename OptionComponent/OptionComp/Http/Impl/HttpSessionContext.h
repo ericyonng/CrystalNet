@@ -36,6 +36,7 @@
 
 KERNEL_BEGIN
 
+class LibTimer;
 
 struct HttpSessionContext
 {
@@ -49,6 +50,10 @@ struct HttpSessionContext
     // 协程处理中
     bool _handling = false;
     bool _closed = false;
+    // 当前请求已被 handler 超时处理(结果丢弃, 会话已关闭)
+    bool _timedOut = false;
+    // handler 执行超时定时器(owner poller)
+    LibTimer *_handlerTimer = NULL;
     std::deque<HttpRequest *> _requests;
 };
 

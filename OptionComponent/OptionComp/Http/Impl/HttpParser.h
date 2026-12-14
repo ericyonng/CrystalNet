@@ -31,6 +31,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include <OptionComp/Http/HttpRequest.h>
 #include <OptionComp/Http/HttpResponse.h>
 #include <kernel/common/status.h>
@@ -61,6 +63,8 @@ public:
     bool HasPendingData() const;
     // 当前是否停在收 header 阶段(Start 表示还没收全起始行+header)
     bool IsReceivingHeader() const;
+    // 规范化路径: percent-decode(不把 %2F/%5C 解成分隔符), 折叠 ./.. 与 //; 越出根返回 false
+    static bool NormalizePath(std::string_view path, LibString &out);
 
 private:
     enum Stage : Int32

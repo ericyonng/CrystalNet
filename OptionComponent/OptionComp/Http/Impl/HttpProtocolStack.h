@@ -69,6 +69,8 @@ public:
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
     // 服务端读超时(毫秒), 0 表示对应阶段不限制; 只影响之后建立的会话
     void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs);
+    // keep-alive 空闲超时(毫秒), 0 表示不限; 只影响之后建立的会话
+    void SetIdleTimeout(Int64 idleTimeoutMs);
     
     Int32 StartTlsClient(UInt64 pollerId, UInt64 sessionId, const LibString &host);
     void SetRawSendHandler(RawSendHandler *handler);
@@ -101,6 +103,7 @@ private:
     // 读超时(毫秒), 0 表示对应阶段不限制
     std::atomic<Int64> _readHeaderTimeoutMs;
     std::atomic<Int64> _readBodyTimeoutMs;
+    std::atomic<Int64> _idleTimeoutMs;
 
     // 回调
     RawSendHandler *_rawSendHandler;

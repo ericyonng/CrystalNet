@@ -59,6 +59,12 @@ public:
     // 服务端读超时(毫秒): header 阶段/body 阶段各自的"空闲"上限, 每次收到数据重新计时;
     // 请求收全后停表, 所以不会打断慢 handler. 传 0 表示关闭对应阶段, 只影响之后建立的会话
     virtual void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs) = 0;
+    // 会话数量上限(0=不限): 超过后新连入的会话直接关闭, 防止连接耗尽
+    virtual void SetMaxSessionCount(Int32 maxSessionCount) = 0;
+    // keep-alive 空闲超时(毫秒, 0=不限): 请求处理完且响应已投递后开始计时, 到期关闭会话
+    virtual void SetIdleTimeout(Int64 idleTimeoutMs) = 0;
+    // 路由handler执行超时(毫秒, 0=不限): 超时回504并关闭会话; handler协程无法被强杀, 其结果会被丢弃
+    virtual void SetHandlerTimeout(Int64 handlerTimeoutMs) = 0;
     // 外部在即将结束服务时务必调用(必须在owner poller上), 幂等且非阻塞; 调用后不再接受新监听/请求
     virtual void Shutdown() = 0;
     

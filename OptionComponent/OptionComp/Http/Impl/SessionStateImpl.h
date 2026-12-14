@@ -65,6 +65,8 @@ struct SessionStateImpl
     LibTimer *_readTimer;
     Int64 _readHeaderTimeoutMs;
     Int64 _readBodyTimeoutMs;
+    // keep-alive 空闲超时(毫秒), 0 表示不限
+    Int64 _idleTimeoutMs;
     bool _handshakeStarted;
     bool _handshaked;
     bool _handshakeNotified;

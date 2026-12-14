@@ -133,6 +133,8 @@ public:
         READ_HEADER_TIMEOUT_MS = 10 * 1000,
         // 请求 body 收全的最长空闲时间(大文件慢速上传每收到数据会重新计时)
         READ_BODY_TIMEOUT_MS = 60 * 1000,
+        // keep-alive 连接空闲超时: 必须大于客户端连接池的空闲时间(常见 55~60s), 否则池中连接会被服务端先关
+        IDLE_TIMEOUT_MS = 75 * 1000,
     };
 };
 

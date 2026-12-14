@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include <OptionComp/Http/Interface/IHttpServer.h>
 
 KERNEL_BEGIN
@@ -58,6 +60,9 @@ public:
     void SetTlsCert(const LibString &certFile, const LibString &keyFile) override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
     void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs) override;
+    void SetMaxSessionCount(Int32 maxSessionCount) override;
+    void SetIdleTimeout(Int64 idleTimeoutMs) override;
+    void SetHandlerTimeout(Int64 handlerTimeoutMs) override;
 
     // 外部在即将结束服务时务必调用Shutdown
     void Shutdown() override;
@@ -108,6 +113,12 @@ private:
     // 读超时(毫秒), 0 表示对应阶段不限制
     Int64 _readHeaderTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS);
     Int64 _readBodyTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS);
+    // keep-alive 空闲超时(毫秒), 0 表示不限
+    Int64 _idleTimeoutMs = HttpDefaultLimit::IDLE_TIMEOUT_MS;
+    // 会话数量上限, 0 表示不限
+    Int32 _maxSessionCount = 0;
+    // 路由 handler 执行超时(毫秒), 0 表示不限
+    Int64 _handlerTimeoutMs = 0;
     // 证书等
     LibString _certFile;
     LibString _keyFile;
@@ -121,7 +132,16 @@ private:
     // 正在跑的路由 handler 协程数量, IsReadyExit 需要等它归零
     Int32 _inFlightHandlers = 0;
 
+    struct HttpWildcardRoute
+    {
+        Int32 _method = 0;
+        LibString _prefix;
+        IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *_handler = NULL;
+    };
+
     std::unordered_map<LibString, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *> _routes;
+    // 以 '*' 结尾的路由(前缀匹配, 取最长命中)
+    std::vector<HttpWildcardRoute> _wildcardRoutes;
     IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *_notFoundHandler = NULL;
     std::unordered_map<UInt64, SmartPtr<HttpSessionContext, AutoDelMethods::Release>> _sessions;
     std::unordered_set<UInt64> _listenSessionIds;

@@ -76,6 +76,14 @@ void HttpRequest::AddParam(const LibString &name, const LibString &value)
     _params.push_back(std::make_pair(name, value));
 }
 
+void HttpRequest::AddQueryParamRfc3986(const LibString &name, const LibString &value)
+{
+    if(!_query.empty())
+        _query.AppendData("&");
+
+    _query.AppendData(HttpUriEncode::Encode(name)).AppendData("=").AppendData(HttpUriEncode::Encode(value));
+}
+
 void HttpRequest::ClearParams() { _params.clear(); }
 
 LibString HttpRequest::BuildRequestTarget() const
@@ -102,8 +110,51 @@ LibString HttpRequest::BuildRequestTarget() const
     return target;
 }
 
+void HttpRequest::AddFormFile(const LibString &field, const LibString &fileName, const LibString &contentType, const LibString &data)
+{
+    if(_boundary.empty())
+    {
+        _boundary.AppendFormat("----CrystalNetBoundary%llx", static_cast<UInt64>(reinterpret_cast<UInt64>(this)));
+        SetHeader("Content-Type", LibString().AppendFormat("multipart/form-data; boundary=%s", _boundary.c_str()));
+    }
+
+    FormFile file;
+    file._field = field;
+    file._fileName = fileName;
+    file._contentType = contentType;
+    file._data = data;
+    _files.push_back(file);
+}
+
+LibString HttpRequest::BuildMultipartBody() const
+{
+    LibString body;
+    for(const auto &param : _params)
+    {
+        body.AppendFormat("--%s\r\n", _boundary.c_str());
+        body.AppendFormat("Content-Disposition: form-data; name=\"%s\"\r\n\r\n", param.first.c_str());
+        body.AppendData(param.second).AppendData("\r\n");
+    }
+
+    for(const auto &file : _files)
+    {
+        body.AppendFormat("--%s\r\n", _boundary.c_str());
+        body.AppendFormat("Content-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+            , file._field.c_str(), file._fileName.c_str());
+        body.AppendFormat("Content-Type: %s\r\n\r\n"
+            , file._contentType.empty() ? "application/octet-stream" : file._contentType.c_str());
+        body.AppendData(file._data).AppendData("\r\n");
+    }
+
+    body.AppendFormat("--%s--\r\n", _boundary.c_str());
+    return body;
+}
+
 LibString HttpRequest::BuildFormBody() const
 {
+    if(!_files.empty())
+        return BuildMultipartBody();
+
     LibString body;
     for(const auto &param : _params)
     {

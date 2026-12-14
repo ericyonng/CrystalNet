@@ -144,35 +144,65 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed) 
 {
     LibString out(startLine);
     out.AppendData("\r\n");
+
+    // 分帧归一化: Content-Length 与 Transfer-Encoding 只能二选一(RFC 7230 3.3.3),
+    // TE 只允许 chunked; 两者同时出现是请求/响应走私向量, 这里强制纠正为 chunked
+    bool bodyAllowedChunked = _chunked;
     bool hasContentLength = false;
-    bool hasTransferEncoding = false;
     for(const auto &iter : _headers)
     {
         if(iter.first == "content-length")
+        {
             hasContentLength = true;
-        else if(iter.first == "transfer-encoding")
-            hasTransferEncoding = true;
-
-        // chunked 时不能再带 content-length, 否则会同时出现 CL 与 TE
-        if(_chunked && ((iter.first == "transfer-encoding") || (iter.first == "content-length")))
             continue;
+        }
+
+        if(iter.first == "transfer-encoding")
+        {
+            const LibString value = iter.second.tolower();
+            if(value.find("chunked") != LibString::npos)
+            {
+                bodyAllowedChunked = true;
+            }
+            else
+            {
+                CLOG_ERROR("drop unsupported transfer-encoding:%s, only chunked is allowed", iter.second.c_str());
+            }
+            continue;
+        }
+
         out.AppendData(iter.first).AppendData(": ").AppendData(iter.second).AppendData("\r\n");
     }
 
-    if(bodyAllowed && _chunked)
+    if(bodyAllowedChunked)
     {
-        out.AppendData("Transfer-Encoding: chunked\r\n");
+        if(bodyAllowed)
+            out.AppendData("Transfer-Encoding: chunked\r\n");
     }
-    else if(bodyAllowed && !hasContentLength && !hasTransferEncoding)
+    else if(bodyAllowed)
     {
-        out.AppendFormat("Content-Length: %llu\r\n", static_cast<UInt64>(_body.size()));
+        if(hasContentLength)
+        {
+            for(const auto &iter : _headers)
+            {
+                if(iter.first == "content-length")
+                {
+                    out.AppendData(iter.first).AppendData(": ").AppendData(iter.second).AppendData("\r\n");
+                    break;
+                }
+            }
+        }
+        else
+        {
+            out.AppendFormat("Content-Length: %llu\r\n", static_cast<UInt64>(_body.size()));
+        }
     }
     out.AppendData("\r\n");
 
     if(!bodyAllowed)
         return out;
 
-    if(_chunked)
+    if(bodyAllowedChunked)
     {
         if(!_body.empty())
         {

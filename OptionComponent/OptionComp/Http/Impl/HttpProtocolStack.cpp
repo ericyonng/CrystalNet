@@ -40,8 +40,65 @@
 #include "HttpParser.h"
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/IocpTcpPoller.h"
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/IocpTcpSession.h"
+#include <3rd/miniz/include/miniz/miniz.h>
 
 KERNEL_BEGIN
+
+namespace
+{
+    // 解 gzip 请求体(服务端): miniz 只提供 raw inflate, gzip 头/trailer 手工跳过; 解压后不得超过上限
+    bool InflateGzipRequestBody(const LibString &in, LibString &out, UInt64 maxOutBytes)
+    {
+        const UInt64 len = in.size();
+        if(len < 18)
+            return false;
+
+        const Byte8 *data = in.data();
+        if((static_cast<U8>(data[0]) != 0x1f) || (static_cast<U8>(data[1]) != 0x8b))
+            return false;
+
+        const UInt64 flags = static_cast<U8>(data[3]);
+        UInt64 pos = 10;
+        if((flags & 0x04) != 0)
+        {
+            if((pos + 2) > len)
+                return false;
+            const UInt64 extraLen = static_cast<U8>(data[pos]) | (static_cast<UInt64>(static_cast<U8>(data[pos + 1])) << 8);
+            pos += 2 + extraLen;
+        }
+        if((flags & 0x08) != 0)
+        {
+            while((pos < len) && (data[pos] != 0)) ++pos;
+            ++pos;
+        }
+        if((flags & 0x10) != 0)
+        {
+            while((pos < len) && (data[pos] != 0)) ++pos;
+            ++pos;
+        }
+        if((flags & 0x02) != 0)
+            pos += 2;
+
+        if((pos >= len) || ((pos + 8) > len))
+            return false;
+
+        size_t outLen = 0;
+        void *raw = tinfl_decompress_mem_to_heap(data + pos, static_cast<size_t>(len - pos - 8), &outLen, 0);
+        if(raw == NULL)
+            return false;
+
+        if(static_cast<UInt64>(outLen) > maxOutBytes)
+        {
+            mz_free(raw);
+            return false;
+        }
+
+        if(outLen != 0)
+            out.AppendData(reinterpret_cast<const Byte8 *>(raw), static_cast<UInt64>(outLen));
+        mz_free(raw);
+        return true;
+    }
+}
 
     HttpProtocolStack::HttpProtocolStack(Int32 mode)
     :_mode(mode)
@@ -49,6 +106,7 @@ KERNEL_BEGIN
     ,_maxBodyBytes(HttpDefaultLimit::MAX_BODY_BYTES)
     ,_readHeaderTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS))
     ,_readBodyTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS))
+    ,_idleTimeoutMs(static_cast<Int64>(HttpDefaultLimit::IDLE_TIMEOUT_MS))
     ,_rawSendHandler(NULL)
     ,_tlsHandshakeHandler(NULL)
     ,_packetHandler(NULL)
@@ -86,6 +144,7 @@ Int32 HttpProtocolStack::InitSession(LibSession *session)
     httpComp->SetSession(session);
     httpComp->SetTcpPollerMgr(_pollerMgr ? _pollerMgr->GetComp<TcpPollerMgr>() : NULL);
     httpComp->SetReadTimeout(_readHeaderTimeoutMs.load(std::memory_order_acquire), _readBodyTimeoutMs.load(std::memory_order_acquire));
+    httpComp->SetIdleTimeout(_idleTimeoutMs.load(std::memory_order_acquire));
     
     auto st = httpComp->Init();
     if (st != Status::Success)
@@ -133,6 +192,11 @@ void HttpProtocolStack::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutM
 {
     _readHeaderTimeoutMs.store(headerTimeoutMs, std::memory_order_release);
     _readBodyTimeoutMs.store(bodyTimeoutMs, std::memory_order_release);
+}
+
+void HttpProtocolStack::SetIdleTimeout(Int64 idleTimeoutMs)
+{
+    _idleTimeoutMs.store(idleTimeoutMs, std::memory_order_release);
 }
 
 Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL> &stream, UInt64 &handledBytes, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
@@ -380,6 +444,26 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
         }
         if(!message)
             break;
+        // 服务端支持 gzip 请求体: 解压后再交给业务, 解压上限与 body 上限一致(防 zip bomb)
+        if((_mode == HttpStackMode::Server) && (message != NULL))
+        {
+            if(auto *encoding = message->GetHeader("content-encoding");
+                (encoding != NULL) && (encoding->tolower().find("gzip") != LibString::npos))
+            {
+                LibString inflated;
+                if(InflateGzipRequestBody(message->GetBody(), inflated, _maxBodyBytes.load(std::memory_order_acquire)))
+                {
+                    message->SetBody(inflated);
+                    message->RemoveHeader("content-encoding");
+                    message->RemoveHeader("content-length");
+                }
+                else
+                {
+                    CLOG_ERROR("inflate gzip request body fail, session:%llu", session->GetId());
+                }
+            }
+        }
+
         _PushMessage(state, message, session, packetCount, recvPacketsBatch);
     }
 
@@ -507,8 +591,11 @@ void HttpProtocolStack::_SendRaw(SessionStateImpl &state, const Byte8 *data, UIn
 
 void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCode)
 {
-    // 只有服务端且明文(已握手)时才回错误响应; 之后调用方会关闭会话, 这里尽力而为
-    if((_mode != HttpStackMode::Server) || state._useTls)
+    // 只有服务端才回错误响应; TLS 需握手完成(写应用数据依赖可用密钥), 未握手完成直接断连
+    // 注意: 响应与随后关闭都投递到 I/O poller, 顺序上先发后关, 但关闭可能丢弃待发队列(见回归用例)
+    if(_mode != HttpStackMode::Server)
+        return;
+    if(state._useTls && !state._handshaked)
         return;
 
     static const Byte8 badRequest[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";

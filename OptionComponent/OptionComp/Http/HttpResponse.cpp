@@ -44,6 +44,29 @@ void HttpResponse::SetStatusCode(Int32 statusCode)
     _reason = HttpStatusCode::Reason(statusCode);
 }
 
+HttpResponse::~HttpResponse()
+{
+    if(_bodyStream)
+    {
+        _bodyStream->Release();
+        _bodyStream = NULL;
+    }
+}
+
+void HttpResponse::SetBodyStream(BodyStream *stream)
+{
+    if(_bodyStream == stream)
+        return;
+
+    CRYSTAL_RELEASE_SAFE(_bodyStream);
+    _bodyStream = stream;
+}
+
+HttpResponse::BodyStream *HttpResponse::GetBodyStream() const
+{
+    return _bodyStream;
+}
+
 void HttpResponse::Release()
 {
     HttpResponse::DeleteThreadLocal_HttpResponse(this);

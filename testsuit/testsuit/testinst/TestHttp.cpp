@@ -38,12 +38,15 @@
 #include <kernel/comp/Utils/SystemUtil.h>
 #include <kernel/comp/Utils/SocketUtil.h>
 #include <openssl/evp.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <atomic>
 #include <cerrno>
+#include <3rd/miniz/include/miniz/miniz.h>
+#include <memory>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -63,6 +66,103 @@
 #include <unistd.h>
 #endif
 
+namespace
+{
+    // 裸 TLS 握手后发畸形请求, 验证服务端能回 400
+    static bool TlsRawBadRequest(UInt16 port, KERNEL_NS::LibString &response)
+    {
+        SOCKET sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if(sock == INVALID_SOCKET)
+            return false;
+
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if(::connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+        {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+            closesocket(sock);
+#else
+            ::close(sock);
+#endif
+            return false;
+        }
+
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+        const DWORD recvTimeoutMs = 300;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+        timeval recvTimeout = {};
+        recvTimeout.tv_usec = 300 * 1000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+
+        SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+        bool gotBadRequest = false;
+        if(ctx)
+        {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+            SSL *ssl = SSL_new(ctx);
+            if(ssl)
+            {
+                SSL_set_fd(ssl, static_cast<Int32>(sock));
+                if(SSL_connect(ssl) == 1)
+                {
+                    const char badRequest[] = "POST /x HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nA";
+                    SSL_write(ssl, badRequest, static_cast<Int32>(sizeof(badRequest) - 1));
+
+                    char buffer[512];
+                    for(Int32 idx = 0; idx < 10 && !gotBadRequest; ++idx)
+                    {
+                        const Int32 bytes = SSL_read(ssl, buffer, static_cast<Int32>(sizeof(buffer)));
+                        if(bytes <= 0)
+                            break;
+
+                        response.AppendData(buffer, bytes);
+                        if(response.find("400") != KERNEL_NS::LibString::npos)
+                            gotBadRequest = true;
+                    }
+                }
+                SSL_free(ssl);
+            }
+            SSL_CTX_free(ctx);
+        }
+
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+        closesocket(sock);
+#else
+        ::close(sock);
+#endif
+        return gotBadRequest;
+    }
+
+    static KERNEL_NS::LibString GzipEncodeForTest(const KERNEL_NS::LibString &plain)
+    {
+        KERNEL_NS::LibString out;
+        const char header[10] = {0x1f, static_cast<char>(0x8b), 8, 0, 0, 0, 0, 0, 0, 3};
+        out.AppendData(header, 10);
+
+        size_t outLen = 0;
+        void *raw = tdefl_compress_mem_to_heap(plain.data(), static_cast<size_t>(plain.size()), &outLen, 0);
+        if(!raw)
+            return out;
+
+        out.AppendData(reinterpret_cast<const char *>(raw), static_cast<UInt64>(outLen));
+        mz_free(raw);
+
+        const UInt32 crc = static_cast<UInt32>(mz_crc32(0, reinterpret_cast<const unsigned char *>(plain.data()), plain.size()));
+        const UInt32 isize = static_cast<UInt32>(plain.size());
+        char tail[8];
+        for(Int32 idx = 0; idx < 4; ++idx)
+        {
+            tail[idx] = static_cast<char>((crc >> (8 * idx)) & 0xff);
+            tail[4 + idx] = static_cast<char>((isize >> (8 * idx)) & 0xff);
+        }
+        out.AppendData(tail, 8);
+        return out;
+    }
+}
 namespace
 {
     static Int32 s_failCount = 0;
@@ -255,6 +355,19 @@ namespace
             && absoluteRequest->GetPath() == "/a/b" && absoluteRequest->GetQuery() == "x=1", "parser absolute-form target path");
         if(absoluteMessage)
             absoluteMessage->Release();
+
+        // RFC3986 编码工具: 空格必须 %20(平台签名用), 与 form 编码的 '+' 区分
+        CheckTrue(KERNEL_NS::HttpUriEncode::Encode("a b&c/") == "a%20b%26c%2F", "uri encode rfc3986");
+        CheckTrue(KERNEL_NS::HttpUriEncode::Encode("a/b", false) == "a/b", "uri encode keeps slash when asked");
+        CheckTrue(KERNEL_NS::HttpUriEncode::Decode("a%20b%26c") == "a b&c", "uri decode");
+        {
+            std::vector<KERNEL_NS::HttpUriEncode::Pair> params;
+            KERNEL_NS::HttpUriEncode::Pair pair;
+            pair._name = "q";
+            pair._value = "a b&c";
+            params.push_back(pair);
+            CheckTrue(KERNEL_NS::HttpUriEncode::BuildCanonicalQuery(params) == "q=a%20b%26c", "canonical query encoding");
+        }
     }
 
     static bool TestKeepAlivePipeline()
@@ -374,6 +487,84 @@ namespace
             co_return;
         });
 
+        server->Get("/framing", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            // 非 chunked 的 TE 应被丢弃, 只保留 Content-Length
+            res->SetHeader("Transfer-Encoding", "gzip");
+            res->SetHeader("Content-Length", "10");
+            res->SetBody("framing-ok");
+            co_return;
+        });
+
+        server->Get("/redir", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(KERNEL_NS::HttpStatusCode::Found);
+            res->SetHeader("Location", "/hello");
+            res->SetBody("redirect");
+            co_return;
+        });
+
+        server->Get("/gzip", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetHeader("Content-Type", "text/plain; charset=utf-8");
+            res->SetHeader("Content-Encoding", "gzip");
+            res->SetBody(GzipEncodeForTest("hello-gzip"));
+            co_return;
+        });
+
+        server->Get("/static/*", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetBody("static");
+            co_return;
+        });
+
+        server->Get("/static/api/*", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetBody("api");
+            co_return;
+        });
+
+        server->Post("/redir307", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(307);
+            res->SetHeader("Location", "/echo");
+            res->SetBody("redirect307");
+            co_return;
+        });
+
+        server->Get("/hang", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(500));
+            res->SetBody("hang-done");
+            co_return;
+        });
+
+        server->Get("/query", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetHeader("Content-Type", "text/plain; charset=utf-8");
+            res->SetBody(req->GetQuery());
+            co_return;
+        });
+
+        server->Get("/stream", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            auto counter = std::make_shared<Int32>(0);
+            auto produceChunk = [counter](KERNEL_NS::LibString &chunk) -> Int32
+            {
+                if(*counter >= 3)
+                    return Status::Success;
+
+                ++(*counter);
+                chunk.AppendFormat("chunk-%d;", *counter);
+                return Status::Success;
+            };
+            auto *producer = KERNEL_CREATE_CLOSURE_DELEGATE(produceChunk, Int32, KERNEL_NS::LibString &);
+
+            res->SetHeader("Content-Type", "text/plain; charset=utf-8");
+            res->SetBodyStream(producer);
+            co_return;
+        });
+
         // 组件必须先 Init/Start 才能监听, 未初始化直接 AddListen 属于用法错误
         {
             const Int32 initErr = server->Init();
@@ -454,6 +645,94 @@ namespace
 #endif
             }
             CheckTrue(timeoutClosed, "server read timeout closes half-received request");
+        }
+
+        // B2: 畸形请求应回 400(重复 Content-Length 是请求走私向量)
+        {
+            bool gotBadRequest = false;
+            SOCKET badSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if(badSock != INVALID_SOCKET)
+            {
+                sockaddr_in addr = {};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(18080);
+                inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+                if(::connect(badSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0)
+                {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                    const DWORD recvTimeoutMs = 300;
+                    setsockopt(badSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+                    timeval recvTimeout = {};
+                    recvTimeout.tv_usec = 300 * 1000;
+                    setsockopt(badSock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+                    const char dupLen[] = "POST /x HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nA";
+                    ::send(badSock, dupLen, static_cast<Int32>(sizeof(dupLen) - 1), 0);
+
+                    KERNEL_NS::LibString received;
+                    for(Int32 idx = 0; idx < 8 && !gotBadRequest; ++idx)
+                    {
+                        char buffer[256];
+                        const Int32 bytes = ::recv(badSock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+                        if(bytes <= 0)
+                            break;
+                        received.AppendData(buffer, bytes);
+                        if(received.find("400") != KERNEL_NS::LibString::npos)
+                            gotBadRequest = true;
+                    }
+                }
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                closesocket(badSock);
+#else
+                ::close(badSock);
+#endif
+            }
+            CheckTrue(gotBadRequest, "malformed request gets 400 before close");
+        }
+
+        // B2: body 超限应回 413
+        {
+            bool gotTooLarge = false;
+            SOCKET largeSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if(largeSock != INVALID_SOCKET)
+            {
+                sockaddr_in addr = {};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(18080);
+                inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+                if(::connect(largeSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0)
+                {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                    const DWORD recvTimeoutMs = 300;
+                    setsockopt(largeSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+                    timeval recvTimeout = {};
+                    recvTimeout.tv_usec = 300 * 1000;
+                    setsockopt(largeSock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+                    const char tooLarge[] = "POST /x HTTP/1.1\r\nHost:x\r\nContent-Length: 33554432\r\n\r\n";
+                    ::send(largeSock, tooLarge, static_cast<Int32>(sizeof(tooLarge) - 1), 0);
+
+                    KERNEL_NS::LibString received;
+                    for(Int32 idx = 0; idx < 8 && !gotTooLarge; ++idx)
+                    {
+                        char buffer[256];
+                        const Int32 bytes = ::recv(largeSock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+                        if(bytes <= 0)
+                            break;
+                        received.AppendData(buffer, bytes);
+                        if(received.find("413") != KERNEL_NS::LibString::npos)
+                            gotTooLarge = true;
+                    }
+                }
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                closesocket(largeSock);
+#else
+                ::close(largeSock);
+#endif
+            }
+            CheckTrue(gotTooLarge, "oversized body gets 413 before close");
         }
 
         auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
@@ -572,6 +851,243 @@ namespace
             bad->Init();
             auto res = co_await bad->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
             CheckTrue(res._errCode != Status::Success, "client connection failure result");
+        }
+        {
+            auto res = co_await client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/hello"));
+            CheckTrue(res._errCode == Status::Success && res.GetStatusCode() == 405, "path exists but method not allowed returns 405");
+        }
+        {
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/a/../hello"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "request path normalized before routing");
+        }
+        {
+            // 响应分帧: handler 同时设 TE(非 chunked) + CL, 序列化应只保留 CL
+            auto *req = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/framing");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success && res.GetStatusCode() == 200 && res.GetBody() == "framing-ok"
+                , "response framing keeps single content-length");
+        }
+        {
+            // http base 上直接请求 https URL: 按需创建 TLS 上下文
+            auto lazyTls = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            lazyTls->SetTlsVerifyPeer(true, certFile);
+            lazyTls->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+            lazyTls->Init();
+            auto res = co_await lazyTls->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("https://127.0.0.1:18443/hello"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "https url on http base creates tls context on demand");
+        }
+        {
+            // A4: redirect
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "client follows 302 redirect");
+        }
+        {
+            // A4: gzip 解压
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/gzip"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello-gzip", "client gunzip response body");
+        }
+        {
+            // B5: 流式 chunked 响应
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/stream"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "chunk-1;chunk-2;chunk-3;", "client receives chunked stream response");
+        }
+        {
+            // A4: multipart 上传(服务端按原样回显 body)
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            req->AddParam("name", "crystal");
+            req->AddFormFile("file", "a.txt", "text/plain", "file-data");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success
+                && (res.GetBody().find("name=\"file\"; filename=\"a.txt\"") != KERNEL_NS::LibString::npos)
+                && (res.GetBody().find("file-data") != KERNEL_NS::LibString::npos)
+                , "client builds multipart form data");
+        }
+        {
+            // 服务端解压 gzip 请求体
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            req->SetHeader("Content-Encoding", "gzip");
+            req->SetBody(GzipEncodeForTest("gzip-req-body"));
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "gzip-req-body", "server inflates gzip request body");
+        }
+        {
+            // keep-alive 池: 连续请求复用同一会话
+            const Int32 beforeReuse = client->GetReusedSessionCountForTest();
+            for(Int32 idx = 0; idx < 3; ++idx)
+            {
+                auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+                CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "keep-alive pooled request");
+            }
+            CheckTrue(client->GetReusedSessionCountForTest() > beforeReuse, "keep-alive reuses pooled session");
+        }
+        {
+            // keep-alive 池空闲超时回收
+            auto poolClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            poolClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            poolClient->SetPoolIdleTimeout(100);
+            poolClient->Init();
+            auto res = co_await poolClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue(res._errCode == Status::Success, "pooled client request");
+            for(Int32 idx = 0; idx < 40 && poolClient->GetPooledSessionCountForTest() > 0; ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
+            CheckTrue(poolClient->GetPooledSessionCountForTest() == 0, "pool idle timeout closes session");
+        }
+        {
+            // RFC3986 query 编码: 服务端拿到的 query 应为 %20/%26 编码
+            auto *req = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/query");
+            req->AddQueryParamRfc3986("q", "a b&c");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "q=a%20b%26c", "request uses rfc3986 query encoding");
+        }
+        {
+            // A10: 客户端反复创建/析构, 析构走延迟释放, 不应崩溃
+            bool allOk = true;
+            for(Int32 idx = 0; idx < 16; ++idx)
+            {
+                auto tempClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+                tempClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+                if(tempClient->Init() != Status::Success)
+                {
+                    allOk = false;
+                    break;
+                }
+
+                auto res = co_await tempClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+                if(res._errCode != Status::Success)
+                    allOk = false;
+            }
+            CheckTrue(allOk, "client create/destroy stress keeps requests working");
+        }
+        {
+            // 前缀路由 + 最长匹配
+            auto res1 = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/static/x"));
+            auto res2 = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/static/api/y"));
+            CheckTrue(res1._errCode == Status::Success && res1.GetBody() == "static"
+                && res2._errCode == Status::Success && res2.GetBody() == "api"
+                , "prefix route matches longest prefix");
+        }
+        {
+            // 307 保留方法与 body
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/redir307");
+            req->SetBody("keep-body");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "keep-body", "307 redirect keeps post body");
+        }
+        {
+            // 服务端 keep-alive 空闲回收(100ms): 客户端池里的会话应被服务端关掉
+            server->SetIdleTimeout(100);
+            {
+                auto idleClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+                idleClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+                idleClient->SetPoolIdleTimeout(60000);
+                idleClient->Init();
+                auto res = co_await idleClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+                CheckTrue(res._errCode == Status::Success, "server idle timeout request ok");
+
+                for(Int32 idx = 0; idx < 40 && idleClient->GetPooledSessionCountForTest() > 0; ++idx)
+                    co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
+
+                CheckTrue(idleClient->GetPooledSessionCountForTest() == 0, "server idle timeout closes keep-alive session");
+            }
+            server->SetIdleTimeout(75000);
+        }
+        {
+            // 会话上限: 独立 server, 上限 1, 第二个连接应被拒
+            auto limitServer = KERNEL_NS::HttpServerFactory().Create()->CastTo<KERNEL_NS::IHttpServer>();
+            limitServer->SetPollerMgr(pollerMgr);
+            limitServer->SetPoller(owner);
+            limitServer->SetMaxSessionCount(1);
+            Int32 limitErr = limitServer->Init();
+            if(limitErr == Status::Success)
+                limitErr = limitServer->Start();
+
+            bool secondRejected = false;
+            if(limitErr == Status::Success)
+            {
+                auto listen = co_await limitServer->AddListen("http://127.0.0.1:18083");
+                if(listen._errCode == Status::Success)
+                {
+                    sockaddr_in addr = {};
+                    addr.sin_family = AF_INET;
+                    addr.sin_port = htons(18083);
+                    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+                    SOCKET firstSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    SOCKET secondSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    if((firstSock != INVALID_SOCKET) && (secondSock != INVALID_SOCKET)
+                        && (::connect(firstSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0))
+                    {
+                        const char partialReq[] = "GET /x HTTP/1.1\r\nHost:x\r\n";
+                        ::send(firstSock, partialReq, static_cast<Int32>(sizeof(partialReq) - 1), 0);
+                        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(50));
+
+                        if(::connect(secondSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0)
+                        {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                            const DWORD recvTimeoutMs = 300;
+                            setsockopt(secondSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+                            timeval recvTimeout = {};
+                            recvTimeout.tv_usec = 300 * 1000;
+                            setsockopt(secondSock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+                            for(Int32 idx = 0; idx < 10 && !secondRejected; ++idx)
+                            {
+                                char buffer[64];
+                                const Int32 bytes = ::recv(secondSock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+                                if(bytes <= 0)
+                                    secondRejected = true;
+                            }
+                        }
+                        else
+                        {
+                            // 直接连不上也算被拒
+                            secondRejected = true;
+                        }
+                    }
+
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                    if(firstSock != INVALID_SOCKET) closesocket(firstSock);
+                    if(secondSock != INVALID_SOCKET) closesocket(secondSock);
+#else
+                    if(firstSock != INVALID_SOCKET) ::close(firstSock);
+                    if(secondSock != INVALID_SOCKET) ::close(secondSock);
+#endif
+                }
+            }
+
+            CheckTrue(secondRejected, "max session count rejects extra session");
+
+            limitServer->Shutdown();
+            for(Int32 idx = 0; idx < 200 && !limitServer->IsReadyExit(); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
+            limitServer->Release();
+        }
+        {
+            // handler 超时 → 504
+            server->SetHandlerTimeout(50);
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hang"));
+            CheckTrue(res._errCode == Status::Success && res.GetStatusCode() == 504, "handler timeout returns 504");
+            server->SetHandlerTimeout(0);
+        }
+        {
+            // TLS 畸形请求 → 握手后仍能收到 400
+            KERNEL_NS::LibString tlsResponse;
+            CheckTrue(TlsRawBadRequest(18443, tlsResponse), "tls malformed request gets 400 before close");
+        }
+        {
+            // 请求在途超时后立刻析构 client, 不应崩溃, 且不影响其它 client
+            {
+                auto inflight = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+                inflight->SetTimeout(KERNEL_NS::TimeSlice::FromMilliSeconds(50));
+                inflight->SetKeepAlivePool(false);
+                inflight->Init();
+                auto res = co_await inflight->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
+                CheckTrue(res._errCode != Status::Success, "inflight request times out before destroy");
+            }
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(300));
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "client destroyed during inflight request keeps others working");
         }
         {
             auto untrusted = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18443");

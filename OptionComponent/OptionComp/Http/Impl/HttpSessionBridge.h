@@ -78,6 +78,11 @@ public:
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
     // 服务端读超时(毫秒), 0 表示对应阶段不限制
     void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs);
+    // keep-alive 空闲超时(毫秒), 0 表示不限; 只影响之后建立的会话
+    void SetIdleTimeout(Int64 idleTimeoutMs);
+    // 请求处理期间暂停读/空闲计时; 响应投递后恢复 keep-alive 空闲计时
+    void PauseSessionReadTimeout(UInt64 sessionId);
+    void ResumeSessionIdleTimeout(UInt64 sessionId);
     const HttpSessionInfo *GetSessionInfo(UInt64 sessionId) const;
     HttpSessionInfo *GetSessionInfo(UInt64 sessionId);
     // 当前 bridge 里登记的会话数量(含监听会话), 供宿主判断是否可以安全释放
@@ -118,6 +123,8 @@ private:
     void _OnStackTlsResult(UInt64 sessionId, Int32 errCode);
     void _OnStackClosed(UInt64 sessionId, Int32 errCode);
     bool _PostToIo(UInt64 pollerId, IDelegate<void> *action);
+    // 以 HttpLayerData 原样发送一段字节(流式 chunk 用)
+    void _SendRawPacket(UInt64 pollerId, UInt64 sessionId, const Byte8 *data, UInt64 len);
 
 private:
     Int32 _mode;
@@ -131,6 +138,7 @@ private:
     // 读超时(毫秒), 0 表示对应阶段不限制
     Int64 _readHeaderTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS);
     Int64 _readBodyTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS);
+    Int64 _idleTimeoutMs = static_cast<Int64>(HttpDefaultLimit::IDLE_TIMEOUT_MS);
     // owner poller 上的会话事件监听; 释放 bridge 前必须摘除, 否则事件会打到已释放对象
     UInt64 _sessionCreatedListenerStub = 0;
     UInt64 _sessionWillDestroyListenerStub = 0;
