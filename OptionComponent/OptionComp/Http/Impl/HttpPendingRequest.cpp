@@ -41,6 +41,11 @@ HttpPendingRequest::HttpPendingRequest()
 
 HttpPendingRequest::~HttpPendingRequest()
 {
+    if(_originWaitLocker)
+    {
+        _originWaitLocker->Release();
+        _originWaitLocker = NULL;
+    }
     if(_handshakeLocker)
     {
         _handshakeLocker->Release();

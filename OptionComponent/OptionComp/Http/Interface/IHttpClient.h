@@ -61,22 +61,28 @@ public:
     
     // 设置请求超时
     virtual void SetTimeout(const TimeSlice &timeout) = 0;
-    // 单个 client 的最大在途请求数, 默认 1024; 达到上限快速返回 Http_Overload
+    // 单个 client 的最大在途+排队请求数, 默认 1024; 达到上限快速返回 Http_Overload
     virtual void SetMaxInFlightRequests(Int32 maxInFlightRequests) = 0;
+    // 单个 origin 的活动连接许可上限, 默认 8; 超限 FIFO, 0=不限; 仅允许在请求开始前修改
+    virtual void SetMaxActiveConnectionsPerOrigin(Int32 maxActiveConnections) = 0;
+    virtual Int32 GetActiveOriginConnectionCountForTest() const = 0;
+    virtual Int32 GetQueuedOriginRequestCountForTest() const = 0;
     // 域名解析IP优先级, 取值见 KERNEL_NS::AddrIpConfig::IpPreference, 默认 Ipv4First(ipv4优先, 解析不到回退ipv6)
     virtual void SetIpPreference(Int32 preference) = 0;
     // true表示域名只解析ipv4, false恢复默认策略
     virtual void SetIpv4Only(bool enable) = 0;
-    // 设置ca证书, https时使用
-    virtual void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") = 0;
+    // 设置 CA 与证书校验; 已创建上下文时仅允许在无活动请求/会话的安全窗口重建
+    virtual Int32 SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") = 0;
     // 设置body数据量上限
     virtual void SetMaxBodyBytes(UInt64 maxBodyBytes) = 0;
     // JSON 参数预解析(I/O 线程收包完成时): 关闭或 body 超过 maxJsonBytes 则跳过预解析,
     // 业务首次 GetParam 时惰性解析(语义不变, 只影响解析所在线程)
     virtual void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) = 0;
 
-    // http请求
-    virtual CoTask<HttpResult> Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req) = 0;
+    // http请求: 传入即转移裸指针所有权, 调用方不得再访问或释放
+    // 硬性规则: 返回的 CoTask 必须 co_await; 禁止丢弃任务或即发即弃, 否则属于使用者错误并自行承担资源后果
+    virtual CoTask<HttpResult> Request(HttpRequest *req) = 0;
+    CoTask<HttpResult> Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req) = delete;
 
     // 测试优雅关闭的等待间隔与兜底时间
     virtual void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs) = 0;

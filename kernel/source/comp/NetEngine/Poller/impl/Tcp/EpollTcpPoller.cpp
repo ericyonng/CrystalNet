@@ -424,8 +424,11 @@ bool EpollTcpPoller::_TryHandleConnecting(UInt64 sessionId, Int32 events)
             g_Log->NetDebug(LOGFMT_OBJ_TAG("epoll poller info:%s _TryHandleConnecting fail connect and will _ReleaseConnect info:%s")
                                     , ToString().c_str(), connectPendingInfo->ToString().c_str());   
 
-        // 没定时器重试
-        if(!connectPendingInfo->_reconnectTimer)
+        // 无重试且无需域名多地址回退时立即失败，避免等待重连定时器
+        const bool willSwitchTargetIp = connectPendingInfo->_connectInfo->_targetIp._isHostName
+            && (connectPendingInfo->_connectInfo->_currentSwitchTargetIpLeft > 0);
+        if(!connectPendingInfo->_reconnectTimer
+            || ((connectPendingInfo->_leftRetryTimes <= 0) && !willSwitchTargetIp))
             _OnConnectFailure(connectPendingInfo->_connectInfo, connectPendingInfo, Status::Socket_ConnectFail);
         return true;
     }

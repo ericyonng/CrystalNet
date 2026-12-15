@@ -95,6 +95,9 @@ public:
         Message = 1,
         RawData = 2,
         HttpLayerData = 3,
+        TlsCloseNotify = 4,
+        CloseAfterFlush = 5,
+        ExpectContinue = 6,
     };
 };
 

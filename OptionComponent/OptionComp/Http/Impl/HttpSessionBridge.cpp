@@ -127,14 +127,17 @@ Int32 HttpSessionBridge::_OnInit()
         CloseProtocolStack();
         return stackErr;
     }
-    auto rawSend = [this](UInt64 pollerId, UInt64 sessionId, LibPacket *packet)
+    auto rawSend = [this](UInt64 pollerId, UInt64 sessionId, LibPacket *packet) -> Int32
     {
         if(_tcpPollerMgr)
+        {
             _tcpPollerMgr->PostSend(pollerId, sessionId, packet);
-        else
-            packet->Release();
+            return Status::Success;
+        }
+        packet->Release();
+        return Status::Error;
     };
-    _protocolStack->SetRawSendHandler(KERNEL_CREATE_CLOSURE_DELEGATE(rawSend, void, UInt64, UInt64, LibPacket *));
+    _protocolStack->SetRawSendHandler(KERNEL_CREATE_CLOSURE_DELEGATE(rawSend, Int32, UInt64, UInt64, LibPacket *));
 
     auto tlsResult = [this](UInt64 sessionId, Int32 errCode)
     {
@@ -308,7 +311,8 @@ Int32 HttpSessionBridge::GetPendingCloseTaskCount() const
 
 Int32 HttpSessionBridge::GetPendingIoTaskCount() const
 {
-    return _protocolStack ? _protocolStack->GetPendingIoTaskCount() : 0;
+    const Int32 protocolTasks = _protocolStack ? _protocolStack->GetPendingIoTaskCount() : 0;
+    return protocolTasks + _pendingOwnerCallbacks.load(std::memory_order_acquire);
 }
 
 
@@ -418,6 +422,16 @@ bool HttpSessionBridge::SendHttpMsg(UInt64 sessionId, HttpMessage *message)
     return true;
 }
 
+bool HttpSessionBridge::SendContinue(UInt64 sessionId)
+{
+    auto sessionInfo = GetSessionInfo(sessionId);
+    if(!sessionInfo || !_tcpPollerMgr)
+        return false;
+    static const Byte8 continueData[] = "HTTP/1.1 100 Continue\r\n\r\n";
+    _SendRawPacket(sessionInfo->_pollerId, sessionId, continueData, sizeof(continueData) - 1);
+    return true;
+}
+
 bool HttpSessionBridge::StartTlsClient(UInt64 sessionId, const LibString &host)
 {
     if(!_protocolStack)
@@ -448,7 +462,25 @@ void HttpSessionBridge::CloseSession(UInt64 sessionId, Int64 delayMs)
     if(!sessionInfo)
         return;
     
-    _tcpPollerMgr->PostCloseSession(sessionInfo->_pollerId, 0, this, sessionId, delayMs, true, false);
+    if(sessionInfo->_isLinker)
+    {
+        _tcpPollerMgr->PostCloseSession(sessionInfo->_pollerId, 0, this, sessionId, delayMs, true, true);
+        return;
+    }
+
+    auto *closePacket = LibPacket::New_LibPacket();
+    closePacket->SetSessionId(sessionId);
+    closePacket->SetOpcode(delayMs == 0 ? HttpOpcode::CloseAfterFlush : HttpOpcode::TlsCloseNotify);
+    _tcpPollerMgr->PostSend(sessionInfo->_pollerId, sessionId, closePacket);
+    if(delayMs > 0)
+        _tcpPollerMgr->PostCloseSession(sessionInfo->_pollerId, 0, this, sessionId, delayMs, true, false);
+}
+
+void HttpSessionBridge::ForceCloseSession(UInt64 sessionId)
+{
+    auto sessionInfo = GetSessionInfo(sessionId);
+    if(sessionInfo && _tcpPollerMgr)
+        _tcpPollerMgr->PostCloseSession(sessionInfo->_pollerId, 0, this, sessionId, 0, true, true);
 }
 
 void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkIntervalMs, Int64 maxWaitMs)
@@ -493,13 +525,20 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
                     break;
 
                 const bool expired = LibTime::NowMilliTimestamp() >= deadLineMs;
-                if(session->WillSessionClose())
-                    break;
 
-                // 还没发完且未到兜底时间: 周期定时器继续等
+                // 还没发完且未到兜底时间: 周期定时器继续等; 到期允许升级成强制关闭
                 if(!expired && session->HasDataToSend())
                     return;
+                if(!expired && session->WillSessionClose())
+                    break;
 
+                if(!expired)
+                {
+                    auto *closeNotifyPacket = LibPacket::New_LibPacket();
+                    closeNotifyPacket->SetSessionId(sessionId);
+                    closeNotifyPacket->SetOpcode(HttpOpcode::TlsCloseNotify);
+                    tcpPollerMgr->PostSend(pollerId, sessionId, closeNotifyPacket);
+                }
             #ifdef ENABLE_TEST_SERVICE
                 if(expired)
                     g_httpForceCloseCount.fetch_add(1, std::memory_order_acq_rel);
@@ -543,7 +582,7 @@ void HttpSessionBridge::CloseAllSessions(bool graceful, Int64 checkIntervalMs, I
         if(graceful && !info._isLinker)
             CloseSessionGracefully(info._sessionId, checkIntervalMs, maxWaitMs);
         else
-            CloseSession(info._sessionId);
+            ForceCloseSession(info._sessionId);
     }
 }
 
@@ -560,9 +599,12 @@ void HttpSessionBridge::ClearHandlers()
     CRYSTAL_RELEASE_SAFE(_sessionCreatedHandler);
     CRYSTAL_RELEASE_SAFE(_sessionDestroyHandler);
     CRYSTAL_RELEASE_SAFE(_requestHandler);
+    CRYSTAL_RELEASE_SAFE(_expectContinueHandler);
     CRYSTAL_RELEASE_SAFE(_responseHandler);
-    CRYSTAL_RELEASE_SAFE(_tlsResultHandler);
-    CRYSTAL_RELEASE_SAFE(_stackCloseHandler);
+    auto *tlsResultHandler = _tlsResultHandler.exchange(NULL, std::memory_order_acq_rel);
+    auto *stackCloseHandler = _stackCloseHandler.exchange(NULL, std::memory_order_acq_rel);
+    CRYSTAL_RELEASE_SAFE(tlsResultHandler);
+    CRYSTAL_RELEASE_SAFE(stackCloseHandler);
 }
 
 void HttpSessionBridge::SetSessionCreatedHandler(SessionCreatedHandler *handler)
@@ -583,6 +625,12 @@ void HttpSessionBridge::SetRequestHandler(RequestHandler *handler)
     _requestHandler = handler;
 }
 
+void HttpSessionBridge::SetExpectContinueHandler(ExpectContinueHandler *handler)
+{
+    CRYSTAL_RELEASE_SAFE(_expectContinueHandler);
+    _expectContinueHandler = handler;
+}
+
 void HttpSessionBridge::SetResponseHandler(ResponseHandler *handler)
 {
     CRYSTAL_RELEASE_SAFE(_responseHandler);
@@ -591,14 +639,14 @@ void HttpSessionBridge::SetResponseHandler(ResponseHandler *handler)
 
 void HttpSessionBridge::SetTlsResultHandler(TlsResultHandler *handler)
 {
-    CRYSTAL_RELEASE_SAFE(_tlsResultHandler);
-    _tlsResultHandler = handler;
+    auto *old = _tlsResultHandler.exchange(handler, std::memory_order_acq_rel);
+    CRYSTAL_RELEASE_SAFE(old);
 }
 
 void HttpSessionBridge::SetStackCloseHandler(StackCloseHandler *handler)
 {
-    CRYSTAL_RELEASE_SAFE(_stackCloseHandler);
-    _stackCloseHandler = handler;
+    auto *old = _stackCloseHandler.exchange(handler, std::memory_order_acq_rel);
+    CRYSTAL_RELEASE_SAFE(old);
 }
 
 void HttpSessionBridge::_OnSessionCreatedEv(LibEvent *ev)
@@ -657,6 +705,15 @@ void HttpSessionBridge::_OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacke
         return;
     }
 
+    if(opcode == HttpOpcode::ExpectContinue)
+    {
+        if((_mode == HttpStackMode::Server) && _expectContinueHandler)
+            _expectContinueHandler->Invoke(sessionId, static_cast<UInt64>(packet->GetPacketId()));
+        packet->Release();
+        packet = NULL;
+        return;
+    }
+
     // http协议
     if(opcode != HttpOpcode::Message)
     {
@@ -711,34 +768,56 @@ void HttpSessionBridge::_OnStackPacket(LibPacket *packet)
 
 void HttpSessionBridge::_OnStackTlsResult(UInt64 sessionId, Int32 errCode)
 {
-    if(!_tlsResultHandler)
+    _pendingOwnerCallbacks.fetch_add(1, std::memory_order_acq_rel);
+    if(!_tlsResultHandler.load(std::memory_order_acquire))
+    {
+        _pendingOwnerCallbacks.fetch_sub(1, std::memory_order_acq_rel);
         return;
+    }
 
     auto action = [this, sessionId, errCode]()
     {
-        if(_tlsResultHandler)
-            _tlsResultHandler->Invoke(sessionId, errCode);
+        KERNEL_NS::FinalAction callbackGuard([this]()
+        {
+            _pendingOwnerCallbacks.fetch_sub(1, std::memory_order_acq_rel);
+        });
+        if(auto *handler = _tlsResultHandler.load(std::memory_order_acquire))
+            handler->Invoke(sessionId, errCode);
     };
     auto *actionEvent = ActionPollerEvent::New_ActionPollerEvent();
     actionEvent->_action = KERNEL_CREATE_CLOSURE_DELEGATE(action, void);
     if(!_bridgePoller->Push(actionEvent))
+    {
+        _pendingOwnerCallbacks.fetch_sub(1, std::memory_order_acq_rel);
         CLOG_WARN("drop tls result because bridge poller is closing, session:%llu", sessionId);
+    }
 }
 
 void HttpSessionBridge::_OnStackClosed(UInt64 sessionId, Int32 errCode)
 {
-    if(!_stackCloseHandler)
+    _pendingOwnerCallbacks.fetch_add(1, std::memory_order_acq_rel);
+    if(!_stackCloseHandler.load(std::memory_order_acquire))
+    {
+        _pendingOwnerCallbacks.fetch_sub(1, std::memory_order_acq_rel);
         return;
+    }
 
     auto action = [this, sessionId, errCode]()
     {
-        if(_stackCloseHandler)
-            _stackCloseHandler->Invoke(sessionId, errCode);
+        KERNEL_NS::FinalAction callbackGuard([this]()
+        {
+            _pendingOwnerCallbacks.fetch_sub(1, std::memory_order_acq_rel);
+        });
+        if(auto *handler = _stackCloseHandler.load(std::memory_order_acquire))
+            handler->Invoke(sessionId, errCode);
     };
     auto *actionEvent = ActionPollerEvent::New_ActionPollerEvent();
     actionEvent->_action = KERNEL_CREATE_CLOSURE_DELEGATE(action, void);
     if(!_bridgePoller->Push(actionEvent))
+    {
+        _pendingOwnerCallbacks.fetch_sub(1, std::memory_order_acq_rel);
         CLOG_WARN("drop stack close because bridge poller is closing, session:%llu", sessionId);
+    }
 }
 
 void HttpSessionBridge::_SendRawPacket(UInt64 pollerId, UInt64 sessionId, const Byte8 *data, UInt64 len)

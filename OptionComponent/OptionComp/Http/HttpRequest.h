@@ -37,15 +37,24 @@
 
 KERNEL_BEGIN
 
+class HttpInboundSessionBudget;
+
 class HttpRequest : public HttpMessage
 {
     POOL_CREATE_OBJ_DEFAULT_P1(HttpMessage, HttpRequest);
     
 public:
     explicit HttpRequest(Int32 method = HttpMethodType::Get, const LibString &path = "");
-    ~HttpRequest() override = default;
+    ~HttpRequest() override;
+    HttpRequest(const HttpRequest &) = delete;
+    HttpRequest &operator=(const HttpRequest &) = delete;
 
     virtual void Release() override;
+    // 内部: 将读入预算挂到请求生命周期, 请求释放时归还
+    void SetInboundBudget(HttpInboundSessionBudget *budget, UInt64 bytes);
+    bool AddInboundBudgetBytes(UInt64 bytes);
+    void SetRequestSequence(UInt64 sequence) { _requestSequence = sequence; }
+    UInt64 GetRequestSequence() const { return _requestSequence; }
 
     void SetMethod(Int32 method);
     Int32 GetMethod() const;
@@ -81,6 +90,9 @@ private:
     LibString _path;
     LibString _query;
     std::vector<std::pair<LibString, LibString>> _params;
+    HttpInboundSessionBudget *_inboundBudget = NULL;
+    UInt64 _inboundBudgetBytes = 0;
+    UInt64 _requestSequence = 0;
 
     struct FormFile
     {

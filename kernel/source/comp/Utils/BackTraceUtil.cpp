@@ -286,7 +286,7 @@ LibString BackTraceUtil::CrystalCaptureStackBackTrace(size_t skipFrames, size_t 
 #if CRYSTAL_TARGET_PLATFORM_WINDOWS
     // name是个变长数组
     SYMBOL_INFO *win32Symboal = reinterpret_cast<SYMBOL_INFO *>(new char[sizeof(::SYMBOL_INFO) + (SYMBOL_MAX_SYMBOL_NAME + 1) * sizeof(char)]);
-    ::memset(win32Symboal, 0, sizeof(SYMBOL_INFO));
+    ::memset(win32Symboal, 0, sizeof(::SYMBOL_INFO) + (SYMBOL_MAX_SYMBOL_NAME + 1) * sizeof(char));
     win32Symboal->SizeOfStruct = sizeof(::SYMBOL_INFO);
     win32Symboal->MaxNameLen = SYMBOL_MAX_SYMBOL_NAME;
     IMAGEHLP_LINE64 win32ImgHelpLine64;
@@ -307,16 +307,18 @@ LibString BackTraceUtil::CrystalCaptureStackBackTrace(size_t skipFrames, size_t 
     for(WORD frame = 0; frame != frames; frame++)
     {
         ::SymFromAddr(curProc, (DWORD64)stack[frame], 0, symbol);
+        symbol->Name[std::min<ULONG>(symbol->NameLen, static_cast<ULONG>(SYMBOL_MAX_SYMBOL_NAME))] = '\0';
+        const int symbolNameLen = static_cast<int>(std::min<ULONG>(symbol->NameLen, static_cast<ULONG>(SYMBOL_MAX_SYMBOL_NAME)));
         IMAGEHLP_LINE64 &imgHelpLine64 = win32ImgHelpLine64;
         if(::SymGetLineFromAddr64(curProc, symbol->Address, &displacement, &imgHelpLine64))
         {
-            backTrace.AppendFormat("#%d 0x%llx in %s at %s:%d", frames - frame - 1, (void *)symbol->Address,
-                                    symbol->Name, imgHelpLine64.FileName, imgHelpLine64.LineNumber);
+            backTrace.AppendFormat("#%d 0x%llx in %.*s at %s:%d", frames - frame - 1, (void *)symbol->Address,
+                                    symbolNameLen, symbol->Name, imgHelpLine64.FileName, imgHelpLine64.LineNumber);
         }
         else
         {
-            backTrace.AppendFormat("#%d 0x%llx in %s at %s:%d", frames - frame - 1,
-                (void *)symbol->Address, symbol->Name, "", 0);
+            backTrace.AppendFormat("#%d 0x%llx in %.*s at %s:%d", frames - frame - 1,
+                (void *)symbol->Address, symbolNameLen, symbol->Name, "", 0);
         }
 
         if(frame != frames - 1)

@@ -65,6 +65,9 @@ public:
     LibString Serialize() const override;
     // 只序列化 head(含 Content-Length/Transfer-Encoding), body 由调用方分两次写
     LibString SerializeHead() const;
+    // owner 只快照压缩策略, 实际压缩在 I/O 线程 PacketsToBin 中执行
+    void SetAutoGzip(UInt64 minBytes, bool accepted);
+    void ApplyAutoGzip();
     bool Encode(LibStream<_Build::MT> &stream) const override;
     bool Encode(LibStream<_Build::TL> &stream) const override;
 
@@ -79,6 +82,8 @@ private:
     LibString _reason;
     bool _suppressBody;
     bool _eofDelimited = false;
+    UInt64 _autoGzipMinBytes = 0;
+    bool _autoGzipAccepted = false;
     BodyStream *_bodyStream = NULL;
 
     void _CollectParams(std::map<LibString, LibString> &out) const override;

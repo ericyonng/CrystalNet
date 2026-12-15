@@ -96,6 +96,8 @@ private:
     virtual void _OnHostClose() override;
     
     void _OnRequest(UInt64 sessionId, HttpRequest *request);
+    void _OnExpectContinue(UInt64 sessionId, UInt64 sequence);
+    void _FlushPendingContinues(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context);
     void _StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context);
     CoTask<void> _HandleRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request, HttpResponse *response);
     LibString _MakeRouteKey(Int32 method, const LibString &path) const;
@@ -143,9 +145,6 @@ private:
     Int32 _inFlightHandlers = 0;
     // 已投递但尚未完全返回的监听协程, Shutdown 清空 pending 后仍必须等待
     Int32 _inFlightListens = 0;
-    // 所有会话排队及处理中请求的 body 总字节数
-    UInt64 _bufferedRequestBodyBytes = 0;
-    std::unordered_map<HttpRequest *, UInt64> _bufferedRequestSizes;
 
     struct HttpWildcardRoute
     {

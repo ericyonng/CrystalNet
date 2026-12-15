@@ -275,15 +275,7 @@ void HttpServer::_OnSessionDestroyEv(LibEvent *ev)
     _sessions.erase(iter);
     context->_closed = true;
     for(auto *request : context->_requests)
-    {
-        auto sizeIter = _bufferedRequestSizes.find(request);
-        const UInt64 bodyBytes = (sizeIter == _bufferedRequestSizes.end()) ? 0 : sizeIter->second;
-        if(sizeIter != _bufferedRequestSizes.end())
-            _bufferedRequestSizes.erase(sizeIter);
-        context->_bufferedBodyBytes = (bodyBytes < context->_bufferedBodyBytes) ? (context->_bufferedBodyBytes - bodyBytes) : 0;
-        _bufferedRequestBodyBytes = (bodyBytes < _bufferedRequestBodyBytes) ? (_bufferedRequestBodyBytes - bodyBytes) : 0;
         request->Release();
-    }
     context->_requests.clear();
     CLOG_INFO("http session destroyed session: sessionId%llu, closeReason:%d", sessionId, closeReason);
 }
@@ -409,21 +401,29 @@ void HttpServer::Shutdown()
     for(auto &pending : pendings)
         _CompleteListen(pending, Status::Http_SessionClosed, std::vector<UInt64>());
 
-    // 只发起关闭, _sessions 由 SESSION_WILL_DESTROY 事件摘除, IsReadyExit 负责拖住外部
+    // 监听与空闲会话直接收尾; 在途 handler 必须先完成响应, 之后由 _HandleRequest 发起优雅关闭
     auto bridge = GetComp<HttpSessionBridge>();
     if(bridge)
-        bridge->CloseAllSessions(true, _closeCheckIntervalMs, _closeMaxWaitMs);
+    {
+        for(auto sessionId : _listenSessionIds)
+            bridge->CloseSession(sessionId);
+        for(auto &iter : _sessions)
+        {
+            auto context = iter.second;
+            if(!context->_handling && context->_requests.empty())
+                bridge->CloseSessionGracefully(context->_sessionId, _closeCheckIntervalMs, _closeMaxWaitMs);
+            else if(!context->_handling)
+                _StartNext(context);
+        }
+    }
 }
 
 bool HttpServer::IsReadyExit() const
 {
-    // 严格口径: 必须先 Shutdown, 且所有会话/监听/未决监听/在跑 handler 都结束, bridge 里也不再有存活会话
     if(!_closing)
         return false;
-
     if(!_sessions.empty() || !_listenSessionIds.empty() || !_pendingListens.empty())
         return false;
-
     if((_inFlightHandlers != 0) || (_inFlightListens != 0))
         return false;
 
@@ -505,6 +505,12 @@ Int32 HttpServer::_OnCompsCreated()
     };
     bridge->SetRequestHandler(KERNEL_CREATE_CLOSURE_DELEGATE(request, void, UInt64, HttpRequest *));
 
+    auto expectContinue = [this](UInt64 sessionId, UInt64 sequence)
+    {
+        _OnExpectContinue(sessionId, sequence);
+    };
+    bridge->SetExpectContinueHandler(KERNEL_CREATE_CLOSURE_DELEGATE(expectContinue, void, UInt64, UInt64));
+
     // 握手结果/协议栈关闭只做诊断, 失败会由 ParsingPacket 错误关闭会话, 关闭清理由 SESSION_WILL_DESTROY 驱动
     auto tlsResult = [this](UInt64 sessionId, Int32 errCode)
     {
@@ -527,6 +533,47 @@ Int32 HttpServer::_OnCompsCreated()
 }
 
 
+void HttpServer::_OnExpectContinue(UInt64 sessionId, UInt64 sequence)
+{
+    auto iter = _sessions.find(sessionId);
+    if(_closing || (iter == _sessions.end()) || iter->second->_closed)
+        return;
+
+    auto context = iter->second;
+    if(sequence < context->_nextFinalResponseSequence)
+        return;
+    if(sequence == context->_nextFinalResponseSequence)
+    {
+        auto bridge = GetComp<HttpSessionBridge>();
+        if(bridge)
+            bridge->SendContinue(sessionId);
+        return;
+    }
+    context->_pendingContinues.insert(sequence);
+}
+
+void HttpServer::_FlushPendingContinues(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context)
+{
+    if(context->_closed)
+        return;
+    auto bridge = GetComp<HttpSessionBridge>();
+    while(bridge && !context->_pendingContinues.empty())
+    {
+        auto iter = context->_pendingContinues.begin();
+        const UInt64 sequence = *iter;
+        if(sequence < context->_nextFinalResponseSequence)
+        {
+            context->_pendingContinues.erase(iter);
+            continue;
+        }
+        if(sequence != context->_nextFinalResponseSequence)
+            break;
+        if(!bridge->SendContinue(context->_sessionId))
+            return;
+        context->_pendingContinues.erase(iter);
+    }
+}
+
 void HttpServer::_OnRequest(UInt64 sessionId, HttpRequest *request)
 {
     if(_closing)
@@ -547,17 +594,10 @@ void HttpServer::_OnRequest(UInt64 sessionId, HttpRequest *request)
     
     auto bridge = GetComp<HttpSessionBridge>();
     auto context = iter->second;
-    const UInt64 bodyBytes = request->GetBody().size();
-    const UInt64 sessionBodyLimit = std::max<UInt64>(HttpDefaultLimit::MAX_BUFFERED_BODY_BYTES_PER_SESSION, _maxBodyBytes);
-    const bool sessionBodyExceeded = (bodyBytes > sessionBodyLimit)
-        || (context->_bufferedBodyBytes > (sessionBodyLimit - bodyBytes));
-    const bool serverBodyExceeded = (bodyBytes > HttpDefaultLimit::MAX_BUFFERED_BODY_BYTES_PER_SERVER)
-        || (_bufferedRequestBodyBytes > (HttpDefaultLimit::MAX_BUFFERED_BODY_BYTES_PER_SERVER - bodyBytes));
-    if(context->_closed || (context->_requests.size() >= HttpDefaultLimit::MAX_REQUEST_QUEUE_SIZE_PER_SESSION)
-        || sessionBodyExceeded || serverBodyExceeded)
+    if(context->_closed || (context->_requests.size() >= HttpDefaultLimit::MAX_REQUEST_QUEUE_SIZE_PER_SESSION))
     {
-        CLOG_WARN("http request buffer limit session:%llu queued:%llu body:%llu server buffered:%llu"
-            , sessionId, static_cast<UInt64>(context->_requests.size()), bodyBytes, _bufferedRequestBodyBytes);
+        CLOG_WARN("http request queue limit session:%llu queued:%llu"
+            , sessionId, static_cast<UInt64>(context->_requests.size()));
         request->Release();
         if(!context->_closed)
         {
@@ -567,17 +607,13 @@ void HttpServer::_OnRequest(UInt64 sessionId, HttpRequest *request)
         return;
     }
     context->_requests.push_back(request);
-    context->_bufferedBodyBytes += bodyBytes;
-    _bufferedRequestBodyBytes += bodyBytes;
-    _bufferedRequestSizes[request] = bodyBytes;
     _StartNext(context);
 }
 
 
 void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context)
 {
-    if(_closing || context->_handling || context->_closed || 
-        context->_requests.empty())
+    if(context->_handling || context->_closed || context->_requests.empty())
         return;
     
     auto *request = context->_requests.front();
@@ -887,29 +923,9 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
         co_return;
     }
 
-    // 自动 gzip: 业务未设 Content-Encoding、非 chunked/流式、状态允许 body、超过阈值且客户端接受 gzip
-    if((_responseGzipMinBytes > 0) && !context->_closed && !context->_timedOut
-        && (response->GetBodyStream() == NULL) && !response->IsChunked()
-        && (response->GetHeader("content-encoding") == NULL)
-        && (response->GetStatusCode() == HttpStatusCode::Ok)
-        && (response->GetBody().size() >= _responseGzipMinBytes))
-    {
-        if(AcceptsGzip(request))
-        {
-            LibString compressed;
-            if(HttpGzip::Compress(response->GetBody(), compressed))
-            {
-                response->SetBody(std::move(compressed));
-                response->SetHeader("Content-Encoding", "gzip");
-                response->RemoveHeader("content-length");
-                AddVaryAcceptEncoding(response);
-            }
-            else
-            {
-                CLOG_WARN("auto gzip response fail session:%llu", context->_sessionId);
-            }
-        }
-    }
+    // owner 只快照 Accept-Encoding 与阈值, 压缩和 Vary 修改在 I/O 序列化线程执行
+    if((_responseGzipMinBytes > 0) && !context->_closed)
+        response->SetAutoGzip(_responseGzipMinBytes, AcceptsGzip(request));
 
     const bool responseAllowsKeepAlive = response->GetHeader("connection") ? response->IsKeepAlive() : true;
     const bool keepAlive = request->IsKeepAlive() && responseAllowsKeepAlive && !context->_closed && !_closing;
@@ -921,6 +937,8 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
     if(!context->_closed)
     {
         sendOk = bridge->SendHttpMsg(context->_sessionId, response);
+        if(sendOk)
+            context->_nextFinalResponseSequence = std::max(context->_nextFinalResponseSequence, request->GetRequestSequence() + 1);
         response = NULL;
     }
     _ReleaseRequest(context, request);
@@ -935,6 +953,10 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
         else
             bridge->CloseSession(context->_sessionId, 100);
     }
+    else
+    {
+        _FlushPendingContinues(context);
+    }
     _FinishRequest(context);
     if(_inFlightHandlers > 0)
         --_inFlightHandlers;
@@ -944,16 +966,9 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
 
 void HttpServer::_ReleaseRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request)
 {
+    (void)context;
     if(request)
-    {
-        auto sizeIter = _bufferedRequestSizes.find(request);
-        const UInt64 bodyBytes = (sizeIter == _bufferedRequestSizes.end()) ? 0 : sizeIter->second;
-        if(sizeIter != _bufferedRequestSizes.end())
-            _bufferedRequestSizes.erase(sizeIter);
-        context->_bufferedBodyBytes = (bodyBytes < context->_bufferedBodyBytes) ? (context->_bufferedBodyBytes - bodyBytes) : 0;
-        _bufferedRequestBodyBytes = (bodyBytes < _bufferedRequestBodyBytes) ? (_bufferedRequestBodyBytes - bodyBytes) : 0;
         request->Release();
-    }
 }
 
 void HttpServer::_FinishRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context)

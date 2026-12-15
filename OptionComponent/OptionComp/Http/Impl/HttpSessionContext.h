@@ -33,6 +33,7 @@
 
 #include <OptionComp/Http/Impl/HttpPendingRequest.h>
 #include <deque>
+#include <set>
 
 KERNEL_BEGIN
 
@@ -54,8 +55,8 @@ struct HttpSessionContext
     bool _timedOut = false;
     // handler 执行超时定时器(owner poller)
     LibTimer *_handlerTimer = NULL;
-    // 队列及当前 handler 持有的请求 body 字节数
-    UInt64 _bufferedBodyBytes = 0;
+    UInt64 _nextFinalResponseSequence = 0;
+    std::set<UInt64> _pendingContinues;
     std::deque<HttpRequest *> _requests;
 };
 

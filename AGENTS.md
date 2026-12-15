@@ -9,6 +9,28 @@
 
 ---
 
+### 0.1 设计优先、简单性与低耦合（硬性约束）
+
+- **出问题时必须优先从设计下手，通过边界、生命周期和调用顺序优雅规避问题**；不得先通过增加分散状态、计数器、锁或跨模块补丁把问题复杂化。简单、可解释、可维护的方案优先。
+- **高内聚、低耦合，局部问题局部修复**。组件自己的问题应在组件内部形成单一闭环，禁止为了单个 HTTP/业务问题把状态分散侵入 `LibSession`、`LibPacket`、通用 Poller 或其他无关模块。
+- 涉及 kernel 通用状态机、收发/连接/关闭语义、公共基类或非目标业务共享代码时，**必须先提出设计并与用户讨论，得到确认后才能修改**。不能用连续叠加补丁代替设计，也不能以“测试已通过”为理由扩大改动面。
+- 评估改动必须覆盖非目标业务的兼容性；默认行为、宏开关和性能路径不得因局部需求被无意改变。通用代码无法做到行为完全隔离时，优先选择上层设计规避。
+- Windows 验证不能替代 Linux 验证。涉及公共网络路径的改动，必须在 Windows + Linux 分别构建和运行相关回归后，才允许声称跨平台正确。
+
+### 0.3 接口单一职责（硬性约束）
+
+- **每个接口必须遵循单一职责，名称必须准确反映其唯一行为。**禁止把关闭、等待、计时、重试、隐式调度或其他编排藏在一个名称简单的接口里。
+- 生命周期接口尤其严格：`Release()` 只负责释放对象；`Shutdown()` 只承担其明确约定的关闭动作；等待、分阶段关闭及最终释放必须由调用方按明确顺序显式执行，不能通过隐藏协程、延迟任务或兜底流程吞掉这些步骤。
+- 发现接口职责混杂时，优先删除隐藏行为并调整调用方，不得为兼容错误用法继续叠加状态。新增接口必须同时审查命名、调用方心智成本及是否让使用方式与直观语义一致。
+
+### 0.2 高性能与实现质量（硬性约束）
+
+- 写代码时必须反复审查性能影响，尤其是 kernel、网络收发、解析/序列化、内存和协程调度等底层热路径；不能等出现明显性能事故后才考虑。提交前主动检查分配/释放、内存复制、容器扩容、算法复杂度、锁与原子竞争、系统调用、线程切换和缓存热点。
+- Lambda 必须按实际使用项显式捕获，禁止在性能敏感或生命周期敏感路径使用笼统的 `[&]` / `[=]`。逐项判断按值/引用/移动捕获的成本与生命周期，禁止因捕获便利而引入隐性复制、额外引用计数或悬垂引用。
+- 修改后先自行推演高频路径和极端输入，再通过编译、回归及必要的 profile/基准验证。性能优化必须有可读性和实证依据，禁止无意义分层、多余对象和无意识的重复工作。
+
+---
+
 ## 1. 架构红线
 
 ### 1.1 目录结构
@@ -146,6 +168,19 @@ KERNEL_END
 - 抽象接口挂池化宏不会实例化抽象类（`New_/NewThreadLocal_<接口类>` 是模板，未被调用就不实例化），因此是安全的；但**禁止**对抽象接口调用 `New_/NewThreadLocal_<接口名>`，创建一律走工厂 + 实现类的 `NewByAdapter_实现类`。
 - 参考实现：`OptionComponent/OptionComp/Http/Interface/IHttpClient.h` 的 `POOL_CREATE_OBJ_DEFAULT(IHttpClient)` ↔ `Impl/HttpClient.h` 的 `POOL_CREATE_OBJ_DEFAULT_P1(IHttpClient, HttpClient)`；`IHttpServer`/`HttpServer` 同理（池化链：`IObject` → `CompObject` → `CompHostObject` → `IHttpServer` → `HttpServer`）。
 
+### 2.2.2 注释与关键原理（硬性要求）
+
+- 代码必须有**充足且有效的注释**，不能只写类名、函数名复述或逐行翻译语句。公共接口、核心类型、关键算法必须让维护者无需阅读全部实现即可理解“做什么、为什么这样做”。
+- 类型/核心数据结构应说明职责、关键不变量、所属线程及生命周期；涉及所有权转移、引用计数、跨线程共享、异步回调、对象池回收时，必须写清创建者、持有者、释放者和安全释放时点。
+- 复杂算法必须注释关键原理、执行顺序、失败回滚、边界条件和溢出/并发防护。例如原子预算要写清两级预留顺序、CAS 失败重试、为何用减法防溢出、释放如何保持账目一致；内存序、锁、协程恢复等不能靠读者猜。
+- 非显然的性能取舍、兼容性限制、平台差异、暂不支持的协议行为也应注释或写入对应文档。简单 getter/setter 和直观语句不写重复废话，但关键路径不得以“代码自解释”为由省略设计说明。
+
+### 2.2.3 协程调用规则（硬性要求）
+
+- **所有协程函数返回的 `CoTask`/协程任务必须通过 `co_await` 驱动，禁止丢弃任务、绕过调度或擅自即发即弃。**不加 `co_await` 属于调用方使用错误，由调用方承担任务未执行、超时未生效及资源生命周期方面的后果。
+- 新增协程接口必须在函数注释中明确“必须 `co_await`”；`Request`、`AddListen` 等现有接口及其文档同样遵守。不得为了容忍调用方不启动任务而擅自增加隐式执行、后台接管或额外调度语义。
+- 确实需要“发出后不等待结果”时，仍须先用 `co_await` 驱动到完成后再忽略结果；不得直接丢弃协程对象。接口实现应审查惰性启动、等待器注册和任务销毁路径，不能破坏这一调用约定。
+
 ### 2.3 错误码
 
 - **函数通过 `Int32` 返回值报告错误**，返回值为 `kernel/include/kernel/common/status.h` 中 `Status::StatusEnum` 的常量（`Status::Success = 0` 成功，其余为错误码）。
@@ -195,7 +230,7 @@ throw std::runtime_error("not init");
 | 释放 | `CRYSTAL_DELETE` / `CRYSTAL_DELETE_SAFE` / `CRYSTAL_RELEASE_SAFE` | 裸 `delete` 后不置空 |
 | 分支预测 | `LIKELY(x)` / `UNLIKELY(x)` | `__builtin_expect` 直写 |
 | 强制/禁用内联 | `ALWAYS_INLINE` / `FORBID_INLINE` | 平台相关 attribute 直写 |
-| 内存分配 | `KERNEL_ALLOC_MEMORY_TL` / 对象池（见第 3 节） | 高频路径裸 `new/malloc` |
+| 对象实例与内存分配 | 新增类型一律对象池（见第 3.1 节）；原始内存用 `KERNEL_ALLOC_MEMORY_TL/MT` | 直接 `new/delete`、`CRYSTAL_NEW/CRYSTAL_DELETE` 创建新增类型实例 |
 
 ---
 
@@ -211,7 +246,11 @@ throw std::runtime_error("not init");
 | 跨线程共享内存 | `KERNEL_ALLOC_MEMORY_MT(sz)` / `KERNEL_FREE_MEMORY_MT(ptr)`（全局池） | `kernel/common/func.h` |
 | 池化对象（类声明内） | `POOL_CREATE_OBJ_DEFAULT(ObjType)` / `POOL_CREATE_OBJ_P1~P4(...)` | `kernel/comp/memory/ObjPoolMacro.h` |
 | 池化对象创建/销毁 | `OBJ_POOL_NEW(ObjType, BuildType, ...)` / `OBJ_POOL_DEL(ObjType, BuildType, ptr)` | `kernel/comp/memory/MemoryAssist.h` |
-| 普通堆对象 | `CRYSTAL_NEW(type)` / `CRYSTAL_DELETE(ptr)` / `CRYSTAL_DELETE_SAFE(ptr)` | `kernel/common/macro.h` |
+| 普通堆对象（仅限存量代码或用户明确批准的例外） | `CRYSTAL_NEW(type)` / `CRYSTAL_DELETE(ptr)` / `CRYSTAL_DELETE_SAFE(ptr)` | `kernel/common/macro.h` |
+
+- **新增动态创建的 C++ 类型实例一律池化（硬性约束）**：组件、内部实现类、请求/Session 状态、辅助 `class/struct`、引用计数控制块、跨线程共享控制块均不例外。类声明必须挂 `POOL_CREATE_OBJ_DEFAULT*` / `POOL_CREATE_OBJ_P1~P4*`，创建与销毁必须使用对象池生成的配对方法（如 `NewThreadLocal_MyType()` / `DeleteThreadLocal_MyType(ptr)`）。
+- 禁止以“内部类型”“不导出”“低频分配”“只是控制块”“工厂内部使用”为理由直接 `new/delete`、`CRYSTAL_NEW/CRYSTAL_DELETE`、`malloc/free` 或改用 `std::shared_ptr/std::make_shared` 绕开对象池。确需例外必须先获得用户明确批准。
+- 带自定义引用计数的池化对象，最后一个引用释放时同样调用对应 `DeleteThreadLocal_类型` / `Delete_类型`，不得在 `Release()` 内退化为 `CRYSTAL_DELETE(this)`。
 
 ```cpp
 // ✅ 类声明池化（参考 kernel/comp/Timer/LibTimer.h）
@@ -444,7 +483,13 @@ auto *log = GetComp<LibLog>();
 
 ---
 
-## 6. 速查清单（每次提交前自检）
+## 6. Windows 默认工程文件生成与测试构建入口
+
+- **默认工程文件构建脚本统一为 `scripts/builds/winsolution_build.bat`**。该脚本通过 premake 生成 Visual Studio solution/project；Windows 构建与运行测试所使用的工程文件必须来源于此入口。
+- 源码文件新增、删除或工程配置变化后，构建/测试前必须先重新运行该脚本生成工程，再构建并运行对应测试目标。需要 VS2022 时在脚本提示中选择 `vs2022`。
+- ❌ 禁止默认绕过该脚本，直接挑选 `build/vs*/` 下可能过期的 `.vcxproj`、临时 `build_check.bat` 或手写 MSBuild 命令作为测试构建流程；只有用户明确指定其他脚本/平台时才可例外。
+
+## 7. 速查清单（每次提交前自检）
 
 1. 头文件在 `kernel/include/`、实现在 `kernel/source/`，新组件在 `comp/` 独立子目录；接口类若作为池化基类（`POOL_CREATE_OBJ_DEFAULT_P1(接口类, 实现类)`）必须挂池化宏（§2.2.1）
 2. 对外符号带 `KERNEL_EXPORT`
@@ -452,7 +497,9 @@ auto *log = GetComp<LibLog>();
 4. 日志只用 `CLOG_XXX`，无 printf/std::cout
 5. 错误返回 `Status::` 码，不抛异常
 6. include 用 `<kernel/...>` 尖括号全路径，大小写与磁盘一致
-7. 高频分配走内存池/对象池宏，SmartPtr 不跨线程
+7. 所有新增动态类型实例均挂对象池宏并使用配对 New/Delete（内部控制块也不例外），原始内存走内存池宏，SmartPtr 不跨线程
 8. 新组件实现 `Release()`，宿主重写 `OnRegisterComps()`/`_OnHostInit()`
 9. 功能实现前查第 5 节索引，优先复用既有组件
 10. 代码保持 Windows + Linux 双平台可编译
+11. Windows 测试构建先使用 `scripts/builds/winsolution_build.bat` 生成/更新工程，不直接沿用过期工程或临时构建脚本
+12. 公共接口、核心类型、关键算法具有充足注释；线程归属、所有权、生命周期、失败回滚与边界条件不得靠读者猜

@@ -32,6 +32,7 @@
 #pragma once
 
 #include <vector>
+#include <deque>
 
 #include <OptionComp/Http/Interface/IHttpClient.h>
 
@@ -57,9 +58,12 @@ public:
     void SetBaseUrl(const LibString &url);
     void SetTimeout(const TimeSlice &timeout) override;
     void SetMaxInFlightRequests(Int32 maxInFlightRequests) override;
+    void SetMaxActiveConnectionsPerOrigin(Int32 maxActiveConnections) override;
+    Int32 GetActiveOriginConnectionCountForTest() const override;
+    Int32 GetQueuedOriginRequestCountForTest() const override;
     void SetIpPreference(Int32 preference) override;
     void SetIpv4Only(bool enable) override;
-    void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") override;
+    Int32 SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
     void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) override;
     
@@ -73,7 +77,8 @@ public:
     Int32 GetReusedSessionCountForTest() const override;
 
     
-    CoTask<HttpResult> Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req) override;
+    CoTask<HttpResult> Request(HttpRequest *req) override;
+    CoTask<HttpResult> Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req) = delete;
 
     bool IsOwnerThread() const;
 
@@ -99,6 +104,9 @@ private:
     void _CleanupIdleSessions();
     void _CloseAllIdleSessions();
     void _StartPoolSweeper();
+    bool _TryAcquireOriginSlot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending);
+    void _ReleaseOriginSlot(const LibString &originKey);
+    void _RemoveOriginWaiter(HttpPendingRequest *pending);
 
 private:
     Poller *_ownerPoller = NULL;
@@ -141,6 +149,14 @@ private:
     LibTimer *_poolSweepTimer = NULL;
     std::unordered_map<LibString, std::vector<HttpIdleSession>> _idleSessions;
     std::unordered_map<UInt64, LibString> _idleSessionKeys;
+
+    struct HttpOriginState
+    {
+        Int32 _activeConnections = 0;
+        std::deque<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> _waiters;
+    };
+    Int32 _maxActiveConnectionsPerOrigin = 8;
+    std::unordered_map<LibString, HttpOriginState> _originStates;
 
     std::set<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> _active;
     std::unordered_map<UInt64, SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> _sessionRefPending;

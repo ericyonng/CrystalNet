@@ -28,6 +28,7 @@
 
 #include <pch.h>
 #include <OptionComp/Http/HttpRequest.h>
+#include <OptionComp/Http/Impl/HttpInboundBudget.h>
 #include <cctype>
 
 KERNEL_BEGIN
@@ -82,6 +83,56 @@ HttpRequest::HttpRequest(Int32 method, const LibString &path)
     :_method(method)
     ,_path(path)
 {
+}
+
+HttpRequest::~HttpRequest()
+{
+    if(_inboundBudget)
+    {
+        _inboundBudget->ReleaseBytes(_inboundBudgetBytes);
+        _inboundBudget->Release();
+        _inboundBudget = NULL;
+        _inboundBudgetBytes = 0;
+    }
+}
+
+void HttpRequest::SetInboundBudget(HttpInboundSessionBudget *budget, UInt64 bytes)
+{
+    if(budget == _inboundBudget)
+    {
+        if(bytes > _inboundBudgetBytes)
+        {
+            const UInt64 additional = bytes - _inboundBudgetBytes;
+            if(_inboundBudget && !_inboundBudget->TryReserve(additional))
+                return;
+        }
+        else if(_inboundBudget)
+        {
+            _inboundBudget->ReleaseBytes(_inboundBudgetBytes - bytes);
+        }
+        _inboundBudgetBytes = bytes;
+        return;
+    }
+
+    if(budget)
+        budget->Retain();
+    if(_inboundBudget)
+    {
+        _inboundBudget->ReleaseBytes(_inboundBudgetBytes);
+        _inboundBudget->Release();
+    }
+    _inboundBudget = budget;
+    _inboundBudgetBytes = bytes;
+}
+
+bool HttpRequest::AddInboundBudgetBytes(UInt64 bytes)
+{
+    if((bytes == 0) || !_inboundBudget)
+        return true;
+    if(!_inboundBudget->TryReserve(bytes))
+        return false;
+    _inboundBudgetBytes += bytes;
+    return true;
 }
 
 void HttpRequest::Release()

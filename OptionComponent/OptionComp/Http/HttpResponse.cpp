@@ -28,6 +28,7 @@
 
 #include <pch.h>
 #include <OptionComp/Http/HttpResponse.h>
+#include <OptionComp/Http/Impl/HttpGzip.h>
 
 KERNEL_BEGIN
 
@@ -44,6 +45,8 @@ HttpResponse::HttpResponse(const HttpResponse &other)
     ,_reason(other._reason)
     ,_suppressBody(other._suppressBody)
     ,_eofDelimited(other._eofDelimited)
+    ,_autoGzipMinBytes(other._autoGzipMinBytes)
+    ,_autoGzipAccepted(other._autoGzipAccepted)
 {
     // BodyStream 是独占委托, 拷贝普通响应内容但不复制流所有权
 }
@@ -58,6 +61,8 @@ HttpResponse &HttpResponse::operator=(const HttpResponse &other)
     _reason = other._reason;
     _suppressBody = other._suppressBody;
     _eofDelimited = other._eofDelimited;
+    _autoGzipMinBytes = other._autoGzipMinBytes;
+    _autoGzipAccepted = other._autoGzipAccepted;
     CRYSTAL_RELEASE_SAFE(_bodyStream);
     return *this;
 }
@@ -91,7 +96,11 @@ void HttpResponse::TakeFrom(HttpResponse &other)
     _reason = std::move(other._reason);
     _suppressBody = other._suppressBody;
     _eofDelimited = other._eofDelimited;
+    _autoGzipMinBytes = other._autoGzipMinBytes;
+    _autoGzipAccepted = other._autoGzipAccepted;
     other._eofDelimited = false;
+    other._autoGzipMinBytes = 0;
+    other._autoGzipAccepted = false;
 
     if(_bodyStream)
     {
@@ -157,6 +166,65 @@ void HttpResponse::_CollectParams(std::map<LibString, LibString> &out) const
         // 未声明 Content-Type、不是 JSON/XML 且形如 k=v 时按表单兜底
         ParseUrlEncodedParams(_body, out, true);
     }
+}
+
+void HttpResponse::SetAutoGzip(UInt64 minBytes, bool accepted)
+{
+    _autoGzipMinBytes = minBytes;
+    _autoGzipAccepted = accepted;
+}
+
+void HttpResponse::ApplyAutoGzip()
+{
+    const UInt64 minBytes = _autoGzipMinBytes;
+    const bool accepted = _autoGzipAccepted;
+    _autoGzipMinBytes = 0;
+    _autoGzipAccepted = false;
+    if(!accepted || (minBytes == 0) || _bodyStream || _chunked
+        || (GetHeader("content-encoding") != NULL) || (_statusCode != HttpStatusCode::Ok)
+        || (_body.size() < minBytes))
+        return;
+
+    LibString compressed;
+    if(!HttpGzip::Compress(_body, compressed))
+    {
+        CLOG_WARN("auto gzip response fail in io thread");
+        return;
+    }
+
+    SetBody(std::move(compressed));
+    SetHeader("Content-Encoding", "gzip");
+    RemoveHeader("content-length");
+
+    const auto values = GetHeaderAll("vary");
+    LibString combined;
+    bool hasAcceptEncoding = false;
+    for(const auto &value : values)
+    {
+        UInt64 pos = 0;
+        while(pos <= value.size())
+        {
+            const auto comma = value.find(',', pos);
+            LibString token = (comma == LibString::npos) ? value.substr(pos) : value.substr(pos, comma - pos);
+            token = token.tolower();
+            const UInt64 begin = token.find_first_not_of(" \t");
+            const UInt64 end = token.find_last_not_of(" \t");
+            if((begin != LibString::npos) && (token.substr(begin, end - begin + 1) == "accept-encoding"))
+                hasAcceptEncoding = true;
+            if(comma == LibString::npos)
+                break;
+            pos = comma + 1;
+        }
+        if(!combined.empty())
+            combined.AppendData(", ");
+        combined.AppendData(value);
+    }
+    if(hasAcceptEncoding)
+        return;
+    if(combined.empty())
+        SetHeader("Vary", "Accept-Encoding");
+    else
+        SetHeader("Vary", combined.AppendData(", Accept-Encoding"));
 }
 
 LibString HttpResponse::SerializeHead() const

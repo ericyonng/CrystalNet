@@ -63,6 +63,7 @@ public:
     using SessionCreatedHandler = IDelegate<void, SessionCreatedEvent *>;
     using SessionDestroyHandler = IDelegate<void, UInt64, Int32>;
     using RequestHandler = IDelegate<void, UInt64, HttpRequest *>;
+    using ExpectContinueHandler = IDelegate<void, UInt64, UInt64>;
     using ResponseHandler = IDelegate<void, UInt64, HttpResponse *>;
     using TlsResultHandler = IDelegate<void, UInt64, Int32>;
     using StackCloseHandler = IDelegate<void, UInt64, Int32>;
@@ -95,8 +96,10 @@ public:
     Int32 GetPendingCloseTaskCount() const;
     Int32 GetPendingIoTaskCount() const;
     bool SendHttpMsg(UInt64 sessionId, HttpMessage *message);
+    bool SendContinue(UInt64 sessionId);
     bool StartTlsClient(UInt64 sessionId, const LibString &host);
     void CloseSession(UInt64 sessionId, Int64 delayMs = 0);
+    void ForceCloseSession(UInt64 sessionId);
     void CloseSessionGracefully(UInt64 sessionId, Int64 checkIntervalMs = 5000, Int64 maxWaitMs = 120000);
     void CloseAllSessions(bool graceful, Int64 checkIntervalMs = 5000, Int64 maxWaitMs = 120000);
 #ifdef ENABLE_TEST_SERVICE
@@ -108,6 +111,7 @@ public:
     void SetSessionCreatedHandler(SessionCreatedHandler *handler);
     void SetSessionDestroyHandler(SessionDestroyHandler *handler);
     void SetRequestHandler(RequestHandler *handler);
+    void SetExpectContinueHandler(ExpectContinueHandler *handler);
     void SetResponseHandler(ResponseHandler *handler);
     void SetTlsResultHandler(TlsResultHandler *handler);
     void SetStackCloseHandler(StackCloseHandler *handler);
@@ -142,6 +146,7 @@ private:
     Int32 _inFlightDrivers = 0;
     // 尚未执行完的优雅关闭 action/timer(owner 与 I/O poller 共同读写)
     std::atomic<Int32> _pendingCloseTasks{0};
+    std::atomic<Int32> _pendingOwnerCallbacks{0};
     // 读超时(毫秒), 0 表示对应阶段不限制
     Int64 _readHeaderTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS);
     Int64 _readBodyTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS);
@@ -153,9 +158,10 @@ private:
     SessionCreatedHandler *_sessionCreatedHandler;
     SessionDestroyHandler *_sessionDestroyHandler;
     RequestHandler *_requestHandler;
+    ExpectContinueHandler *_expectContinueHandler = NULL;
     ResponseHandler *_responseHandler;
-    TlsResultHandler *_tlsResultHandler;
-    StackCloseHandler *_stackCloseHandler;
+    std::atomic<TlsResultHandler *> _tlsResultHandler;
+    std::atomic<StackCloseHandler *> _stackCloseHandler;
 };
 
 ALWAYS_INLINE void HttpSessionBridge::SetMode(Int32 mode)

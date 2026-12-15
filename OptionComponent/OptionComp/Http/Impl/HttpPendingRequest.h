@@ -63,6 +63,9 @@ public:
     UInt64 _pollerId = 0;
     CoLocker *_resultLocker = NULL;
     CoLocker *_handshakeLocker = NULL;
+    CoLocker *_originWaitLocker = NULL;
+    bool _originSlotHeld = false;
+    bool _originQueued = false;
     Int32 _handshakeErr = Status::Success;
     bool _requestSent = false;
     // 响应允许复用连接(keep-alive)时, 完成后把会话放回池

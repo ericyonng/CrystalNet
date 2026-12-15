@@ -42,9 +42,9 @@
 KERNEL_BEGIN
     class HttpMessage;
 
-HttpSessionStateComp::HttpSessionStateComp(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes)
+HttpSessionStateComp::HttpSessionStateComp(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes, HttpInboundSessionBudget *inboundBudget)
  :CompObject(KERNEL_NS::RttiUtil::GetTypeId<HttpSessionStateComp>())
-,_impl(SessionStateImpl::Create(mode, useTls, sessionId, pollerId, tlsContext, maxBodyBytes))
+,_impl(SessionStateImpl::Create(mode, useTls, sessionId, pollerId, tlsContext, maxBodyBytes, inboundBudget))
 {
  
 }
@@ -59,9 +59,9 @@ void HttpSessionStateComp::Release()
     HttpSessionStateComp::DeleteThreadLocal_HttpSessionStateComp(this);
 }
 
-HttpSessionStateComp *HttpSessionStateComp::Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes)
+HttpSessionStateComp *HttpSessionStateComp::Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes, HttpInboundSessionBudget *inboundBudget)
 {
-    return HttpSessionStateComp::NewThreadLocal_HttpSessionStateComp(mode, useTls, sessionId, pollerId, tlsContext, maxBodyBytes);
+    return HttpSessionStateComp::NewThreadLocal_HttpSessionStateComp(mode, useTls, sessionId, pollerId, tlsContext, maxBodyBytes, inboundBudget);
 }
 
 void HttpSessionStateComp::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
@@ -171,6 +171,7 @@ void HttpSessionStateComp::_OnWillClose()
         err = _impl->_parser->FinishEof(message);
         if(message)
         {
+            _impl->AdoptCompletedMessageBudget(message);
             bool bodyAllowed = !_impl->_parser->IsHeadResponse();
             if(bodyAllowed)
             {
@@ -199,6 +200,8 @@ void HttpSessionStateComp::_OnWillClose()
         if((err == Status::Success) && (closeReason != Status::Success))
             err = closeReason;
     }
+
+    _impl->ReleasePendingInbound();
 
     // 关闭
     auto closeHandler = httpStack->GetCloseHandler();

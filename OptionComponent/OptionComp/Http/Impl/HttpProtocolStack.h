@@ -32,6 +32,7 @@
 #pragma once
 
 #include <OptionComp/Http/Impl/HttpParser.h>
+#include <OptionComp/Http/Impl/HttpInboundBudget.h>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 #include <OptionComp/Http/HttpRawCoder.h>
 #include <kernel/comp/NetEngine/Protocol/IProtocolStack.h>
@@ -49,7 +50,7 @@ struct SessionStateImpl;
 class HttpProtocolStack : public IProtocolStack
 {
 public:
-    using RawSendHandler = IDelegate<void, UInt64, UInt64, LibPacket *>;
+    using RawSendHandler = IDelegate<Int32, UInt64, UInt64, LibPacket *>;
     using TlsHandshakeHandler = IDelegate<void, UInt64, Int32>;
     using PacketHandler = IDelegate<void, LibPacket *>;
     using CloseHandler = IDelegate<void, UInt64, Int32>;
@@ -92,10 +93,11 @@ public:
 private:
     Int32 _DriveHandshake(SessionStateImpl &state);
     Int32 _ConsumePlain(SessionStateImpl &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
-    Int32 _WriteApplicationData(SessionStateImpl &state, const LibString &data, LibStream<_Build::TL> *stream, UInt64 &handledBytes);
+    Int32 _WriteApplicationData(SessionStateImpl &state, const Byte8 *data, UInt64 len, LibStream<_Build::TL> *stream, UInt64 &handledBytes);
+    Int32 _DriveTlsClose(SessionStateImpl &state, LibStream<_Build::TL> *stream);
     void _PushMessage(SessionStateImpl &state, HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
-    void _FlushWbio(SessionStateImpl &state, LibStream<_Build::TL> *stream);
-    void _SendRaw(SessionStateImpl &state, const Byte8 *data, UInt64 len, Int32 opcode);
+    Int32 _FlushWbio(SessionStateImpl &state, LibStream<_Build::TL> *stream);
+    Int32 _SendRaw(SessionStateImpl &state, const Byte8 *data, UInt64 len, Int32 opcode);
     // 解析失败时尽力回一个错误响应(之后由调用方关闭会话)
     void _SendErrorResponse(SessionStateImpl &state, Int32 errCode);
     void _NotifyHandshake(SessionStateImpl &state, Int32 errCode);
@@ -124,6 +126,8 @@ private:
 
     // pollermgr
     IPollerMgr *_pollerMgr;
+    // 服务端所有 I/O 线程共享的原始读入字节预算
+    HttpInboundBudget *_inboundBudget = NULL;
 };
 
 ALWAYS_INLINE HttpProtocolStack::PacketHandler *HttpProtocolStack::GetPacketHandler()

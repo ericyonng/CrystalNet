@@ -892,8 +892,11 @@ bool IocpTcpPoller::_TryHandleConnecting(IoEvent &io, Int32 ioErrCode)
     {
         g_Log->NetWarn(LOGFMT_OBJ_TAG("try handle connecting fail io err code:%d, io event:%s"), ioErrCode, io.ToString().c_str());
 
-        // 没有超时重试就直接失败
-        if(connectPendingInfo->_reconnectTimer == NULL)
+        // 无重试且无需域名多地址回退时立即失败，避免等待重连定时器
+        const bool willSwitchTargetIp = connectPendingInfo->_connectInfo->_targetIp._isHostName
+            && (connectPendingInfo->_connectInfo->_currentSwitchTargetIpLeft > 0);
+        if((connectPendingInfo->_reconnectTimer == NULL)
+            || ((connectPendingInfo->_leftRetryTimes <= 0) && !willSwitchTargetIp))
             _OnConnectFailure(connectPendingInfo->_connectInfo, connectPendingInfo, ioErrCode);
 
         return true;

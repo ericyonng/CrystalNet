@@ -1101,6 +1101,68 @@ namespace
         return (sent == static_cast<Int32>(sizeof(request) - 1)) && (first != std::string::npos) && (second != std::string::npos) && (first < second);
     }
 
+    static bool TestExpectContinueOrdering()
+    {
+        SOCKET sock = ConnectTestTcp(18080);
+        if(sock == INVALID_SOCKET)
+            return false;
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+        const DWORD timeoutMs = 2000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+#else
+        timeval timeout = {};
+        timeout.tv_sec = 2;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+        const char headers[] =
+            "GET /slow HTTP/1.1\r\nHost:127.0.0.1\r\n\r\n"
+            "POST /echo HTTP/1.1\r\nHost:127.0.0.1\r\nExpect:100-continue\r\nContent-Length:5\r\n\r\n";
+        const Int32 sent = ::send(sock, headers, static_cast<Int32>(sizeof(headers) - 1), 0);
+        std::string raw;
+        char buffer[2048];
+        for(Int32 idx = 0; idx < 20 && raw.find("100 Continue") == std::string::npos; ++idx)
+        {
+            const Int32 bytes = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+            if(bytes <= 0)
+                break;
+            raw.append(buffer, static_cast<size_t>(bytes));
+        }
+        const auto finalPos = raw.find("slow");
+        const auto continuePos = raw.find("100 Continue");
+        const bool ordered = (finalPos != std::string::npos) && (continuePos != std::string::npos)
+            && (finalPos < continuePos);
+        if(ordered)
+            (void)::send(sock, "hello", 5, 0);
+        for(Int32 idx = 0; idx < 20 && ordered && (raw.find("hello") == std::string::npos); ++idx)
+        {
+            const Int32 bytes = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+            if(bytes <= 0)
+                break;
+            raw.append(buffer, static_cast<size_t>(bytes));
+        }
+        CloseTestTcp(sock);
+        return (sent == static_cast<Int32>(sizeof(headers) - 1)) && ordered
+            && (raw.find("hello") != std::string::npos);
+    }
+
+    // 显式演示服务端退出顺序; HttpServer::Release 本身只负责最终销毁对象
+    static KERNEL_NS::CoTask<void> ShutdownAndReleaseHttpServer(KERNEL_NS::IHttpServer *server, const char *readyCaseName = NULL)
+    {
+        server->Shutdown();
+        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(5));
+
+        auto *bridge = server->GetComp<KERNEL_NS::HttpSessionBridge>();
+        if(bridge)
+            bridge->CloseAllSessions(false);
+        while(!server->IsReadyExit())
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+        if(readyCaseName)
+            CheckTrue(server->IsReadyExit(), readyCaseName);
+
+        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(5));
+        server->Release();
+    }
+
     // 策略/健壮性用例: 单独成协程, 避免 RunNetworkTests 过大
     static KERNEL_NS::CoTask<void> RunPolicyTests(KERNEL_NS::Poller *owner, KERNEL_NS::IPollerMgr *pollerMgr
         , KERNEL_NS::IHttpServer *server, KERNEL_NS::IHttpClient *client)
@@ -1289,10 +1351,7 @@ namespace
 
             CheckTrue(secondRejected, "max session count rejects extra session");
 
-            limitServer->Shutdown();
-            for(Int32 idx = 0; idx < 200 && !limitServer->IsReadyExit(); ++idx)
-                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
-            limitServer->Release();
+            co_await ShutdownAndReleaseHttpServer(limitServer, "max session server ready exit before release");
         }
         {
             auto *lateServer = KERNEL_NS::HttpServerFactory().Create()->CastTo<KERNEL_NS::IHttpServer>();
@@ -1306,16 +1365,12 @@ namespace
             CheckTrue((startErr == Status::Success) && (listen._errCode == Status::CoTaskTimeout)
                 , "add listen returns configured timeout");
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(150));
-            lateServer->Shutdown();
-            for(Int32 idx = 0; idx < 200 && !lateServer->IsReadyExit(); ++idx)
-                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
-            const bool ready = lateServer->IsReadyExit();
-            lateServer->Release();
+            co_await ShutdownAndReleaseHttpServer(lateServer);
             SOCKET lateSock = ConnectTestTcp(18090);
             const bool listenerRemoved = lateSock == INVALID_SOCKET;
             if(lateSock != INVALID_SOCKET)
                 CloseTestTcp(lateSock);
-            CheckTrue(ready && listenerRemoved, "late successful listen is closed after caller timeout");
+            CheckTrue(listenerRemoved, "late successful listen is closed after caller timeout");
         }
         {
             // handler 超时 → 504
@@ -1619,6 +1674,41 @@ namespace
                 co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
             CheckTrue((overloaded._errCode == Status::Http_Overload) && done->load(std::memory_order_acquire)
                 , "client max in-flight requests fails fast");
+        }
+        {
+            auto capped = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            capped->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+            capped->SetMaxActiveConnectionsPerOrigin(1);
+            capped->Init();
+            auto done = std::make_shared<std::atomic<Int32>>(0);
+            auto succeeded = std::make_shared<std::atomic<Int32>>(0);
+            auto *raw = capped.AsSelf();
+            auto request = [raw, done, succeeded](KERNEL_NS::LibString path, KERNEL_NS::LibString expected) -> KERNEL_NS::CoTask<void>
+            {
+                auto res = co_await raw->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet(path));
+                if((res._errCode == Status::Success) && (res.GetBody() == expected))
+                    succeeded->fetch_add(1, std::memory_order_acq_rel);
+                done->fetch_add(1, std::memory_order_acq_rel);
+                co_return;
+            };
+            KERNEL_NS::RunRightNow([request]() -> KERNEL_NS::CoTask<void>
+            {
+                co_await request("/slow", "slow");
+            });
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+            KERNEL_NS::RunRightNow([request]() -> KERNEL_NS::CoTask<void>
+            {
+                co_await request("/hello", "hello");
+            });
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+            const bool queued = (capped->GetActiveOriginConnectionCountForTest() == 1)
+                && (capped->GetQueuedOriginRequestCountForTest() == 1);
+            for(Int32 idx = 0; idx < 300 && (done->load(std::memory_order_acquire) != 2); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+            CheckTrue(queued && (done->load(std::memory_order_acquire) == 2)
+                && (succeeded->load(std::memory_order_acquire) == 2)
+                && (capped->GetReusedSessionCountForTest() > 0)
+                , "origin active connection limit queues and reuses session");
         }
         co_return;
     }
@@ -2722,10 +2812,7 @@ namespace
 
             CheckTrue(expiredRejected, "expired certificate rejected");
 
-            expiredServer->Shutdown();
-            for(Int32 idx = 0; idx < 200 && !expiredServer->IsReadyExit(); ++idx)
-                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
-            expiredServer->Release();
+            co_await ShutdownAndReleaseHttpServer(expiredServer);
         }
         {
             // TLS 协商版本可观测(应为 TLS1.2 或 TLS1.3)
@@ -2955,7 +3042,7 @@ namespace
             CheckTrue(startErr == Status::Success, "server init and start");
             if(startErr != Status::Success)
             {
-                server->Release();
+                co_await ShutdownAndReleaseHttpServer(server);
                 co_return;
             }
         }
@@ -2968,10 +3055,7 @@ namespace
         CheckTrue(listen3._errCode == Status::Success, "server listen https port");
         if((listen1._errCode != Status::Success) || (listen2._errCode != Status::Success) || (listen3._errCode != Status::Success))
         {
-            server->Shutdown();
-            for(Int32 idx = 0; idx < 200 && !server->IsReadyExit(); ++idx)
-                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
-            server->Release();
+            co_await ShutdownAndReleaseHttpServer(server);
             co_return;
         }
 
@@ -3247,13 +3331,27 @@ namespace
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
         pipelineThread.join();
         CheckTrue(pipelineOk, "server keep-alive and pipelined response order");
+        bool expectOrderOk = false;
+        std::atomic_bool rawCloseDone{false};
+        std::thread rawCloseThread([&]()
+        {
+            expectOrderOk = TestExpectContinueOrdering();
+            rawCloseDone.store(true, std::memory_order_release);
+        });
+        while(!rawCloseDone.load(std::memory_order_acquire))
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
+        rawCloseThread.join();
+        CheckTrue(expectOrderOk, "100 continue follows prior final response");
 
         {
             auto bad = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:65534");
-            bad->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+            bad->SetTimeout(KERNEL_NS::TimeSlice::FromMilliSeconds(300));
             bad->Init();
+            const Int64 beginMs = KERNEL_NS::LibTime::NowMilliTimestamp();
             auto res = co_await bad->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
-            CheckTrue(res._errCode != Status::Success, "client connection failure result");
+            const Int64 elapsedMs = KERNEL_NS::LibTime::NowMilliTimestamp() - beginMs;
+            CheckTrue((res._errCode != Status::Success) && (elapsedMs < 1200)
+                , "client connection failure stays within total deadline");
         }
         {
             auto res = co_await client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/hello"));
@@ -3475,17 +3573,12 @@ namespace
         CheckTrue(pendingResponseReady, "large response started before service shutdown");
         co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
         const Int32 forceBefore = KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest();
-        server->Shutdown();
-        // 外部必须等 IsReadyExit 为真后才能 Release, 否则会话仍在 I/O 线程使用 server/bridge/tls 上下文
-        for(Int32 idx = 0; idx < 400 && !server->IsReadyExit(); ++idx)
-            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
-        CheckTrue(server->IsReadyExit(), "server ready exit after all sessions closed");
 #if CRYSTAL_TARGET_PLATFORM_NON_WINDOWS
         CheckTrue(KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest() > forceBefore, "expired pending epoll session enters forced close path");
 #else
         (void)forceBefore;
 #endif
-        server->Release();
+        co_await ShutdownAndReleaseHttpServer(server, "server ready exit after all sessions closed");
         if(largeSock != INVALID_SOCKET)
         {
 #if CRYSTAL_TARGET_PLATFORM_WINDOWS

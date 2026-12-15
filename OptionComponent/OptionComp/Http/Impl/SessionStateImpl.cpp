@@ -31,19 +31,22 @@
 
 #include "OptionComp/Http/HttpDefs.h"
 #include <OptionComp/Http/Impl/HttpParser.h>
+#include <OptionComp/Http/Impl/HttpInboundBudget.h>
+#include <OptionComp/Http/HttpRequest.h>
 #include <kernel/comp/Timer/LibTimer.h>
 #include <openssl/err.h>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 
 KERNEL_BEGIN
 
-SessionStateImpl::SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes)
+SessionStateImpl::SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes, HttpInboundSessionBudget *inboundBudget)
 :_useTls(useTls)
 ,_mode(mode)
 ,_sessionId(sessionId)
 ,_pollerId(pollerId)
 ,_tlsContext(tlsContext)
 ,_parser(HttpParser::Create(mode, HttpDefaultLimit::MAX_HEADER_BYTES, maxBodyBytes))
+,_inboundBudget(inboundBudget)
 ,_ssl(NULL)
 ,_rbio(NULL)
 ,_wbio(NULL)
@@ -89,6 +92,13 @@ SessionStateImpl::SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UI
 
 SessionStateImpl::~SessionStateImpl()
 {
+    ReleasePendingInbound();
+    if(_inboundBudget)
+    {
+        _inboundBudget->Release();
+        _inboundBudget = NULL;
+    }
+
     if(_readTimer)
     {
         LibTimer::DeleteThreadLocal_LibTimer(_readTimer);
@@ -104,9 +114,49 @@ SessionStateImpl::~SessionStateImpl()
     CRYSTAL_RELEASE_SAFE(_parser);
 }
 
-SessionStateImpl* SessionStateImpl::Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes)
+SessionStateImpl* SessionStateImpl::Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes, HttpInboundSessionBudget *inboundBudget)
 {
-  return SessionStateImpl::NewThreadLocal_SessionStateImpl(mode, useTls, sessionId, pollerId, tlsContext, maxBodyBytes);
+  return SessionStateImpl::NewThreadLocal_SessionStateImpl(mode, useTls, sessionId, pollerId, tlsContext, maxBodyBytes, inboundBudget);
+}
+
+bool SessionStateImpl::ReserveInbound(UInt64 bytes)
+{
+    if(!_inboundBudget)
+        return true;
+    if(!_inboundBudget->TryReserve(bytes))
+        return false;
+    _pendingInboundBytes += bytes;
+    return true;
+}
+
+void SessionStateImpl::RollbackInbound(UInt64 bytes)
+{
+    if(!_inboundBudget || (bytes == 0))
+        return;
+    const UInt64 rollback = std::min(bytes, _pendingInboundBytes);
+    _inboundBudget->ReleaseBytes(rollback);
+    _pendingInboundBytes -= rollback;
+}
+
+void SessionStateImpl::ReleasePendingInbound()
+{
+    if(_inboundBudget && _pendingInboundBytes)
+        _inboundBudget->ReleaseBytes(_pendingInboundBytes);
+    _pendingInboundBytes = 0;
+}
+
+void SessionStateImpl::AdoptCompletedMessageBudget(HttpMessage *message)
+{
+    if(!_inboundBudget || !message)
+        return;
+
+    auto *request = dynamic_cast<HttpRequest *>(message);
+    const UInt64 wireBytes = std::min(_pendingInboundBytes, _parser->GetLastCompletedWireBytes());
+    if(request && wireBytes)
+        request->SetInboundBudget(_inboundBudget, wireBytes);
+    else if(wireBytes)
+        _inboundBudget->ReleaseBytes(wireBytes);
+    _pendingInboundBytes -= wireBytes;
 }
 
 void SessionStateImpl::Release()

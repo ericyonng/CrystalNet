@@ -32,24 +32,33 @@
 #pragma once
 
 #include <kernel/comp/memory/ObjPoolMacro.h>
+#include <kernel/comp/LibString.h>
 #include <openssl/ssl.h>
+#include <deque>
 
 KERNEL_BEGIN
 
 class HttpTlsContext;
 class HttpParser;
 class LibTimer;
+class HttpInboundSessionBudget;
+class HttpMessage;
+class LibSession;
 
 struct SessionStateImpl
 {
     POOL_CREATE_OBJ_DEFAULT(SessionStateImpl);
      
-    SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+    SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes, HttpInboundSessionBudget *inboundBudget);
     ~SessionStateImpl();
 
-    static SessionStateImpl *Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+    static SessionStateImpl *Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes, HttpInboundSessionBudget *inboundBudget);
     void Release();
-     
+
+    bool ReserveInbound(UInt64 bytes);
+    void RollbackInbound(UInt64 bytes);
+    void ReleasePendingInbound();
+    void AdoptCompletedMessageBudget(HttpMessage *message);
     bool IsValid() const;
     
     const bool _useTls;
@@ -58,9 +67,23 @@ struct SessionStateImpl
     const UInt64 _pollerId;
     HttpTlsContext *_tlsContext;
     HttpParser *_parser;
+    HttpInboundSessionBudget *_inboundBudget = NULL;
+    UInt64 _pendingInboundBytes = 0;
     SSL *_ssl;
     BIO *_rbio;
     BIO *_wbio;
+    // SSL_write WANT_READ 时保留固定重试片段; 后续明文进入独立片段, 不改变重试长度
+    std::deque<LibString> _pendingTlsPlain;
+    UInt64 _tlsPlainOffset = 0;
+    UInt64 _tlsRetryBytes = 0;
+    bool _tlsWriteNeedRead = false;
+    bool _tlsShutdownCalled = false;
+    bool _tlsCloseNotifyPending = false;
+    bool _tlsCloseAfterFlushPending = false;
+    bool _closeNotifySent = false;
+    LibSession *_session = NULL;
+    bool _closeAfterFlushQueued = false;
+    bool _errorResponseQueued = false;
     // 读超时: 请求收全前计时, 收全或会话结束时停止
     LibTimer *_readTimer;
     // 读超时续期节流: 上次续期时间与对应档位

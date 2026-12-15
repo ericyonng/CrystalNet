@@ -39,17 +39,18 @@ struct SessionStateImpl;
 class HttpTlsContext;
 class LibSession;
 class TcpPollerMgr;
+class HttpInboundSessionBudget;
 
 class HttpSessionStateComp : public CompObject
 {
     POOL_CREATE_OBJ_DEFAULT_P1(CompObject, HttpSessionStateComp);
     
 public:
-    HttpSessionStateComp(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+    HttpSessionStateComp(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes, HttpInboundSessionBudget *inboundBudget);
     ~HttpSessionStateComp() override;
     
     void Release() override;
-    static  HttpSessionStateComp *Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes);
+    static  HttpSessionStateComp *Create(Int32 mode, bool useTls, UInt64 sessionId, UInt64 pollerId, HttpTlsContext *tlsContext, UInt64 maxBodyBytes, HttpInboundSessionBudget *inboundBudget);
 
     SessionStateImpl *GetStateImpl();
     const SessionStateImpl *GetStateImpl() const;

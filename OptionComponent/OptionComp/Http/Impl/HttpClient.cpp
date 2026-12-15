@@ -162,6 +162,33 @@ void HttpClient::SetMaxInFlightRequests(Int32 maxInFlightRequests)
         _maxInFlightRequests = maxInFlightRequests;
 }
 
+void HttpClient::SetMaxActiveConnectionsPerOrigin(Int32 maxActiveConnections)
+{
+    if(!_originStates.empty() || !_active.empty())
+    {
+        CLOG_WARN("active origin connection limit only changes before requests start");
+        return;
+    }
+    if(maxActiveConnections >= 0)
+        _maxActiveConnectionsPerOrigin = maxActiveConnections;
+}
+
+Int32 HttpClient::GetActiveOriginConnectionCountForTest() const
+{
+    Int32 count = 0;
+    for(const auto &iter : _originStates)
+        count += iter.second._activeConnections;
+    return count;
+}
+
+Int32 HttpClient::GetQueuedOriginRequestCountForTest() const
+{
+    Int32 count = 0;
+    for(const auto &iter : _originStates)
+        count += static_cast<Int32>(iter.second._waiters.size());
+    return count;
+}
+
 void HttpClient::SetIpPreference(Int32 preference)
 {
     if((preference < AddrIpConfig::Ipv6First) || (preference > AddrIpConfig::Ipv6Only))
@@ -178,10 +205,43 @@ void HttpClient::SetIpv4Only(bool enable)
     _ipPreference = enable ? static_cast<Int32>(AddrIpConfig::Ipv4Only) : static_cast<Int32>(AddrIpConfig::Ipv4First);
 }
 
-void HttpClient::SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile)
+Int32 HttpClient::SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile)
 {
+    if(!IsOwnerThread())
+    {
+        CLOG_ERROR("SetTlsVerifyPeer must run on owner poller");
+        return Status::PollerFail;
+    }
+    if((_verifyPeer == verifyPeer) && (_caFile == caFile))
+        return Status::Success;
+
+    if(_tlsContext && (!_active.empty() || (_sessionBridge && ((_sessionBridge->GetLiveSessionCount() != 0)
+        || (_sessionBridge->GetInFlightDriverCount() != 0) || (_sessionBridge->GetPendingIoTaskCount() != 0)))))
+    {
+        CLOG_ERROR("cannot update tls verify config with active requests or sessions");
+        return Status::Error;
+    }
+
+    if(_tlsContext)
+    {
+        auto *newContext = HttpTlsContext::NewThreadLocal_HttpTlsContext();
+        if(!newContext)
+            return Status::Error;
+        const Int32 err = newContext->InitClient(verifyPeer, caFile);
+        if(err != Status::Success)
+        {
+            HttpTlsContext::DeleteThreadLocal_HttpTlsContext(newContext);
+            return err;
+        }
+        if(_sessionBridge)
+            _sessionBridge->SetTlsContext(newContext);
+        HttpTlsContext::DeleteThreadLocal_HttpTlsContext(_tlsContext);
+        _tlsContext = newContext;
+    }
+
     _verifyPeer = verifyPeer;
     _caFile = caFile;
+    return Status::Success;
 }
 
 void HttpClient::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
@@ -205,8 +265,10 @@ void HttpClient::SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxW
     _closeMaxWaitMs = std::max<Int64>(_closeCheckIntervalMs, maxWaitMs);
 }
 
-CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req)
+CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
 {
+    // 调用方必须 co_await; 协程启动时立即接管裸指针, 所有提前返回由 SmartPtr 负责释放
+    SmartPtr<HttpRequest, AutoDelMethods::Release> req(rawReq);
     HttpResult res;
     if(!req)
     {
@@ -768,6 +830,80 @@ void HttpClient::_CloseAllIdleSessions()
     _idleSessionKeys.clear();
 }
 
+bool HttpClient::_TryAcquireOriginSlot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending)
+{
+    if(_maxActiveConnectionsPerOrigin <= 0)
+        return true;
+
+    auto &state = _originStates[pending->_poolKey];
+    if(state._activeConnections < _maxActiveConnectionsPerOrigin)
+    {
+        ++state._activeConnections;
+        pending->_originSlotHeld = true;
+        return true;
+    }
+
+    if(!pending->_originWaitLocker)
+        pending->_originWaitLocker = CoLocker::NewThreadLocal_CoLocker();
+    if(!pending->_originWaitLocker)
+        return false;
+
+    pending->_originQueued = true;
+    state._waiters.push_back(pending);
+    return false;
+}
+
+void HttpClient::_RemoveOriginWaiter(HttpPendingRequest *pending)
+{
+    auto iter = _originStates.find(pending->_poolKey);
+    if(iter == _originStates.end())
+        return;
+
+    auto &waiters = iter->second._waiters;
+    for(auto waiter = waiters.begin(); waiter != waiters.end(); ++waiter)
+    {
+        if(waiter->AsSelf() == pending)
+        {
+            waiters.erase(waiter);
+            break;
+        }
+    }
+    if((iter->second._activeConnections == 0) && waiters.empty())
+        _originStates.erase(iter);
+}
+
+void HttpClient::_ReleaseOriginSlot(const LibString &originKey)
+{
+    auto iter = _originStates.find(originKey);
+    if(iter == _originStates.end())
+        return;
+
+    auto &state = iter->second;
+    if(state._activeConnections > 0)
+        --state._activeConnections;
+
+    if(!_closing)
+    {
+        while(!state._waiters.empty())
+        {
+            auto waiter = state._waiters.front();
+            state._waiters.pop_front();
+            if(waiter->IsCompleted() || waiter->_originSlotHeld)
+                continue;
+
+            waiter->_originQueued = false;
+            waiter->_originSlotHeld = true;
+            ++state._activeConnections;
+            if(waiter->_originWaitLocker)
+                waiter->_originWaitLocker->Sinal();
+            break;
+        }
+    }
+
+    if((state._activeConnections == 0) && state._waiters.empty())
+        _originStates.erase(iter);
+}
+
 void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, HttpResponse *response)
 {
     if(!pending->Complete(errCode, response))
@@ -775,6 +911,15 @@ void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::R
         return;
     }
     
+    const bool wasQueued = pending->_originQueued;
+    const bool heldSlot = pending->_originSlotHeld;
+    pending->_originSlotHeld = false;
+    if(wasQueued)
+    {
+        _RemoveOriginWaiter(pending.AsSelf());
+        pending->_originQueued = false;
+    }
+
     if(pending->_handshakeLocker)
         pending->_handshakeLocker->Broadcast();
     if(pending->_sessionId)
@@ -792,6 +937,10 @@ void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::R
             _sessionBridge->CloseSession(pending->_sessionId);
     }
     _active.erase(pending);
+    if(wasQueued && pending->_originWaitLocker)
+        pending->_originWaitLocker->Sinal();
+    if(heldSlot)
+        _ReleaseOriginSlot(pending->_poolKey);
 }
 
 void HttpClient::Shutdown()
@@ -848,7 +997,7 @@ Int32 HttpClient::Init()
 
     if(_baseUrlErr != Status::Success)
     {
-        CLOG_ERROR("url is bad err:%d, baseUrl:%s", _baseUrlErr);
+        CLOG_ERROR("url is bad err:%d, baseUrl:%s", _baseUrlErr, _baseUrl.ToString().c_str());
         return _baseUrlErr;
     }
 
@@ -1136,6 +1285,24 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
     const Int64 closeCheckIntervalMs = _closeCheckIntervalMs;
     const Int64 closeMaxWaitMs = _closeMaxWaitMs;
 
+    if(!pending->IsCompleted() && !_TryAcquireOriginSlot(pending))
+    {
+        if(!pending->_originWaitLocker)
+        {
+            _CompleteRequest(pending, Status::Error);
+            co_return;
+        }
+
+        const Int32 waitErr = co_await pending->_originWaitLocker->Wait();
+        if(pending->IsCompleted())
+            co_return;
+        if((waitErr != Status::Success) || !pending->_originSlotHeld)
+        {
+            _CompleteRequest(pending, waitErr == Status::Success ? Status::Error : waitErr);
+            co_return;
+        }
+    }
+
     do
     {
         if(pending->IsCompleted())
@@ -1170,7 +1337,7 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
         targetAddr._ipPreference = static_cast<AddrIpConfig::IpPreference>(_ipPreference);
         auto connectResult = co_await bridge->AsyncConnect(targetAddr, pending->_url._port
             , pending->_url._isTls ? HttpProtocolStackType::HTTPS : HttpProtocolStackType::HTTP
-            , AddrIpConfig(), 0, PacketOptions(), 1, timeoutMs, NULL);
+            , AddrIpConfig(), 0, PacketOptions(), 0, timeoutMs, NULL);
 
         // 请求完成
         if(pending->IsCompleted())

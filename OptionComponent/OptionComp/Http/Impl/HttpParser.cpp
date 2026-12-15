@@ -140,6 +140,8 @@ Int32 HttpParser::Append(const Byte8 *data, UInt64 len)
 
 void HttpParser::_Consume(UInt64 len)
 {
+    const UInt64 consumed = std::min<UInt64>(len, _Remaining());
+    _messageWireBytes += consumed;
     _readPos = std::min<UInt64>(_buffer.size(), _readPos + len);
     if((_readPos >= 64 * 1024) || ((_readPos > 0) && ((_readPos * 2) >= _buffer.size())))
     {
@@ -252,10 +254,15 @@ void HttpParser::SetHeadResponse(bool isHead)
     _headResponse = isHead;
 }
 
-bool HttpParser::ConsumeExpect100Continue()
+bool HttpParser::ConsumeExpect100Continue(UInt64 *sequence)
 {
     if(!_expect100Continue)
         return false;
+    if(sequence)
+    {
+        if(auto *request = dynamic_cast<HttpRequest *>(_current))
+            *sequence = request->GetRequestSequence();
+    }
     _expect100Continue = false;
     return true;
 }
@@ -459,6 +466,7 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
             return _Fail(Status::Http_BadMessage);
 
         auto *request = HttpRequest::NewThreadLocal_HttpRequest(method);
+        request->SetRequestSequence(_nextRequestSequence++);
         request->SetVersion(ToHttpString(version));
         request->SetPath(normalizedPath);
         if(queryPos != std::string_view::npos)
@@ -715,6 +723,8 @@ Int32 HttpParser::_Complete(HttpMessage *&message)
     _chunkRemaining = 0;
     _trailerBytes = 0;
     _expect100Continue = false;
+    _lastCompletedWireBytes = _messageWireBytes;
+    _messageWireBytes = 0;
     return Status::Success;
 }
 
@@ -733,6 +743,8 @@ void HttpParser::_ResetMessage()
     _buffer.clear();
     _readPos = 0;
     _stage = Start;
+    _messageWireBytes = 0;
+    _lastCompletedWireBytes = 0;
 }
 
 KERNEL_END
