@@ -56,6 +56,7 @@ namespace EventParams
         TARGET_ADDR_IP_CONFIG,  // 目标ip配置   
         TARGET_ADDR_FAILURE_IP_SET, // 连接失败后的ip集合
         TARGET_PACKET_OPTIONS,      // 包设置
+        SESSION_BRIDGE,     // 会话所属的 ISessionBridge 对象指针
 
         CommonEventParamsMax,
     };

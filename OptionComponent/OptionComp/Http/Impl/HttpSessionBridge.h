@@ -92,6 +92,8 @@ public:
     void AddDriver() { ++_inFlightDrivers; }
     void RemoveDriver() { if(_inFlightDrivers > 0) --_inFlightDrivers; }
     Int32 GetInFlightDriverCount() const { return _inFlightDrivers; }
+    Int32 GetPendingCloseTaskCount() const;
+    Int32 GetPendingIoTaskCount() const;
     bool SendHttpMsg(UInt64 sessionId, HttpMessage *message);
     bool StartTlsClient(UInt64 sessionId, const LibString &host);
     void CloseSession(UInt64 sessionId, Int64 delayMs = 0);
@@ -138,6 +140,8 @@ private:
     std::unordered_set<UInt64> _closingSessions;
     // 在跑的请求驱动协程数量(owner 线程独占)
     Int32 _inFlightDrivers = 0;
+    // 尚未执行完的优雅关闭 action/timer(owner 与 I/O poller 共同读写)
+    std::atomic<Int32> _pendingCloseTasks{0};
     // 读超时(毫秒), 0 表示对应阶段不限制
     Int64 _readHeaderTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS);
     Int64 _readBodyTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS);

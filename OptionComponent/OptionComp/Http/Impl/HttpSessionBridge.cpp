@@ -39,6 +39,7 @@
 #include <kernel/comp/Utils/RttiUtil.h>
 #include <kernel/comp/Utils/ContainerUtil.h>
 #include <kernel/comp/Timer/LibTimer.h>
+#include <kernel/comp/KernelFinally.h>
 #include <OptionComp/Http/Impl/HttpSessionStateComp.h>
 #include <OptionComp/Http/HttpRawCoder.h>
 #include <OptionComp/Http/HttpResponse.h>
@@ -111,13 +112,21 @@ Int32 HttpSessionBridge::_OnInit()
         return err;
 
     _protocolStack = new HttpProtocolStack(_mode);
+    if(!_protocolStack)
+        return Status::Error;
+
     _protocolStack->SetTlsContext(_tlsContext);
     _protocolStack->SetMaxBodyBytes(_maxBodyBytes);
     _protocolStack->SetJsonPreParse(_jsonPreParse, _jsonPreParseMaxBytes);
     _protocolStack->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
     _protocolStack->SetPollerMgr(_pollerMgr);
 
-    _protocolStack->Init();
+    const Int32 stackErr = _protocolStack->Init();
+    if(stackErr != Status::Success)
+    {
+        CloseProtocolStack();
+        return stackErr;
+    }
     auto rawSend = [this](UInt64 pollerId, UInt64 sessionId, LibPacket *packet)
     {
         if(_tcpPollerMgr)
@@ -292,6 +301,16 @@ UInt64 HttpSessionBridge::GetLiveSessionCount() const
     return static_cast<UInt64>(_sessions.size());
 }
 
+Int32 HttpSessionBridge::GetPendingCloseTaskCount() const
+{
+    return _pendingCloseTasks.load(std::memory_order_acquire);
+}
+
+Int32 HttpSessionBridge::GetPendingIoTaskCount() const
+{
+    return _protocolStack ? _protocolStack->GetPendingIoTaskCount() : 0;
+}
+
 
 bool HttpSessionBridge::SendHttpMsg(UInt64 sessionId, HttpMessage *message)
 {
@@ -319,24 +338,49 @@ bool HttpSessionBridge::SendHttpMsg(UInt64 sessionId, HttpMessage *message)
     // 流式响应: 先发 head(chunked, 无 body), 再逐块发送, 最后发结束块
     auto *response = dynamic_cast<HttpResponse *>(message);
     auto *bodyStream = response ? response->GetBodyStream() : NULL;
+    if(response && bodyStream && (response->GetVersion() != "HTTP/1.1"))
+    {
+        CLOG_ERROR("http/1.0 does not support chunked body stream, session:%llu", sessionId);
+        response->SetBodyStream(NULL);
+        message->Release();
+        CloseSession(sessionId);
+        return false;
+    }
+    if(response && bodyStream)
+    {
+        const Int32 status = response->GetStatusCode();
+        const bool statusAllowsBody = !(((status >= 100) && (status < 200))
+            || (status == HttpStatusCode::NoContent) || (status == HttpStatusCode::NotModified));
+        if(!statusAllowsBody || response->IsSuppressBody())
+        {
+            // HEAD 保留与 GET 一致的 chunked 元数据, 但不产出任何 chunk
+            if(statusAllowsBody && response->IsSuppressBody())
+                response->SetChunked(true);
+            response->SetBodyStream(NULL);
+            bodyStream = NULL;
+        }
+    }
+
     if(bodyStream)
     {
         response->SetChunked(true);
-        LibString head = response->Serialize();
-        static const LibString endChunk("0\r\n\r\n");
-        const auto tailPos = head.rfind(endChunk);
-        if(tailPos != LibString::npos)
-            head = head.substr(0, tailPos);
-
+        LibString head = response->SerializeHead();
         _SendRawPacket(sessionInfo->_pollerId, sessionId, head.c_str(), head.size());
 
+        bool streamOk = true;
         LibString chunk;
         Int32 chunkCount = 0;
         for(;;)
         {
             chunk.clear();
             const Int32 sizeOrErr = bodyStream->Invoke(chunk);
-            if((sizeOrErr != Status::Success) || chunk.empty())
+            if(sizeOrErr != Status::Success)
+            {
+                CLOG_ERROR("http response body stream failed err:%d, session:%llu", sizeOrErr, sessionId);
+                streamOk = false;
+                break;
+            }
+            if(chunk.empty())
                 break;
 
             LibString framed;
@@ -344,18 +388,25 @@ bool HttpSessionBridge::SendHttpMsg(UInt64 sessionId, HttpMessage *message)
             framed.AppendData(chunk).AppendData("\r\n");
             _SendRawPacket(sessionInfo->_pollerId, sessionId, framed.c_str(), framed.size());
 
-            if(++chunkCount > 1000000)
+            if(++chunkCount >= 1000000)
             {
                 CLOG_ERROR("http response body stream too many chunks, session:%llu", sessionId);
+                streamOk = false;
                 break;
             }
         }
 
-        static const Byte8 endChunkBytes[] = "0\r\n\r\n";
-        _SendRawPacket(sessionInfo->_pollerId, sessionId, endChunkBytes, sizeof(endChunkBytes) - 1);
-
         response->SetBodyStream(NULL);
         message->Release();
+        if(!streamOk)
+        {
+            // 没有合法终止块时只能断连, 不能让客户端把截断内容当成完整响应
+            CloseSession(sessionId);
+            return false;
+        }
+
+        static const Byte8 endChunkBytes[] = "0\r\n\r\n";
+        _SendRawPacket(sessionInfo->_pollerId, sessionId, endChunkBytes, sizeof(endChunkBytes) - 1);
         return true;
     }
 
@@ -411,27 +462,34 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
     checkIntervalMs = std::max<Int64>(1, checkIntervalMs);
     maxWaitMs = std::max<Int64>(checkIntervalMs, maxWaitMs);
     auto *tcpPollerMgr = _tcpPollerMgr;
+    _pendingCloseTasks.fetch_add(1, std::memory_order_acq_rel);
     auto action = [this, tcpPollerMgr, sessionId, pollerId = sessionInfo->_pollerId, checkIntervalMs, maxWaitMs]() mutable
     {
+        bool deferredToTimer = false;
+        KERNEL_NS::FinalAction actionGuard([this, &deferredToTimer]()
+        {
+            if(!deferredToTimer)
+                _pendingCloseTasks.fetch_sub(1, std::memory_order_acq_rel);
+        });
+
         auto *tcpPoller = tcpPollerMgr->GetPoller(pollerId);
         auto *poller = tcpPoller ? tcpPoller->GetPoller() : NULL;
         auto *session = tcpPoller ? tcpPoller->GetSession(sessionId) : NULL;
         if(!poller || !session)
-        {
             return;
-        }
 
         auto *timer = LibTimer::NewThreadLocal_LibTimer(poller->GetTimerMgr());
+        if(!timer)
+            return;
         auto deadLineMs = LibTime::NowMilliTimestamp() + maxWaitMs;
-        timer->SetTimeOutHandler([this, tcpPollerMgr, pollerId, sessionId, checkIntervalMs, deadLineMs](LibTimer *timer)
+        timer->SetTimeOutHandler([this, tcpPollerMgr, poller, pollerId, sessionId, checkIntervalMs, deadLineMs](LibTimer *timer)
         {
             auto *tcpPoller = tcpPollerMgr->GetPoller(pollerId);
-            auto *poller = tcpPoller ? tcpPoller->GetPoller() : NULL;
             auto *session = tcpPoller ? tcpPoller->GetSession(sessionId) : NULL;
 
             do
             {
-                if(!poller || !session)
+                if(!session)
                     break;
 
                 const bool expired = LibTime::NowMilliTimestamp() >= deadLineMs;
@@ -450,16 +508,23 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
                     , sessionId, 0, true, expired);
             } while(false);
 
-            // 末尾销毁定时器: 之后不再使用捕获对象
-            LibTimer::DeleteThreadLocal_LibTimer(timer);
+            // 不能在超时 delegate 尚未返回时析构自身, 延后到下一次 poller 循环释放
+            timer->Cancel();
+            poller->Push([this, timer]()
+            {
+                LibTimer::DeleteThreadLocal_LibTimer(timer);
+                _pendingCloseTasks.fetch_sub(1, std::memory_order_acq_rel);
+            });
         });
-        
+
         timer->Schedule(checkIntervalMs);
+        deferredToTimer = true;
     };
     
     if(!_PostToIo(sessionInfo->_pollerId, KERNEL_CREATE_CLOSURE_DELEGATE(action, void)))
     {
         _closingSessions.erase(sessionId);
+        _pendingCloseTasks.fetch_sub(1, std::memory_order_acq_rel);
     }
 }
 
@@ -538,6 +603,9 @@ void HttpSessionBridge::SetStackCloseHandler(StackCloseHandler *handler)
 
 void HttpSessionBridge::_OnSessionCreatedEv(LibEvent *ev)
 {
+    if(ev->GetParam(EventParams::SESSION_BRIDGE).AsPtr<ISessionBridge>() != this)
+        return;
+
     auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     auto pollerId = ev->GetParam(EventParams::SESSION_POLLER_ID).AsUInt64();
     auto protocolType = ev->GetParam(EventParams::PROTOCOL_TYPE).AsInt32();
@@ -562,6 +630,9 @@ void HttpSessionBridge::_OnSessionCreatedEv(LibEvent *ev)
 
 void HttpSessionBridge::_OnSessionDestroyEv(LibEvent *ev)
 {
+    if(ev->GetParam(EventParams::SESSION_BRIDGE).AsPtr<ISessionBridge>() != this)
+        return;
+
     auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
 
     _closingSessions.erase(sessionId);

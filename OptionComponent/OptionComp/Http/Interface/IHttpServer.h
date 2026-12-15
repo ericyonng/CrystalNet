@@ -82,6 +82,8 @@ public:
     virtual  Int32 GetLiveCountForTest() const = 0;
     
     virtual void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs) = 0;
+    // 测试监听调用超时与底层结果晚到场景; delayMs=0 恢复正常即时处理
+    virtual void SetListenTimingForTest(Int64 waitTimeoutMs, Int64 resultDelayMs) = 0;
     
     template<typename LambdaType>
     void Route(Int32 method, const LibString &path, LambdaType &&lambda)

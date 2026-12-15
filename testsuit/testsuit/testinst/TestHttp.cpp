@@ -32,6 +32,7 @@
 #include <kernel/comp/LibTime.h>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 #include <OptionComp/Http/Impl/HttpParser.h>
+#include <OptionComp/Http/Impl/HttpProtocolStack.h>
 #include <kernel/comp/Coroutines/Runner.h>
 #include <kernel/comp/Coroutines/CoDelay.h>
 #include <kernel/comp/thread/LibEventLoopThread.h>
@@ -66,6 +67,8 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/select.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -190,6 +193,45 @@ namespace
         return found;
     }
 
+    static KERNEL_NS::CoTask<bool> RawExchangeAsync(UInt16 port, const KERNEL_NS::LibString &request
+        , KERNEL_NS::LibString &response, const char *needle)
+    {
+        SOCKET sock = ConnectTestTcp(port);
+        if(sock == INVALID_SOCKET)
+            co_return false;
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+        u_long nonBlock = 1;
+        ioctlsocket(sock, FIONBIO, &nonBlock);
+#else
+        fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK);
+#endif
+        UInt64 sent = 0;
+        while(sent < request.size())
+        {
+            const Int32 bytes = ::send(sock, request.data() + sent, static_cast<Int32>(request.size() - sent), 0);
+            if(bytes <= 0)
+                break;
+            sent += static_cast<UInt64>(bytes);
+        }
+
+        bool found = false;
+        for(Int32 idx = 0; idx < 100 && !found; ++idx)
+        {
+            char buffer[4096];
+            const Int32 bytes = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+            if(bytes > 0)
+            {
+                response.AppendData(buffer, bytes);
+                found = response.find(needle) != KERNEL_NS::LibString::npos;
+                if(found)
+                    break;
+            }
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+        }
+        CloseTestTcp(sock);
+        co_return found;
+    }
+
     // 裸 TLS 握手后发畸形请求, 验证服务端能回 400
     static bool TlsRawBadRequest(UInt16 port, KERNEL_NS::LibString &response)
     {
@@ -264,6 +306,99 @@ namespace
         KERNEL_NS::LibString encoded;
         KERNEL_NS::HttpGzip::Compress(plain, encoded);
         return encoded;
+    }
+
+    static bool RunRawTlsEofServer(UInt16 port, const char *certFile, const char *keyFile
+        , const KERNEL_NS::LibString &body, bool closeNotify, std::atomic_bool *listenReady)
+    {
+        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if(listener == INVALID_SOCKET)
+            return false;
+        const int reuse = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if((::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+            || (::listen(listener, 1) != 0))
+        {
+            CloseTestTcp(listener);
+            return false;
+        }
+        listenReady->store(true, std::memory_order_release);
+        SOCKET client = ::accept(listener, NULL, NULL);
+        if(client == INVALID_SOCKET)
+        {
+            CloseTestTcp(listener);
+            return false;
+        }
+
+        bool ok = false;
+        SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+        SSL *ssl = NULL;
+        if(ctx && (SSL_CTX_use_certificate_chain_file(ctx, certFile) == 1)
+            && (SSL_CTX_use_PrivateKey_file(ctx, keyFile, SSL_FILETYPE_PEM) == 1))
+        {
+            ssl = SSL_new(ctx);
+        }
+        if(ssl)
+        {
+            SSL_set_fd(ssl, static_cast<Int32>(client));
+            if(SSL_accept(ssl) == 1)
+            {
+                char buffer[2048];
+                (void)SSL_read(ssl, buffer, static_cast<Int32>(sizeof(buffer)));
+                if(SSL_write(ssl, body.data(), static_cast<Int32>(body.size())) == static_cast<Int32>(body.size()))
+                {
+                    if(closeNotify)
+                        (void)SSL_shutdown(ssl);
+                    ok = true;
+                }
+            }
+        }
+        if(ssl)
+            SSL_free(ssl);
+        if(ctx)
+            SSL_CTX_free(ctx);
+        CloseTestTcp(client);
+        CloseTestTcp(listener);
+        return ok;
+    }
+
+    static bool RunRawTcpEofGzipServer(UInt16 port, const KERNEL_NS::LibString &plain, std::atomic_bool *listenReady)
+    {
+        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if(listener == INVALID_SOCKET)
+            return false;
+        const int reuse = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if((::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+            || (::listen(listener, 1) != 0))
+        {
+            CloseTestTcp(listener);
+            return false;
+        }
+        listenReady->store(true, std::memory_order_release);
+        SOCKET client = ::accept(listener, NULL, NULL);
+        if(client == INVALID_SOCKET)
+        {
+            CloseTestTcp(listener);
+            return false;
+        }
+
+        char buffer[2048];
+        (void)::recv(client, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+        KERNEL_NS::LibString response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
+        response.AppendData(GzipEncodeForTest(plain));
+        const Int32 sent = ::send(client, response.data(), static_cast<Int32>(response.size()), 0);
+        CloseTestTcp(client);
+        CloseTestTcp(listener);
+        return sent == static_cast<Int32>(response.size());
     }
 }
 namespace
@@ -380,6 +515,7 @@ namespace
         }
         CheckTrue(err == Status::Success, "parser byte-by-byte chunked");
         CheckTrue(request && request->GetBody() == "test123", "parser chunked body and trailer");
+        CheckTrue(request && request->IsChunked(), "parser marks chunked message state");
         if(request)
             request->Release();
 
@@ -575,7 +711,7 @@ namespace
         // absolute-form 请求行只取 path/query 做路由
         KERNEL_NS::HttpParser absoluteForm(KERNEL_NS::HttpStackMode::Server);
         const KERNEL_NS::LibString absoluteReq =
-            "GET http://example.com:8080/a/b?x=1 HTTP/1.1\r\nHost:example.com\r\n\r\n";
+            "GET http://example.com:8080/a/b?x=1 HTTP/1.1\r\nHost:example.com:8080\r\n\r\n";
         absoluteForm.Append(absoluteReq.data(), absoluteReq.size());
         KERNEL_NS::HttpMessage *absoluteMessage = NULL;
         const Int32 absoluteErr = absoluteForm.ParseNext(absoluteMessage);
@@ -596,6 +732,321 @@ namespace
             pair._value = "a b&c";
             params.push_back(pair);
             CheckTrue(KERNEL_NS::HttpUriEncode::BuildCanonicalQuery(params) == "q=a%20b%26c", "canonical query encoding");
+        }
+
+        {
+            // origin-form 的 query 可以包含绝对 URL, 不应触发 absolute-form 截断
+            KERNEL_NS::HttpParser originParser(KERNEL_NS::HttpStackMode::Server);
+            const KERNEL_NS::LibString raw = "GET /pay/callback?return_url=https://a.com/pay HTTP/1.1\r\nHost:x\r\n\r\n";
+            originParser.Append(raw.data(), raw.size());
+            KERNEL_NS::HttpMessage *message = NULL;
+            const Int32 parseErr = originParser.ParseNext(message);
+            auto *request = dynamic_cast<KERNEL_NS::HttpRequest *>(message);
+            CheckTrue((parseErr == Status::Success) && request && (request->GetPath() == "/pay/callback")
+                && (request->GetQuery() == "return_url=https://a.com/pay"), "parser origin-form query containing scheme");
+            if(message)
+                message->Release();
+        }
+        {
+            // absolute-form 没有 path 时也必须保留 query
+            KERNEL_NS::HttpParser absoluteQueryParser(KERNEL_NS::HttpStackMode::Server);
+            const KERNEL_NS::LibString raw = "GET http://example.com?x=1 HTTP/1.1\r\nHost:example.com\r\n\r\n";
+            absoluteQueryParser.Append(raw.data(), raw.size());
+            KERNEL_NS::HttpMessage *message = NULL;
+            const Int32 parseErr = absoluteQueryParser.ParseNext(message);
+            auto *request = dynamic_cast<KERNEL_NS::HttpRequest *>(message);
+            CheckTrue((parseErr == Status::Success) && request && (request->GetPath() == "/")
+                && (request->GetQuery() == "x=1"), "parser absolute-form without path keeps query");
+            if(message)
+                message->Release();
+        }
+
+        // RFC 9112 严格分帧: 前后代理解释不一致的输入必须拒绝
+        const auto checkBadRequest = [](const KERNEL_NS::LibString &raw, const char *name)
+        {
+            KERNEL_NS::HttpParser parser(KERNEL_NS::HttpStackMode::Server);
+            parser.Append(raw.data(), raw.size());
+            KERNEL_NS::HttpMessage *message = NULL;
+            const Int32 parseErr = parser.ParseNext(message);
+            CheckTrue((parseErr == Status::Http_BadMessage) || (parseErr == Status::Http_UnsupportedBody), name);
+            if(message)
+                message->Release();
+        };
+        checkBadRequest("POST / HTTP/1.1\r\nHost:x\r\nContent-Length : 1\r\n\r\nA", "parser rejects whitespace before header colon");
+        checkBadRequest("POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: xchunked\r\n\r\n", "parser rejects chunked substring");
+        checkBadRequest("POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", "parser rejects chunked non-final coding");
+        checkBadRequest("GET / HTTP/1.1\r\nHost:x\r\nHost:y\r\n\r\n", "parser rejects duplicate host");
+        checkBadRequest("GET / HTTP/1.1\r\nHost:\r\n\r\n", "parser rejects empty host");
+        checkBadRequest("GET / HTTP/1.1\r\nHost:x\r\nX Bad: value\r\n\r\n", "parser rejects invalid header token");
+        checkBadRequest("GET / HTTP/1.1\r\nHost:x\r\nX-Test: a\nb\r\n\r\n", "parser rejects bare lf in header value");
+        checkBadRequest("GET /a b HTTP/1.1\r\nHost:x\r\n\r\n", "parser rejects space in request target");
+        checkBadRequest("GET http://example.com/a HTTP/1.1\r\nHost:evil.com\r\n\r\n", "parser rejects absolute authority host mismatch");
+        checkBadRequest("GET http:///a HTTP/1.1\r\nHost:x\r\n\r\n", "parser rejects empty absolute authority");
+        checkBadRequest("GET / HTTP/1.1\r\nHost: example.com:80:90\r\n\r\n", "parser rejects host with multiple ports");
+        checkBadRequest("GET / HTTP/1.1\r\nHost: example.com:\r\n\r\n", "parser rejects host with empty port");
+        checkBadRequest("GET / HTTP/1.1\r\nHost: example.com:99999\r\n\r\n", "parser rejects host with invalid port");
+        checkBadRequest("GET / HTTP/1.1\r\nHost: [::1\r\n\r\n", "parser rejects unclosed ipv6 host");
+        checkBadRequest("POST /echo HTTP/1.0\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "parser rejects http1.0 chunked transfer");
+        checkBadRequest("GET * HTTP/1.1\r\nHost:x\r\n\r\n", "parser rejects asterisk form for non-options");
+        {
+            KERNEL_NS::HttpParser statusParser(KERNEL_NS::HttpStackMode::Client);
+            const KERNEL_NS::LibString raw = "HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n";
+            statusParser.Append(raw.data(), raw.size());
+            KERNEL_NS::HttpMessage *message = NULL;
+            CheckTrue(statusParser.ParseNext(message) == Status::Http_BadMessage, "parser rejects non three digit status");
+            if(message)
+                message->Release();
+        }
+
+        {
+            // 多值 header 保留全部值, GetHeader 保持首个值兼容语义
+            KERNEL_NS::HttpParser cookieParser(KERNEL_NS::HttpStackMode::Client);
+            const KERNEL_NS::LibString raw = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n";
+            cookieParser.Append(raw.data(), raw.size());
+            KERNEL_NS::HttpMessage *message = NULL;
+            const Int32 parseErr = cookieParser.ParseNext(message);
+            auto *response = dynamic_cast<KERNEL_NS::HttpResponse *>(message);
+            const auto cookies = response ? response->GetHeaderAll("set-cookie") : std::vector<KERNEL_NS::LibString>();
+            CheckTrue((parseErr == Status::Success) && response && (cookies.size() == 2)
+                && (cookies[0] == "a=1") && (cookies[1] == "b=2"), "parser preserves repeated set-cookie headers");
+            if(message)
+                message->Release();
+        }
+        {
+            // HEAD/204/304 没有 body, 大 Content-Length 只是元数据, 不应触发 body 上限
+            KERNEL_NS::HttpParser headParser(KERNEL_NS::HttpStackMode::Client, 64 * 1024, 16);
+            headParser.SetHeadResponse(true);
+            const KERNEL_NS::LibString raw = "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n";
+            headParser.Append(raw.data(), raw.size());
+            KERNEL_NS::HttpMessage *message = NULL;
+            const Int32 parseErr = headParser.ParseNext(message);
+            CheckTrue((parseErr == Status::Success) && message, "parser head large content-length is metadata");
+            if(message)
+                message->Release();
+        }
+        {
+            // 响应移动必须同时保留 body/header 与已解析参数缓存
+            KERNEL_NS::HttpResponse original;
+            original.SetHeader("Content-Type", "application/x-www-form-urlencoded");
+            original.SetBody("a=1");
+            (void)original.GetParams();
+            KERNEL_NS::HttpResponse moved(std::move(original));
+            const auto *value = moved.GetParam("a");
+            CheckTrue((moved.GetBody() == "a=1") && value && (*value == "1"), "response move preserves body and params");
+
+            KERNEL_NS::HttpResult result;
+            result._response.TakeFrom(moved);
+            KERNEL_NS::HttpResult movedResult(std::move(result));
+            value = movedResult.GetParam("a");
+            CheckTrue((movedResult.GetBody() == "a=1") && value && (*value == "1"), "http result move preserves response");
+            KERNEL_NS::HttpResult copiedResult(movedResult);
+            value = copiedResult.GetParam("a");
+            CheckTrue((copiedResult.GetBody() == "a=1") && value && (*value == "1"), "http result remains copyable for lvalue tasks");
+        }
+        {
+            // body/query/header 修改后派生参数缓存必须失效
+            KERNEL_NS::HttpRequest request(KERNEL_NS::HttpMethodType::Post, "/");
+            request.SetHeader("Content-Type", "application/x-www-form-urlencoded");
+            request.SetBody("a=1");
+            const auto *firstValue = request.GetParam("a");
+            const KERNEL_NS::LibString first = firstValue ? *firstValue : "";
+            request.SetBody("a=2");
+            const auto *secondValue = request.GetParam("a");
+            const KERNEL_NS::LibString second = secondValue ? *secondValue : "";
+            request.SetQuery("q=1");
+            (void)request.GetParam("q");
+            request.SetQuery("q=2");
+            const auto *queryValue = request.GetParam("q");
+            const KERNEL_NS::LibString query = queryValue ? *queryValue : "";
+            CheckTrue((first == "1") && (second == "2") && (query == "2")
+                , "message mutations invalidate parsed params");
+
+            request.AddQueryParamRfc3986("space", "a b");
+            const auto *spaceValue = request.GetParam("space");
+            CheckTrue(spaceValue && (*spaceValue == "a b")
+                && (request.GetQuery().find("space=a%20b") != KERNEL_NS::LibString::npos)
+                , "append rfc3986 query invalidates params");
+        }
+        {
+            KERNEL_NS::HttpRequest request(KERNEL_NS::HttpMethodType::Get, "/search?x=1");
+            request.AddParam("a", "1");
+            const auto *pathQuery = request.GetParam("x");
+            CheckTrue(pathQuery && (*pathQuery == "1")
+                && (request.BuildRequestTarget() == "/search?x=1&a=1"), "inline path query merges without duplicate question mark");
+        }
+        {
+            KERNEL_NS::HttpRequest queryRequest(KERNEL_NS::HttpMethodType::Get, "/");
+            queryRequest.SetQuery("a=1&a=2");
+            KERNEL_NS::HttpRequest formRequest(KERNEL_NS::HttpMethodType::Post, "/");
+            formRequest.SetHeader("Content-Type", "application/x-www-form-urlencoded");
+            formRequest.SetBody("a=1&a=2");
+            const auto *queryValue = queryRequest.GetParam("a");
+            const auto *formValue = formRequest.GetParam("a");
+            CheckTrue(queryValue && (*queryValue == "1") && formValue && (*formValue == "2")
+                , "query first-value and form last-value semantics are stable");
+        }
+        {
+            KERNEL_NS::HttpRequest truncated(KERNEL_NS::HttpMethodType::Post, "/");
+            truncated.SetHeader("Content-Type", "multipart/form-data; boundary=B");
+            truncated.SetBody("--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\npartial");
+            std::vector<KERNEL_NS::HttpRequest::FormPart> parts;
+            CheckTrue(!truncated.ParseMultipart(parts), "multipart missing closing boundary fails");
+        }
+        {
+            KERNEL_NS::HttpResponse streamSource;
+            auto produce = [](KERNEL_NS::LibString &) -> Int32 { return Status::Success; };
+            streamSource.SetBodyStream(KERNEL_CREATE_CLOSURE_DELEGATE(produce, Int32, KERNEL_NS::LibString &));
+            KERNEL_NS::HttpResponse streamCopy(streamSource);
+            const bool copyDropsOwnership = streamSource.GetBodyStream() && !streamCopy.GetBodyStream();
+            KERNEL_NS::HttpResponse streamMoved(std::move(streamSource));
+            CheckTrue(copyDropsOwnership && streamMoved.GetBodyStream() && !streamSource.GetBodyStream()
+                , "body stream copy drops ownership and move transfers it");
+            streamMoved.SetBodyStream(NULL);
+        }
+        {
+            // request-target 的控制字符必须拒绝, 不能依赖调用方自觉编码
+            KERNEL_NS::HttpRequest injectedPath(KERNEL_NS::HttpMethodType::Get, "/ok\r\nX-Evil: 1");
+            KERNEL_NS::HttpRequest injectedQuery(KERNEL_NS::HttpMethodType::Get, "/ok");
+            injectedQuery.SetQuery("x=1\r\nX-Evil: 1");
+            CheckTrue(injectedPath.Serialize().empty() && injectedQuery.Serialize().empty(), "request target rejects crlf injection");
+        }
+        {
+            KERNEL_NS::HttpResponse connection;
+            connection.SetHeader("Connection", "disclose");
+            const bool disclosureKeepsAlive = connection.IsKeepAlive();
+            connection.SetHeader("Connection", "foo, close");
+            const bool explicitClose = !connection.IsKeepAlive();
+            connection.SetHeader("Connection", "keep-alive");
+            connection.AddHeader("Connection", "close");
+            CheckTrue(disclosureKeepsAlive && explicitClose && !connection.IsKeepAlive(), "connection header uses exact tokens");
+        }
+        {
+            KERNEL_NS::HttpResponse head;
+            head.SetSuppressBody(true);
+            head.SetChunked(true);
+            head.SetBody("abc");
+            const KERNEL_NS::LibString raw = head.SerializeHead();
+            CheckTrue((raw.find("Transfer-Encoding: chunked") != KERNEL_NS::LibString::npos)
+                && (raw.find("\r\nabc") == KERNEL_NS::LibString::npos), "head preserves chunked metadata without body");
+        }
+        {
+            KERNEL_NS::HttpResponse http10;
+            http10.SetVersion("HTTP/1.0");
+            http10.SetChunked(true);
+            http10.SetBody("abc");
+            const KERNEL_NS::LibString raw = http10.Serialize();
+            CheckTrue((raw.find("HTTP/1.0") == 0)
+                && (raw.find("Transfer-Encoding") == KERNEL_NS::LibString::npos)
+                && (raw.find("Content-Length: 3") != KERNEL_NS::LibString::npos), "http1.0 serialization forbids chunked transfer");
+        }
+        {
+            KERNEL_NS::HttpRequest multipart(KERNEL_NS::HttpMethodType::Post, "/");
+            multipart.AddFormFile("field\r\nX-Evil: 1", "a\"\r\nX-Evil: 1", "text/plain\r\nX-Evil: 1", "data");
+            const KERNEL_NS::LibString raw = multipart.Serialize();
+            CheckTrue((raw.find("\r\nX-Evil: 1") == KERNEL_NS::LibString::npos)
+                && (raw.find("\r\ndata\r\n") != KERNEL_NS::LibString::npos), "multipart metadata rejects header injection");
+        }
+        {
+            KERNEL_NS::HttpRequest original(KERNEL_NS::HttpMethodType::Post, "/");
+            original.AddFormFile("field", "a\"b\\c.txt", "text/plain; charset=\"utf-8\"", "data");
+            KERNEL_NS::HttpRequest parsed(KERNEL_NS::HttpMethodType::Post, "/");
+            parsed.SetHeader("Content-Type", *original.GetHeader("content-type"));
+            parsed.SetBody(original.BuildFormBody());
+            std::vector<KERNEL_NS::HttpRequest::FormPart> parts;
+            const bool ok = parsed.ParseMultipart(parts);
+            CheckTrue(ok && (parts.size() == 1) && (parts[0]._fileName == "a\"b\\c.txt")
+                && (parts[0]._contentType == "text/plain; charset=\"utf-8\""), "multipart quoted-pair round trip");
+        }
+        {
+            auto *parser = KERNEL_NS::HttpParser::Create(KERNEL_NS::HttpStackMode::Server);
+            const KERNEL_NS::LibString head = "POST /echo HTTP/1.0\r\nHost:x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n";
+            KERNEL_NS::HttpMessage *message = NULL;
+            const Int32 appendErr = parser->Append(head.data(), head.size());
+            const Int32 parseErr = parser->ParseNext(message);
+            CheckTrue((appendErr == Status::Success) && (parseErr == Status::Success) && !message
+                && !parser->ConsumeExpect100Continue(), "http1.0 expect does not trigger 100 continue");
+            const Int32 bodyErr = parser->Append("hello", 5);
+            const Int32 bodyParseErr = parser->ParseNext(message);
+            CheckTrue((bodyErr == Status::Success) && (bodyParseErr == Status::Success) && message
+                && (message->GetBody() == "hello"), "http1.0 expect request still completes normally");
+            if(message)
+                message->Release();
+            parser->Release();
+        }
+        checkBadRequest("GET http://example.com/a HTTP/1.0\r\n\r\n", "parser http1.0 absolute form requires authority host");
+        checkBadRequest("GET http://example.com/a HTTP/1.0\r\nHost:evil.com\r\n\r\n", "parser http1.0 absolute authority host mismatch");
+        {
+            auto *parser = KERNEL_NS::HttpParser::Create(KERNEL_NS::HttpStackMode::Server);
+            KERNEL_NS::LibString raw = "POST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n";
+            const std::string longChunkLine(KERNEL_NS::HttpDefaultLimit::MAX_CHUNKED_LINE_BYTES + 1, '0');
+            raw.AppendData(longChunkLine.data(), longChunkLine.size());
+            const Int32 appendErr = parser->Append(raw.data(), raw.size());
+            KERNEL_NS::HttpMessage *message = NULL;
+            const Int32 parseErr = parser->ParseNext(message);
+            CheckTrue((appendErr == Status::Success) && (parseErr == Status::Http_BadMessage) && !message
+                , "parser rejects overlong chunk size line");
+            if(message)
+                message->Release();
+            parser->Release();
+        }
+        {
+            KERNEL_NS::HttpRequest request(KERNEL_NS::HttpMethodType::Post, "/");
+            request.SetHeader("Content-Type", "multipart/form-data; boundary=B");
+            request.SetBody("--B\r\nContent-Disposition: form-data; name=\"first\"\r\n\r\nvalue\r\n"
+                "--B\r\nContent-Disposition: form-data; name=\"truncated\"\r\n\r\npartial");
+            std::vector<KERNEL_NS::HttpRequest::FormPart> parts;
+            CheckTrue(!request.ParseMultipart(parts) && parts.empty()
+                , "multipart failure leaves no partial fields");
+        }
+        {
+            KERNEL_NS::HttpProtocolStack stack(KERNEL_NS::HttpStackMode::Client);
+            KERNEL_NS::HttpResponse response;
+            response.AddHeader("Content-Encoding", "gzip");
+            response.AddHeader("Content-Encoding", "identity");
+            response.SetBody("not-gzip");
+            CheckTrue(stack.PostProcessMessage(&response) == Status::Http_UnsupportedBody
+                , "multiple content encodings are explicitly rejected");
+        }
+        {
+            KERNEL_NS::HttpResponse response;
+            response.SetVersion("HTTP/1.0");
+            response.SetChunked(true);
+            response.SetBody("abc");
+            KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> stream;
+            stream.Init(128);
+            const bool encoded = response.Encode(stream);
+            const KERNEL_NS::LibString raw(stream.GetReadBegin(), stream.GetReadableSize());
+            CheckTrue(encoded && (raw.find("HTTP/1.0") == 0)
+                && (raw.find("Transfer-Encoding") == KERNEL_NS::LibString::npos)
+                && (raw.find("Content-Length: 3") != KERNEL_NS::LibString::npos)
+                && (raw.find("0\r\n") == KERNEL_NS::LibString::npos), "http1.0 encode uses content length framing");
+        }
+        {
+            KERNEL_NS::LibString gzip;
+            CheckTrue(KERNEL_NS::HttpGzip::Compress("header-check", gzip), "gzip header fixture compressed");
+            KERNEL_NS::LibString badMagic = gzip;
+            badMagic[0] = 0;
+            KERNEL_NS::LibString reserved = gzip;
+            reserved[3] = 0x20;
+            KERNEL_NS::LibString inflated;
+            CheckTrue((KERNEL_NS::HttpGzip::Decompress(badMagic, inflated, 1024) == KERNEL_NS::HttpGzip::Bad)
+                && (KERNEL_NS::HttpGzip::Decompress(reserved, inflated, 1024) == KERNEL_NS::HttpGzip::Bad)
+                && (KERNEL_NS::HttpGzip::Decompress(gzip.substr(0, 9), inflated, 1024) == KERNEL_NS::HttpGzip::Bad)
+                , "gzip rejects bad magic reserved flags and truncated header");
+        }
+        {
+            KERNEL_NS::HttpResponse response;
+            response.SetHeader("Connection", "keep-alive");
+            const bool initiallyAlive = response.IsKeepAlive();
+            response.AddHeader("Connection", "close");
+            const bool closeWins = !response.IsKeepAlive();
+            response.RemoveHeader("connection");
+            const bool default11Alive = response.IsKeepAlive();
+            response.SetVersion("HTTP/1.0");
+            const bool default10Closed = !response.IsKeepAlive();
+            response.SetHeader("Connection", "keep-alive");
+            CheckTrue(initiallyAlive && closeWins && default11Alive && default10Closed && response.IsKeepAlive()
+                , "keep alive cache invalidates on version and header mutations");
         }
     }
 
@@ -844,6 +1295,29 @@ namespace
             limitServer->Release();
         }
         {
+            auto *lateServer = KERNEL_NS::HttpServerFactory().Create()->CastTo<KERNEL_NS::IHttpServer>();
+            lateServer->SetPollerMgr(pollerMgr);
+            lateServer->SetPoller(owner);
+            lateServer->SetGracefulCloseTimingForTest(5, 30);
+            lateServer->SetListenTimingForTest(20, 80);
+            const Int32 initErr = lateServer->Init();
+            const Int32 startErr = (initErr == Status::Success) ? lateServer->Start() : initErr;
+            auto listen = co_await lateServer->AddListen("http://127.0.0.1:18090");
+            CheckTrue((startErr == Status::Success) && (listen._errCode == Status::CoTaskTimeout)
+                , "add listen returns configured timeout");
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(150));
+            lateServer->Shutdown();
+            for(Int32 idx = 0; idx < 200 && !lateServer->IsReadyExit(); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
+            const bool ready = lateServer->IsReadyExit();
+            lateServer->Release();
+            SOCKET lateSock = ConnectTestTcp(18090);
+            const bool listenerRemoved = lateSock == INVALID_SOCKET;
+            if(lateSock != INVALID_SOCKET)
+                CloseTestTcp(lateSock);
+            CheckTrue(ready && listenerRemoved, "late successful listen is closed after caller timeout");
+        }
+        {
             // handler 超时 → 504
             server->SetHandlerTimeout(50);
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hang"));
@@ -868,6 +1342,283 @@ namespace
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(300));
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "client destroyed during inflight request keeps others working");
+        }
+        {
+            // 完整 URL 覆盖 base 后, 相对 Location 必须继续基于当前 hop 的 origin
+            auto redirectClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18081");
+            redirectClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            redirectClient->Init();
+            auto hostRes = co_await redirectClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("http://127.0.0.1:18080/redir-host"));
+            CheckTrue((hostRes._errCode == Status::Success) && (hostRes.GetBody() == "127.0.0.1:18080")
+                , "relative redirect keeps current hop origin");
+
+            auto queryRes = co_await redirectClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-absolute-query"));
+            CheckTrue((queryRes._errCode == Status::Success) && (queryRes.GetBody() == "code=abc&state=xyz")
+                , "absolute redirect preserves query");
+
+            auto *multiHeader = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-multi-header");
+            multiHeader->AddHeader("X-Multi", "one");
+            multiHeader->AddHeader("X-Multi", "two");
+            auto multiHeaderRes = co_await redirectClient->Request(multiHeader);
+            CheckTrue((multiHeaderRes._errCode == Status::Success) && (multiHeaderRes.GetBody() == "one;two;")
+                , "redirect preserves repeated request headers");
+
+            auto *sensitive = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-cross-header");
+            sensitive->SetHeader("X-Api-Key", "secret-key");
+            sensitive->SetHeader("Authorization", "Bearer secret");
+            sensitive->SetHeader("Accept", "application/json");
+            auto sensitiveRes = co_await redirectClient->Request(sensitive);
+            CheckTrue((sensitiveRes._errCode == Status::Success)
+                && (sensitiveRes.GetBody() == "key=<null>;auth=<null>;accept=application/json")
+                , "cross-origin redirect strips custom credentials");
+
+            auto *crossPost = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/redir-cross-307");
+            crossPost->SetBody("payment-secret");
+            auto crossRes = co_await redirectClient->Request(crossPost);
+            CheckTrue(crossRes._errCode == Status::Http_BadUrl, "cross-origin 307 with body is blocked");
+
+            auto *fullQuery = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("http://127.0.0.1:18080/query?x=1");
+            fullQuery->AddQueryParamRfc3986("y", "2");
+            auto fullQueryRes = co_await redirectClient->Request(fullQuery);
+            CheckTrue((fullQueryRes._errCode == Status::Success) && (fullQueryRes.GetBody() == "x=1&y=2")
+                , "absolute url merges appended query");
+
+            auto *inlineQuery = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/query?x=1");
+            inlineQuery->AddParam("a", "1");
+            auto inlineQueryRes = co_await redirectClient->Request(inlineQuery);
+            CheckTrue((inlineQueryRes._errCode == Status::Success) && (inlineQueryRes.GetBody() == "x=1&a=1")
+                , "relative inline query merges form params");
+
+            auto unsupportedRes = co_await redirectClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-unsupported"));
+            CheckTrue(unsupportedRes._errCode == Status::Http_BadUrl, "redirect rejects unsupported absolute scheme");
+        }
+        {
+            auto *rawJson = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo-content-type");
+            rawJson->SetBody("{\"a\":1}");
+            auto res = co_await client->Request(rawJson);
+            CheckTrue((res._errCode == Status::Success) && res.GetBody().empty(), "raw body content-type remains unspecified");
+        }
+        {
+            auto wildcardRes = co_await client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/static/a"));
+            const auto *allow = wildcardRes._hasResponse ? wildcardRes._response.GetHeader("allow") : NULL;
+            CheckTrue((wildcardRes._errCode == Status::Success) && (wildcardRes.GetStatusCode() == 405)
+                && allow && (allow->find("GET") != KERNEL_NS::LibString::npos), "wildcard route method mismatch returns 405");
+        }
+        {
+            server->SetResponseGzipMinBytes(1);
+            auto *gzipRequest = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/auto-gzip-vary");
+            gzipRequest->AddHeader("Accept-Encoding", "br");
+            gzipRequest->AddHeader("Accept-Encoding", "gzip");
+            auto gzipRes = co_await client->Request(gzipRequest);
+            server->SetResponseGzipMinBytes(0);
+            const auto *vary = gzipRes._hasResponse ? gzipRes._response.GetHeader("vary") : NULL;
+            CheckTrue((gzipRes._errCode == Status::Success) && (gzipRes.GetBody().size() == 128)
+                && vary && (vary->find("Origin") != KERNEL_NS::LibString::npos)
+                && (vary->find("Accept-Encoding") != KERNEL_NS::LibString::npos)
+                , "multi accept-encoding and vary values are preserved");
+        }
+        {
+            auto closingClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            closingClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            closingClient->Init();
+            auto first = co_await closingClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            auto done = std::make_shared<std::atomic_bool>(false);
+            auto resultCode = std::make_shared<std::atomic<Int32>>(Status::Success);
+            auto *closingRaw = closingClient.AsSelf();
+            auto inFlight = [closingRaw, done, resultCode]() -> KERNEL_NS::CoTask<void>
+            {
+                auto res = co_await closingRaw->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
+                resultCode->store(res._errCode, std::memory_order_release);
+                done->store(true, std::memory_order_release);
+                co_return;
+            };
+            KERNEL_NS::RunRightNow(inFlight);
+            closingClient->Shutdown();
+            closingClient->SetPoolIdleTimeout(50); // 关闭后不得重建 sweep timer
+            for(Int32 idx = 0; idx < 200 && !done->load(std::memory_order_acquire); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
+            CheckTrue((first._errCode == Status::Success) && done->load(std::memory_order_acquire)
+                && (resultCode->load(std::memory_order_acquire) == Status::Http_SessionClosed)
+                , "shutdown completes reused in-flight request without retry");
+        }
+        {
+            // 读超时全关后, 新连接不应退化为 idle timeout 关闭半包 header
+            server->SetReadTimeout(0, 0);
+            server->SetIdleTimeout(100);
+            SOCKET sock = ConnectTestTcp(18080);
+            bool completed = false;
+            Int32 firstSent = 0;
+            Int32 lastSent = 0;
+            Int32 lastRecv = 0;
+            KERNEL_NS::LibString raw;
+            if(sock != INVALID_SOCKET)
+            {
+                const char firstPart[] = "GET /hello HTTP/1.1\r\nHost:x\r\n";
+                firstSent = ::send(sock, firstPart, static_cast<Int32>(sizeof(firstPart) - 1), 0);
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(200));
+                const char lastPart[] = "X-Test: y\r\n\r\n";
+                lastSent = ::send(sock, lastPart, static_cast<Int32>(sizeof(lastPart) - 1), 0);
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
+                for(Int32 idx = 0; idx < 8 && !completed; ++idx)
+                {
+                    char buffer[1024];
+                    lastRecv = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+                    if(lastRecv <= 0)
+                        break;
+                    raw.AppendData(buffer, lastRecv);
+                    completed = raw.find("hello") != KERNEL_NS::LibString::npos;
+                }
+                CloseTestTcp(sock);
+            }
+            // 慢速攻击专项已结束, 后续并发/大响应用例使用正常读超时, 避免把配置导致的拒绝误报为并发回归
+            server->SetReadTimeout(5000, 5000);
+            server->SetIdleTimeout(75000);
+            if(!completed)
+                std::printf("[TIMEOUTDIAG] firstSent:%d lastSent:%d lastRecv:%d raw:%s\n", firstSent, lastSent, lastRecv, raw.c_str());
+            CheckTrue(completed, "zero read timeout does not fall back to idle timeout");
+        }
+        {
+            // 确定性场景: 复用连接上的第二个 POST 被服务端接收后关闭, 不允许自动另建连接重发
+            std::atomic<Int32> connectionCount{0};
+            std::atomic_bool listenReady{false};
+            std::thread rawServer([&]()
+            {
+                SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if(listener == INVALID_SOCKET)
+                    return;
+                sockaddr_in addr = {};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(18086);
+                inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+                if((::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+                    || (::listen(listener, 2) != 0))
+                {
+                    CloseTestTcp(listener);
+                    return;
+                }
+                listenReady.store(true, std::memory_order_release);
+
+                const auto receiveRequest = [](SOCKET sock)
+                {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                    const DWORD recvTimeoutMs = 3000;
+                    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+                    timeval recvTimeout = {};
+                    recvTimeout.tv_sec = 3;
+                    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+                    std::string received;
+                    for(Int32 idx = 0; idx < 30; ++idx)
+                    {
+                        char buffer[2048];
+                        const Int32 bytes = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+                        if(bytes <= 0)
+                            return false;
+                        received.append(buffer, static_cast<size_t>(bytes));
+                        if(received.find("\r\n\r\n") != std::string::npos)
+                            return true;
+                    }
+                    return false;
+                };
+                static const char response[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+
+                SOCKET first = ::accept(listener, NULL, NULL);
+                if(first != INVALID_SOCKET)
+                {
+                    connectionCount.fetch_add(1, std::memory_order_release);
+                    if(receiveRequest(first))
+                    {
+                        ::send(first, response, static_cast<Int32>(sizeof(response) - 1), 0);
+                        (void)receiveRequest(first);
+                    }
+                    CloseTestTcp(first);
+                }
+
+                // 旧行为会自动重试并接受第二条连接; 新行为不应再有连接
+                fd_set readSet;
+                FD_ZERO(&readSet);
+                FD_SET(listener, &readSet);
+                timeval wait = {};
+                wait.tv_usec = 200 * 1000;
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                const Int32 selectRet = ::select(0, &readSet, NULL, NULL, &wait);
+#else
+                const Int32 selectRet = ::select(static_cast<Int32>(listener) + 1, &readSet, NULL, NULL, &wait);
+#endif
+                if(selectRet > 0)
+                {
+                    SOCKET retried = ::accept(listener, NULL, NULL);
+                    if(retried != INVALID_SOCKET)
+                    {
+                        connectionCount.fetch_add(1, std::memory_order_release);
+                        if(receiveRequest(retried))
+                            ::send(retried, response, static_cast<Int32>(sizeof(response) - 1), 0);
+                        CloseTestTcp(retried);
+                    }
+                }
+                CloseTestTcp(listener);
+            });
+
+            for(Int32 idx = 0; idx < 100 && !listenReady.load(std::memory_order_acquire); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
+            auto postClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18086");
+            postClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            postClient->SetPoolIdleTimeout(60000);
+            postClient->Init();
+            auto first = co_await postClient->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/fire"));
+            auto second = co_await postClient->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/fire"));
+            rawServer.join();
+            CheckTrue((first._errCode == Status::Success) && (second._errCode == Status::Http_SessionClosed)
+                && (connectionCount.load(std::memory_order_acquire) == 1), "pooled connection failure never retries post");
+        }
+        {
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/stream-error"));
+            CheckTrue(res._errCode != Status::Success, "stream producer failure is not a complete chunked response");
+        }
+        {
+            auto *head = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/stream-head");
+            head->SetMethod(KERNEL_NS::HttpMethodType::Head);
+            auto headRes = co_await client->Request(head);
+            auto nextRes = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue((headRes._errCode == Status::Success) && headRes.GetBody().empty()
+                && (nextRes._errCode == Status::Success) && (nextRes.GetBody() == "hello")
+                , "head stream does not poison reused connection");
+        }
+        {
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/multi-cookie"));
+            const auto cookies = res._hasResponse ? res._response.GetHeaderAll("set-cookie") : std::vector<KERNEL_NS::LibString>();
+            CheckTrue((res._errCode == Status::Success) && (cookies.size() == 2)
+                && (cookies[0] == "a=1") && (cookies[1] == "b=2"), "network response preserves multiple cookies");
+        }
+        {
+            auto slowRedirect = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            slowRedirect->SetTimeout(KERNEL_NS::TimeSlice::FromMilliSeconds(150));
+            slowRedirect->Init();
+            const Int64 beginMs = KERNEL_NS::LibTime::NowMilliTimestamp();
+            auto res = co_await slowRedirect->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-slow"));
+            const Int64 elapsedMs = KERNEL_NS::LibTime::NowMilliTimestamp() - beginMs;
+            CheckTrue((res._errCode != Status::Success) && (elapsedMs < 550), "redirect chain shares total deadline");
+        }
+        {
+            auto limited = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            limited->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            limited->SetMaxInFlightRequests(1);
+            limited->Init();
+            auto done = std::make_shared<std::atomic<Int32>>(0);
+            auto *limitedRaw = limited.AsSelf();
+            auto slowRequest = [limitedRaw, done]() -> KERNEL_NS::CoTask<void>
+            {
+                (void)co_await limitedRaw->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
+                done->store(1, std::memory_order_release);
+                co_return;
+            };
+            KERNEL_NS::RunRightNow(slowRequest);
+            auto overloaded = co_await limited->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            for(Int32 idx = 0; idx < 200 && !done->load(std::memory_order_acquire); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+            CheckTrue((overloaded._errCode == Status::Http_Overload) && done->load(std::memory_order_acquire)
+                , "client max in-flight requests fails fast");
         }
         co_return;
     }
@@ -907,11 +1658,15 @@ namespace
             res->SetBody(body);
             co_return;
         });
-        server->Post("/echo", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
         {
-            res->SetBody(req->GetBody());
-            co_return;
-        });
+            auto echo = [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+            {
+                res->SetBody(req->GetBody());
+                co_return;
+            };
+            server->Post("/echo", echo);
+            server->Route(KERNEL_NS::HttpMethodType::Put, "/echo", echo);
+        }
         server->Post("/fire", [fireCount](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
         {
             fireCount->fetch_add(1, std::memory_order_release);
@@ -933,6 +1688,107 @@ namespace
             res->SetStatusCode(KERNEL_NS::HttpStatusCode::Found);
             res->SetHeader("Location", "/hello");
             res->SetBody("redirect");
+            co_return;
+        });
+
+        server->Get("/echo-host", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            if(auto *host = req->GetHeader("host"))
+                res->SetBody(*host);
+            co_return;
+        });
+        server->Get("/redir-host", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(302);
+            res->SetHeader("Location", "/echo-host");
+            co_return;
+        });
+        server->Get("/redir-absolute-query", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(302);
+            res->SetHeader("Location", "http://127.0.0.1:18080/query?code=abc&state=xyz");
+            co_return;
+        });
+        server->Get("/echo-multi-header", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            KERNEL_NS::LibString body;
+            for(const auto &value : req->GetHeaderAll("x-multi"))
+                body.AppendFormat("%s;", value.c_str());
+            res->SetBody(body);
+            co_return;
+        });
+        server->Get("/redir-multi-header", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(302);
+            res->SetHeader("Location", "/echo-multi-header");
+            co_return;
+        });
+        server->Get("/echo-sensitive", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            const auto *apiKey = req->GetHeader("x-api-key");
+            const auto *authorization = req->GetHeader("authorization");
+            const auto *accept = req->GetHeader("accept");
+            res->SetBody(KERNEL_NS::LibString().AppendFormat("key=%s;auth=%s;accept=%s"
+                , apiKey ? apiKey->c_str() : "<null>", authorization ? authorization->c_str() : "<null>"
+                , accept ? accept->c_str() : "<null>"));
+            co_return;
+        });
+        server->Get("/redir-cross-header", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(302);
+            res->SetHeader("Location", "http://127.0.0.1:18080/echo-sensitive");
+            co_return;
+        });
+        server->Post("/redir-cross-307", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(307);
+            res->SetHeader("Location", "http://127.0.0.1:18080/echo");
+            co_return;
+        });
+        server->Get("/redir-slow", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(100));
+            res->SetStatusCode(302);
+            res->SetHeader("Location", "/redir-slow");
+            co_return;
+        });
+        server->Get("/stream-error", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            auto counter = std::make_shared<Int32>(0);
+            auto produceChunk = [counter](KERNEL_NS::LibString &chunk) -> Int32
+            {
+                if((*counter)++ == 0)
+                {
+                    chunk = "partial";
+                    return Status::Success;
+                }
+                return Status::Error;
+            };
+            res->SetBodyStream(KERNEL_CREATE_CLOSURE_DELEGATE(produceChunk, Int32, KERNEL_NS::LibString &));
+            co_return;
+        });
+        {
+            auto streamHead = [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+            {
+                auto counter = std::make_shared<Int32>(0);
+                auto produceChunk = [counter](KERNEL_NS::LibString &chunk) -> Int32
+                {
+                    if((*counter)++ > 0)
+                        return Status::Success;
+                    chunk = "must-not-send";
+                    return Status::Success;
+                };
+                res->SetBodyStream(KERNEL_CREATE_CLOSURE_DELEGATE(produceChunk, Int32, KERNEL_NS::LibString &));
+                co_return;
+            };
+            server->Route(KERNEL_NS::HttpMethodType::Get, "/stream-head", streamHead);
+            server->Route(KERNEL_NS::HttpMethodType::Head, "/stream-head", streamHead);
+        }
+        server->Get("/multi-cookie", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->AddHeader("Set-Cookie", "a=1");
+            res->AddHeader("Set-Cookie", "b=2");
+            res->SetBody("ok");
             co_return;
         });
 
@@ -1296,6 +2152,21 @@ namespace
             co_return;
         });
 
+        server->Get("/redir-unsupported", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(302);
+            res->SetHeader("Location", "ftp://example.com/file");
+            co_return;
+        });
+        server->Get("/auto-gzip-vary", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->AddHeader("Vary", "Accept-Language");
+            res->AddHeader("Vary", "Origin");
+            KERNEL_NS::LibString body;
+            body.resize(128, 'A');
+            res->SetBody(body);
+            co_return;
+        });
         server->Get("/auto-gzip", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
         {
             const std::string plain(4096, 'A');
@@ -1396,7 +2267,28 @@ namespace
             noGzipReq->SetHeader("Accept-Encoding", "gzip;q=0");
             auto noGzipRes = co_await client->Request(noGzipReq);
             CheckTrue(noGzipRes._errCode == Status::Success && (noGzipRes.GetBody().size() == 4096)
-                , "server skips auto gzip when accept-encoding q=0");
+                && !noGzipRes._response.GetHeader("vary"), "server skips auto gzip when accept-encoding q=0");
+
+            KERNEL_NS::LibString explicitRejectRaw;
+            const bool explicitRejectOk = co_await RawExchangeAsync(18080
+                , "GET /auto-gzip HTTP/1.1\r\nHost:x\r\nAccept-Encoding: gzip;q=0, *;q=1\r\nConnection: close\r\n\r\n"
+                , explicitRejectRaw, "\r\n\r\n");
+            CheckTrue(explicitRejectOk && (explicitRejectRaw.tolower().find("content-encoding: gzip") == KERNEL_NS::LibString::npos)
+                , "explicit gzip q0 overrides wildcard in one header");
+
+            KERNEL_NS::LibString splitRejectRaw;
+            const bool splitRejectOk = co_await RawExchangeAsync(18080
+                , "GET /auto-gzip HTTP/1.1\r\nHost:x\r\nAccept-Encoding: gzip;q=0\r\nAccept-Encoding: *;q=1\r\nConnection: close\r\n\r\n"
+                , splitRejectRaw, "\r\n\r\n");
+            CheckTrue(splitRejectOk && (splitRejectRaw.tolower().find("content-encoding: gzip") == KERNEL_NS::LibString::npos)
+                , "explicit gzip q0 overrides wildcard across repeated headers");
+
+            KERNEL_NS::LibString wildcardRaw;
+            const bool wildcardOk = co_await RawExchangeAsync(18080
+                , "GET /auto-gzip HTTP/1.1\r\nHost:x\r\nAccept-Encoding: *;q=1\r\nConnection: close\r\n\r\n"
+                , wildcardRaw, "\r\n\r\n");
+            CheckTrue(wildcardOk && (wildcardRaw.tolower().find("content-encoding: gzip") != KERNEL_NS::LibString::npos)
+                , "wildcard accept encoding allows gzip");
             server->SetResponseGzipMinBytes(0);
         }
         {
@@ -1430,7 +2322,7 @@ namespace
                 , "307 redirect keeps multipart body");
         }
         {
-            // 池会话频繁被服务端关闭时, 带 form body 的重试仍应成功
+            // 池会话频繁被服务端关闭时, 幂等 PUT 的 form body 重试仍应成功
             server->SetIdleTimeout(20);
             {
                 auto retryClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
@@ -1441,7 +2333,7 @@ namespace
                 bool allOk = true;
                 for(Int32 idx = 0; idx < 10; ++idx)
                 {
-                    auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+                    auto *req = KERNEL_NS::HttpRequest::NewThreadLocal_HttpRequest(KERNEL_NS::HttpMethodType::Put, "/echo");
                     req->AddParam("a", "v");
                     auto res = co_await retryClient->Request(req);
                     if((res._errCode != Status::Success) || (res.GetBody() != "a=v"))
@@ -1451,7 +2343,7 @@ namespace
                     }
                     co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(40));
                 }
-                CheckTrue(allOk, "pool retry keeps form post body");
+                CheckTrue(allOk, "pool retry keeps idempotent form body");
             }
             server->SetIdleTimeout(75000);
         }
@@ -1470,6 +2362,73 @@ namespace
             auto allowedRes = co_await secureClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-downgrade"));
             CheckTrue(allowedRes._errCode == Status::Success && allowedRes.GetBody() == "hello"
                 , "https to http downgrade allowed when enabled");
+
+            KERNEL_NS::LibString largePlain;
+            largePlain.resize(256 * 1024, 'T');
+            auto *largeTls = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            largeTls->SetHeader("Content-Type", "application/octet-stream");
+            largeTls->SetBody(largePlain);
+            auto largeTlsRes = co_await secureClient->Request(largeTls);
+            if((largeTlsRes._errCode != Status::Success) || (largeTlsRes.GetBody() != largePlain))
+                std::printf("[TLSDIAG] err:%d hasResponse:%d status:%d body:%llu\n", largeTlsRes._errCode
+                    , largeTlsRes._hasResponse ? 1 : 0, largeTlsRes.GetStatusCode()
+                    , static_cast<UInt64>(largeTlsRes.GetBody().size()));
+            CheckTrue((largeTlsRes._errCode == Status::Success) && (largeTlsRes.GetBody() == largePlain)
+                , "https plaintext larger than tls read buffer round trips");
+        }
+        {
+            std::atomic_bool ready{false};
+            const KERNEL_NS::LibString response = "HTTP/1.1 200 OK\r\n\r\npartial";
+            std::thread worker([&]()
+            {
+                (void)RunRawTlsEofServer(18087, "test_http_v2_cert.pem", "test_http_v2_key.pem", response, false, &ready);
+            });
+            for(Int32 idx = 0; idx < 100 && !ready.load(std::memory_order_acquire); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
+            auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18087");
+            client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            client->SetTlsVerifyPeer(false);
+            client->Init();
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
+            worker.join();
+            CheckTrue((res._errCode != Status::Success) && !res._hasResponse
+                , "tls eof without close_notify is not a successful truncated response");
+        }
+        {
+            std::atomic_bool ready{false};
+            const KERNEL_NS::LibString response = "HTTP/1.1 200 OK\r\n\r\ncomplete";
+            std::thread worker([&]()
+            {
+                (void)RunRawTlsEofServer(18088, "test_http_v2_cert.pem", "test_http_v2_key.pem", response, true, &ready);
+            });
+            for(Int32 idx = 0; idx < 100 && !ready.load(std::memory_order_acquire); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
+            auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18088");
+            client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            client->SetTlsVerifyPeer(false);
+            client->Init();
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
+            worker.join();
+            if((res._errCode != Status::Success) || (res.GetBody() != "complete") || (client->GetPooledSessionCountForTest() != 0))
+                std::printf("[TLSEOF_DIAG] err:%d body:%s pool:%d\n", res._errCode, res.GetBody().c_str(), client->GetPooledSessionCountForTest());
+            CheckTrue((res._errCode == Status::Success) && (res.GetBody() == "complete")
+                && (client->GetPooledSessionCountForTest() == 0), "tls close_notify completes eof response without pool reuse");
+        }
+        {
+            std::atomic_bool ready{false};
+            std::thread worker([&]()
+            {
+                (void)RunRawTcpEofGzipServer(18089, "hello", &ready);
+            });
+            for(Int32 idx = 0; idx < 100 && !ready.load(std::memory_order_acquire); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
+            auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18089");
+            client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            client->Init();
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
+            worker.join();
+            CheckTrue((res._errCode == Status::Success) && (res.GetBody() == "hello")
+                , "eof-delimited gzip response is decompressed");
         }
         {
             // 运行时修改池空闲超时: sweep 间隔应随之重建
@@ -1578,8 +2537,58 @@ namespace
 
     // 裸 socket/压力/限制: OPTIONS *、CONNECT/TRACE、header 量、HTTP1.0 keep-alive、大流式、并发、RST、过期证书、TLS 版本
     static KERNEL_NS::CoTask<void> RunRawAndStressTests(KERNEL_NS::Poller *owner, KERNEL_NS::IPollerMgr *pollerMgr
-        , KERNEL_NS::IHttpClient *client)
+        , KERNEL_NS::IHttpClient *client, KERNEL_NS::IHttpServer *server)
     {
+        {
+            KERNEL_NS::LibString response;
+            const KERNEL_NS::LibString request = "GET /chunked HTTP/1.0\r\nHost:x\r\n\r\n";
+            const bool exchanged = co_await RawExchangeAsync(18080, request, response, "HTTP/1.0");
+            if(!exchanged || (response.find("Transfer-Encoding") != KERNEL_NS::LibString::npos)
+                || (response.find("Content-Length: 16") == KERNEL_NS::LibString::npos))
+                std::printf("[HTTP10_DIAG] exchanged:%d raw:%s\n", exchanged ? 1 : 0, response.c_str());
+            CheckTrue(exchanged
+                && (response.find("Transfer-Encoding") == KERNEL_NS::LibString::npos)
+                && (response.find("Content-Length: 16") != KERNEL_NS::LibString::npos)
+                , "http1.0 response uses content-length instead of chunked");
+        }
+        {
+            KERNEL_NS::LibString response;
+            const bool exchanged = co_await RawExchangeAsync(18080
+                , "POST /echo HTTP/1.0\r\nHost:x\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                , response, "hello");
+            CheckTrue(exchanged && (response.find("100 Continue") == KERNEL_NS::LibString::npos)
+                && (response.find("HTTP/1.0 200") != KERNEL_NS::LibString::npos)
+                , "http1.0 expect receives final response without interim response");
+        }
+        {
+            KERNEL_NS::LibString response;
+            const bool exchanged = co_await RawExchangeAsync(18080
+                , "POST /echo HTTP/1.0\r\nHost:x\r\nContent-Length: invalid\r\n\r\n"
+                , response, "HTTP/1.0 400");
+            if(!exchanged)
+                std::printf("[HTTP10_ERROR_DIAG] raw:%s\n", response.c_str());
+            CheckTrue(exchanged, "http1.0 protocol error uses request version");
+        }
+        {
+            server->SetHandlerTimeout(50);
+            KERNEL_NS::LibString response;
+            const bool exchanged = co_await RawExchangeAsync(18080, "GET /hang HTTP/1.0\r\nHost:x\r\n\r\n"
+                , response, "HTTP/1.0 504");
+            server->SetHandlerTimeout(0);
+            if(!exchanged)
+                std::printf("[HTTP10_TIMEOUT_DIAG] raw:%s\n", response.c_str());
+            CheckTrue(exchanged, "http1.0 handler timeout uses request version");
+        }
+        {
+            KERNEL_NS::LibString response;
+            const KERNEL_NS::LibString request = "HEAD /stream-head HTTP/1.1\r\nHost:x\r\n\r\n";
+            const bool exchanged = co_await RawExchangeAsync(18080, request, response, "Transfer-Encoding: chunked");
+            if(!exchanged || (response.find("must-not-send") != KERNEL_NS::LibString::npos))
+                std::printf("[HEAD_DIAG] exchanged:%d raw:%s\n", exchanged ? 1 : 0, response.c_str());
+            CheckTrue(exchanged
+                && (response.find("must-not-send") == KERNEL_NS::LibString::npos)
+                , "head stream keeps chunked metadata without chunks");
+        }
         {
             const std::string bigValue(70 * 1024, 'a');
             KERNEL_NS::LibString request = "GET /hello HTTP/1.1\r\nHost:x\r\nX-Big: ";
@@ -1916,8 +2925,13 @@ namespace
         {
             auto noEnv = KERNEL_NS::HttpClientFactory::Create(NULL, "http://127.0.0.1:18080");
             noEnv->Init();
-            auto res = co_await noEnv->Request(new KERNEL_NS::HttpGet("/hello"));
+            auto res = co_await noEnv->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue(res._errCode == Status::ConfigError, "request without injected network env fails without creating threads");
+        }
+
+        {
+            auto invalidUrl = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "ftp://example.com");
+            CheckTrue(invalidUrl->Init() == Status::Http_BadUrl, "client init rejects invalid base url consistently");
         }
 
         std::atomic<Int32> fireCount{0};
@@ -2137,7 +3151,7 @@ namespace
         {
             auto second = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18081");
             second->Init();
-            auto res = co_await second->Request(new KERNEL_NS::HttpGet("/hello"));
+            auto res = co_await second->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "server multiple http listeners");
             // second->Shutdown();
         }
@@ -2173,6 +3187,26 @@ namespace
         // 惰性协程: 必须 co_await 才会真正发起请求
         auto fireRes = co_await client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/fire"));
         CheckTrue(fireRes._errCode == Status::Success && fireCount.load(std::memory_order_acquire) == 1, "awaited request reaches handler");
+        {
+            const Int32 before = fireCount.load(std::memory_order_acquire);
+            KERNEL_NS::LibString raw;
+            const bool exchanged = co_await RawExchangeAsync(18080
+                , "POST /fire HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\nPOST /fire HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n"
+                , raw, "accepted");
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(50));
+            CheckTrue(exchanged && (fireCount.load(std::memory_order_acquire) == before + 1)
+                , "connection close stops later pipelined requests");
+        }
+        {
+            const Int32 before = fireCount.load(std::memory_order_acquire);
+            KERNEL_NS::LibString raw;
+            const bool exchanged = co_await RawExchangeAsync(18080
+                , "POST /fire HTTP/1.0\r\nHost:x\r\n\r\nPOST /fire HTTP/1.0\r\nHost:x\r\n\r\n"
+                , raw, "accepted");
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(50));
+            CheckTrue(exchanged && (fireCount.load(std::memory_order_acquire) == before + 1)
+                , "http1.0 default close stops later pipelined requests");
+        }
 
         {
             std::vector<KERNEL_NS::CoTask<KERNEL_NS::HttpResult>> tasks;
@@ -2302,6 +3336,56 @@ namespace
             CheckTrue(poolClient->GetPooledSessionCountForTest() == 0, "pool idle timeout closes session");
         }
         {
+            auto first = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            auto second = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            first->SetGracefulCloseTimingForTest(5, 30);
+            first->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            second->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            first->Init();
+            second->Init();
+            const auto firstRes = co_await first->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            const auto secondRes = co_await second->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            const Int32 reusedBefore = second->GetReusedSessionCountForTest();
+            first->Shutdown();
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(100));
+            const bool isolated = (firstRes._errCode == Status::Success) && (secondRes._errCode == Status::Success)
+                && (second->GetPooledSessionCountForTest() == 1);
+            const auto secondAgain = co_await second->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue(isolated && (secondAgain._errCode == Status::Success)
+                && (second->GetReusedSessionCountForTest() > reusedBefore)
+                , "session destroy events are isolated by owner bridge");
+        }
+        {
+            auto pools = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            pools->SetPoolMaxIdlePerHost(1);
+            pools->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            pools->Init();
+            const auto first = co_await pools->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("http://127.0.0.1:18080/hello"));
+            const auto second = co_await pools->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("http://127.0.0.1:18081/hello"));
+            const Int32 reusedBefore = pools->GetReusedSessionCountForTest();
+            const auto firstAgain = co_await pools->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("http://127.0.0.1:18080/hello"));
+            const auto secondAgain = co_await pools->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("http://127.0.0.1:18081/hello"));
+            CheckTrue((first._errCode == Status::Success) && (second._errCode == Status::Success)
+                && (firstAgain._errCode == Status::Success) && (secondAgain._errCode == Status::Success)
+                && (pools->GetPooledSessionCountForTest() == 2)
+                && (pools->GetReusedSessionCountForTest() >= reusedBefore + 2)
+                , "pool keys isolate ports and max idle applies per origin");
+        }
+        {
+            {
+                auto closing = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+                closing->SetGracefulCloseTimingForTest(5, 30);
+                closing->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+                closing->Init();
+                const auto closingRes = co_await closing->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+                CheckTrue(closingRes._errCode == Status::Success, "deferred teardown request succeeds");
+            }
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(100));
+            const auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue(res._errCode == Status::Success && (res.GetBody() == "hello")
+                , "deferred timer teardown completes without affecting other clients");
+        }
+        {
             // RFC3986 query 编码: 服务端拿到的 query 应为 %20/%26 编码
             auto *req = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/query");
             req->AddQueryParamRfc3986("q", "a b&c");
@@ -2330,7 +3414,7 @@ namespace
         co_await RunPolicyTests(owner, pollerMgr, server, client.AsSelf());
         co_await RunProtocolEdgeTests(client.AsSelf(), server, pollerMgr);
         co_await RunStressTests(client.AsSelf(), pollerMgr);
-        co_await RunRawAndStressTests(owner, pollerMgr, client.AsSelf());
+        co_await RunRawAndStressTests(owner, pollerMgr, client.AsSelf(), server);
         co_await RunParamsDemoTests(client.AsSelf(), pollerMgr);
         {
             auto untrusted = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18443");

@@ -87,10 +87,13 @@ public:
         while((pos + 18) <= len)
         {
             const Byte8 *member = in.data() + pos;
-            if((static_cast<U8>(member[0]) != 0x1f) || (static_cast<U8>(member[1]) != 0x8b))
+            if((static_cast<U8>(member[0]) != 0x1f) || (static_cast<U8>(member[1]) != 0x8b)
+                || (static_cast<U8>(member[2]) != 8))
                 return Bad;
 
             const UInt64 flags = static_cast<U8>(member[3]);
+            if((flags & 0xe0) != 0)
+                return Bad;
             UInt64 headerLen = 10;
             if((flags & 0x04) != 0)
             {
@@ -111,7 +114,17 @@ public:
                 ++headerLen;
             }
             if((flags & 0x02) != 0)
+            {
+                if((pos + headerLen + 2) > len)
+                    return Bad;
+                const UInt16 expectHeaderCrc = static_cast<UInt16>(static_cast<U8>(member[headerLen]))
+                    | (static_cast<UInt16>(static_cast<U8>(member[headerLen + 1])) << 8);
+                const UInt16 actualHeaderCrc = static_cast<UInt16>(mz_crc32(0
+                    , reinterpret_cast<const unsigned char *>(member), static_cast<size_t>(headerLen)) & 0xffff);
+                if(expectHeaderCrc != actualHeaderCrc)
+                    return Bad;
                 headerLen += 2;
+            }
 
             if((pos + headerLen) >= len)
                 return Bad;

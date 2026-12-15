@@ -73,6 +73,10 @@ struct SessionStateImpl
     bool _handshakeStarted;
     bool _handshaked;
     bool _handshakeNotified;
+    // 对端已发送 TLS close_notify; 只有干净 TLS 关闭才允许 EOF 定界响应按成功完成
+    bool _peerCloseNotifyReceived = false;
+    // 解析/握手阶段最后一个明确 HTTP/TLS 错误, 关闭时优先于底层 CloseSessionInfo
+    Int32 _lastProtocolError = Status::Success;
 };
 
 

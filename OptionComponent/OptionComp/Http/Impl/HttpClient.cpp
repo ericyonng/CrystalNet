@@ -31,6 +31,7 @@
 #include <kernel/comp/Utils/RttiUtil.h>
 #include <kernel/comp/LibTime.h>
 #include <kernel/comp/Coroutines/CoDelay.h>
+#include <kernel/comp/KernelFinally.h>
 #include <cstdlib>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 
@@ -43,9 +44,10 @@ KERNEL_BEGIN
 namespace
 {
     // 定义在下方匿名命名空间, 这里前置声明供 Request 使用
-    HttpRequest *BuildFollowRequest(Int32 method, const LibString &path, const LibString &query
-        , const LibString &body, const std::map<LibString, LibString> &headers, bool keepBody, bool sameHost);
-    bool IsSameOriginLocation(const LibString &location, const LibString &curHost, bool curIsTls, UInt16 curPort);
+    HttpRequest *BuildFollowRequest(Int32 method, const HttpUrl &url
+        , const LibString &body, const std::map<LibString, std::vector<LibString>> &headers, bool keepBody, bool sameOrigin);
+    Int32 ResolveRedirectUrl(const HttpUrl &current, const LibString &location, HttpUrl &out);
+    bool IsRetryableMethod(Int32 method);
 }
 
 namespace
@@ -60,6 +62,12 @@ HttpClient::HttpClient(IPollerMgr *pollerMgr, const LibString &url)
 
 HttpClient::~HttpClient()
 {
+    if(!IsOwnerThread())
+    {
+        CLOG_ERROR("http client destructor must run on owner poller, skip unsafe release");
+        return; // 非 owner 不得删除池对象或访问 EventManager; 由 owner 接管生命周期
+    }
+
     // 先发起关闭: 完成在途请求、摘掉回调、优雅关闭会话
     Shutdown();
 
@@ -93,17 +101,21 @@ HttpClient::~HttpClient()
     const Int64 deadLineMs = LibTime::NowMilliTimestamp() + _closeMaxWaitMs + 5000;
     PostCaller([bridge, tlsContext, deadLineMs]() -> CoTask<void>
     {
-        while(((bridge->GetLiveSessionCount() != 0) || (bridge->GetInFlightDriverCount() != 0)))
+        bool forcedClose = false;
+        while(((bridge->GetLiveSessionCount() != 0) || (bridge->GetInFlightDriverCount() != 0)
+            || (bridge->GetPendingCloseTaskCount() != 0) || (bridge->GetPendingIoTaskCount() != 0)))
         {
+            if(!forcedClose && (LibTime::NowMilliTimestamp() >= deadLineMs))
+            {
+                forcedClose = true;
+                CLOG_ERROR_GLOBAL(HttpClient, "http close wait exceeded deadline, force closing sessions:%llu, drivers:%d"
+                    , bridge->GetLiveSessionCount(), bridge->GetInFlightDriverCount());
+                bridge->CloseAllSessions(false);
+            }
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
         }
 
-        if((bridge->GetLiveSessionCount() != 0) || (bridge->GetInFlightDriverCount() != 0))
-        {
-            CLOG_ERROR_GLOBAL(HttpClient, "release http bridge while sessions:%llu, drivers:%d still alive"
-                , bridge->GetLiveSessionCount(), bridge->GetInFlightDriverCount());
-        }
-
+        // 即使超过 deadline 也不能在 driver/session 存活时释放 bridge, 否则会把泄漏修复变成 UAF
         bridge->WillClose();
         bridge->Close();
         bridge->Release();
@@ -117,6 +129,12 @@ HttpClient::~HttpClient()
 
 void HttpClient::Release()
 {
+    if(!IsOwnerThread())
+    {
+        CLOG_ERROR("http client release must run on owner poller, skip unsafe release");
+        return;
+    }
+
     Shutdown();
 
     HttpClient::DeleteThreadLocal_HttpClient(this);
@@ -136,6 +154,12 @@ void HttpClient::SetTimeout(const TimeSlice &timeout)
 {
     if(timeout.GetTotalMilliSeconds() > 0)
         _timeout = timeout;
+}
+
+void HttpClient::SetMaxInFlightRequests(Int32 maxInFlightRequests)
+{
+    if(maxInFlightRequests > 0)
+        _maxInFlightRequests = maxInFlightRequests;
 }
 
 void HttpClient::SetIpPreference(Int32 preference)
@@ -175,13 +199,11 @@ void HttpClient::SetMaxBodyBytes(UInt64 maxBodyBytes)
         _sessionBridge->SetMaxBodyBytes(_maxBodyBytes);
 }
 
-#ifdef ENABLE_TEST_SERVICE
 void HttpClient::SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs)
 {
     _closeCheckIntervalMs = std::max<Int64>(1, checkIntervalMs);
     _closeMaxWaitMs = std::max<Int64>(_closeCheckIntervalMs, maxWaitMs);
 }
-#endif
 
 CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req)
 {
@@ -213,7 +235,12 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
         res._errCode = Status::Http_SessionClosed;
         co_return res;
     }
-
+    if(static_cast<Int32>(_active.size()) >= _maxInFlightRequests)
+    {
+        res._errCode = Status::Http_Overload;
+        CLOG_WARN("http client in-flight request limit:%d", _maxInFlightRequests);
+        co_return res;
+    }
 
     // 超时统一由 HttpClient::SetTimeout 负责(唯一超时源), 不接受对返回的 CoTask 再 SetTimeout:
     // 两个超时源会互相冲突, 且任务级超时是靠 ForceAwake 打断协程, 会与 Http 的等待/回收流程打架.
@@ -229,19 +256,36 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
     // 未决请求: 最多跟随 5 次重定向; 池会话失效时换新连接重试一次
     Int32 redirectCount = 0;
     bool retriedAfterPoolFailure = false;
+    const Int64 requestDeadlineMs = LibTime::NowMilliTimestamp() + _timeout.GetTotalMilliSeconds();
     for(;;)
     {
-        const Int32 curMethod = req->GetMethod();
-        // form/multipart body 在 Serialize 时才生成: 重定向/重试重建请求前必须显式算出来, 否则丢掉 body
-        LibString curBody = req->GetBody();
-        if(curBody.empty()
-            && ((curMethod == HttpMethodType::Post) || (curMethod == HttpMethodType::Put) || (curMethod == HttpMethodType::Patch)))
+        if(LibTime::NowMilliTimestamp() >= requestDeadlineMs)
         {
-            curBody = req->BuildFormBody();
+            res._errCode = Status::CoTaskTimeout;
+            co_return res;
         }
 
-        // 有效 body 非空但缺 Content-Type(form 由 Serialize 的副本补, 重定向/重试拿不到): 补到原请求上
-        if(!curBody.empty() && (req->GetHeader("content-type") == NULL))
+        if(static_cast<Int32>(_active.size()) >= _maxInFlightRequests)
+        {
+            res._errCode = Status::Http_Overload;
+            co_return res;
+        }
+
+        const Int32 curMethod = req->GetMethod();
+        // 网络包独占原请求, 重定向/重试使用本 hop 独立快照, 避免跨线程共享 SmartPtr
+        LibString formBody;
+        const bool buildFormBody = req->GetBody().empty()
+            && ((curMethod == HttpMethodType::Post) || (curMethod == HttpMethodType::Put) || (curMethod == HttpMethodType::Patch));
+        if(buildFormBody)
+            formBody = req->BuildFormBody();
+        LibString curBody;
+        if(buildFormBody)
+            curBody = std::move(formBody);
+        else
+            curBody = req->GetBody();
+
+        // 只为组件生成的表单补 Content-Type, 不篡改调用方提供的 JSON/二进制 raw body
+        if(buildFormBody && !curBody.empty() && (req->GetHeader("content-type") == NULL))
             req->SetHeader("Content-Type", "application/x-www-form-urlencoded");
 
         HttpUrl url;
@@ -253,33 +297,32 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
             co_return res;
         }
 
-        // pop() 要求引用计数为 1: 先把重建请求需要的信息拷出来(目标含 query, 头用于重定向/重试)
-        const LibString curTarget = req->BuildRequestTarget();
-        const auto curHeaders = req->GetHeaders();
-        LibString curPath = curTarget;
-        LibString curQuery;
-        const auto targetQueryPos = curTarget.find('?');
-        if(targetQueryPos != LibString::npos)
-        {
-            curQuery = curTarget.substr(targetQueryPos + 1);
-            curPath = curTarget.substr(0, targetQueryPos);
-        }
+        std::map<LibString, std::vector<LibString>> curHeaders;
+        for(const auto &header : req->GetHeaders())
+            curHeaders[header.first] = req->GetHeaderAll(header.first);
 
-        const Int64 nowTime = LibTime::NowMilliTimestamp();
         SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending = HttpPendingRequest::NewThreadLocal_HttpPendingRequest();
         pending->_request = req.pop();
         pending->_url = url;
+        pending->_poolKey = _MakePoolKey(url);
         pending->_timeout = _timeout;
-        pending->_deadLineMs = nowTime + _timeout.GetTotalMilliSeconds();
+        pending->_deadLineMs = requestDeadlineMs;
         _active.insert(pending);
 
-        // 异步请求
-        PostCaller([this, pending]()-> CoTask<void>
+        // 立即启动并用 RAII 管理计数, 消除已投递未开始及协程帧提前销毁的窗口
+        auto *driverBridge = _sessionBridge;
+        RunRightNow([this, pending, driverBridge]()-> CoTask<void>
         {
-            co_await _DriveRequest(pending);
+            driverBridge->AddDriver();
+            KERNEL_NS::FinalAction driverGuard([driverBridge]()
+            {
+                driverBridge->RemoveDriver();
+            });
+            if(!pending->IsCompleted())
+                co_await _DriveRequest(pending);
         });
 
-        // 等待response返回(用剩余预算, 连接/握手/Https 都算在同一次超时里)
+        // 等待response返回(重定向/重试共享同一个总预算)
         Int32 waitErr = Status::Success;
         if(!pending->IsCompleted())
         {
@@ -289,21 +332,22 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
 
         if(!pending->IsCompleted())
         {
-            // 调用方等不到(总超时): 按超时结束请求, 回收 session
             res._errCode = waitErr == Status::Success ? Status::CoTaskTimeout : waitErr;
             _CompleteRequest(pending, Status::CoTaskTimeout);
             co_return res;
         }
 
         HttpResult result = std::move(pending->_result);
+        if(!pending->_allowFollow)
+            co_return result; // Shutdown/析构已接管关闭, 不得再访问 client 配置或创建新 pending
 
-        // 池复用的会话被服务端关闭(常见于 keep-alive 竞态): 换新连接重试一次
-        if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_SessionClosed))
+        // 尚未发出的请求可安全重试; 已发出时仅标准幂等方法允许自动重试, POST/PATCH 绝不自动重发
+        if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_SessionClosed)
+            && (!pending->_requestSent || IsRetryableMethod(curMethod)))
         {
             retriedAfterPoolFailure = true;
-            CLOG_DEBUG("retry request after pooled session closed url:%s", curPath.c_str());
-            SmartPtr<HttpRequest, AutoDelMethods::Release> retryReq = BuildFollowRequest(curMethod, curPath, curQuery, curBody, curHeaders, true, true);
-            req = retryReq;
+            CLOG_DEBUG("retry request after pooled session closed path:%s", url._path.c_str());
+            req = BuildFollowRequest(curMethod, url, curBody, curHeaders, true, true);
             continue;
         }
 
@@ -319,18 +363,25 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
                     location = *loc;
             }
 
-            // 剥掉 fragment(#...) 后再处理
             const auto fragmentPos = location.find('#');
             if(fragmentPos != LibString::npos)
                 location = location.substr(0, fragmentPos);
 
             if(!location.empty())
             {
-                // 默认拦截 https -> http 降级重定向
-                if(url._isTls && !_allowHttpsToHttpDowngrade
-                    && (location.tolower().find("http://") == 0))
+                HttpUrl nextUrl;
+                const Int32 redirectErr = ResolveRedirectUrl(url, location, nextUrl);
+                if(redirectErr != Status::Success)
                 {
-                    CLOG_ERROR("blocked https to http downgrade redirect:%s", location.c_str());
+                    res._errCode = redirectErr;
+                    co_return res;
+                }
+
+                const bool sameOrigin = (nextUrl._isTls == url._isTls) && (nextUrl._port == url._port)
+                    && (nextUrl._host.tolower() == url._host.tolower());
+                if(url._isTls && !nextUrl._isTls && !_allowHttpsToHttpDowngrade)
+                {
+                    CLOG_ERROR("blocked https to http downgrade redirect path:%s", nextUrl._path.c_str());
                     res._errCode = Status::Http_BadUrl;
                     co_return res;
                 }
@@ -348,39 +399,15 @@ CoTask<HttpResult> HttpClient::Request(SmartPtr<HttpRequest, AutoDelMethods::Rel
                 }
 
                 const bool keepBody = (status == 307) || (status == 308);
-                const bool sameHost = IsSameOriginLocation(location, url._host, url._isTls, url._port);
-
-                LibString nextPath = location;
-                const bool schemeRelative = (location.size() >= 2) && (location[0] == '/') && (location[1] == '/');
-                const bool queryOnly = (location[0] == '?');
-                if(queryOnly)
+                if(!sameOrigin && keepBody && !curBody.empty())
                 {
-                    // ?query: 保留当前路径, 只替换 query
-                    nextPath = curPath + location;
-                }
-                else if(schemeRelative)
-                {
-                    // //host/path: 用当前 scheme 补全成绝对 URL
-                    nextPath = LibString(url._isTls ? "https:" : "http:").AppendData(location);
-                }
-                else if((location.find("://") == LibString::npos) && (location[0] != '/'))
-                {
-                    const auto slashPos = curPath.rfind('/');
-                    nextPath = (slashPos == LibString::npos) ? (LibString("/") + location)
-                        : (curPath.substr(0, slashPos + 1) + location);
+                    CLOG_ERROR("blocked cross-origin redirect with request body path:%s", nextUrl._path.c_str());
+                    res._errCode = Status::Http_BadUrl;
+                    co_return res;
                 }
 
-                LibString nextQuery;
-                const auto queryPos = nextPath.find('?');
-                if(queryPos != LibString::npos)
-                {
-                    nextQuery = nextPath.substr(queryPos + 1);
-                    nextPath = nextPath.substr(0, queryPos);
-                }
-
-                SmartPtr<HttpRequest, AutoDelMethods::Release> nextReq = BuildFollowRequest(nextMethod, nextPath, nextQuery, curBody, curHeaders, keepBody, sameHost);
-                req = nextReq;
-                CLOG_DEBUG("http redirect %d -> %s", status, nextPath.c_str());
+                    req = BuildFollowRequest(nextMethod, nextUrl, curBody, curHeaders, keepBody, sameOrigin);
+                CLOG_DEBUG("http redirect %d -> path:%s", status, nextUrl._path.c_str());
                 continue;
             }
         }
@@ -397,14 +424,89 @@ bool HttpClient::IsOwnerThread() const
 
 namespace
 {
-    // 响应是否允许复用连接: Connection: close / HTTP1.0 无 keep-alive 都不可复用
-    // 跟随重定向/池失效重试时重建请求: 复制非逐跳头; 跨主机不携带鉴权头
-    HttpRequest *BuildFollowRequest(Int32 method, const LibString &path, const LibString &query
-        , const LibString &body, const std::map<LibString, LibString> &headers, bool keepBody, bool sameHost)
+    bool IsRetryableMethod(Int32 method)
     {
-        auto *nextReq = HttpRequest::NewThreadLocal_HttpRequest(method, path);
-        if(!query.empty())
-            nextReq->SetQuery(query);
+        return (method == HttpMethodType::Get) || (method == HttpMethodType::Head)
+            || (method == HttpMethodType::Options) || (method == HttpMethodType::Put)
+            || (method == HttpMethodType::Delete);
+    }
+
+    LibString MakeAbsoluteUrl(const HttpUrl &url)
+    {
+        LibString absolute;
+        absolute.AppendFormat("%s://%s", url._scheme.c_str(), url.MakeHostHeader().c_str());
+        absolute.AppendData(url._path.empty() ? "/" : url._path);
+        if(!url._query.empty())
+            absolute.AppendData("?").AppendData(url._query);
+        return absolute;
+    }
+
+    Int32 ResolveRedirectUrl(const HttpUrl &current, const LibString &location, HttpUrl &out)
+    {
+        const auto schemePos = location.find("://");
+        const auto firstDelimiter = location.find_first_of("/?#");
+        if((schemePos != LibString::npos)
+            && ((firstDelimiter == LibString::npos) || (firstDelimiter > schemePos)))
+        {
+            const LibString scheme = LibString(location.substr(0, schemePos)).tolower();
+            if((scheme == "http") || (scheme == "https"))
+                return HttpUrl::Parse(location, out, false);
+            return Status::Http_BadUrl;
+        }
+
+        const auto colonPos = location.find(':');
+        if((colonPos != LibString::npos) && (colonPos > 0)
+            && ((firstDelimiter == LibString::npos) || (firstDelimiter > colonPos)))
+            return Status::Http_BadUrl; // mailto: 等当前不支持的绝对 URI scheme
+
+        if((location.size() >= 2) && (location[0] == '/') && (location[1] == '/'))
+        {
+            return HttpUrl::Parse(LibString(current._scheme).AppendData(":").AppendData(location), out, false);
+        }
+
+        out = current;
+        const auto queryPos = location.find('?');
+        LibString reference(location);
+        if(queryPos != LibString::npos)
+            reference = location.substr(0, queryPos);
+        if(queryPos != LibString::npos)
+            out._query = location.substr(queryPos + 1);
+        else
+            out._query.clear();
+
+        if(reference.empty())
+        {
+            // query-only 引用保留当前 path
+            if(queryPos == LibString::npos)
+                return Status::Http_BadUrl;
+        }
+        else if(reference[0] == '/')
+        {
+            out._path = reference;
+        }
+        else
+        {
+            const auto slashPos = current._path.rfind('/');
+            out._path = (slashPos == LibString::npos) ? (LibString("/") + reference)
+                : (current._path.substr(0, slashPos + 1) + reference);
+        }
+
+        if(out._path.empty())
+            out._path = "/";
+        return Status::Success;
+    }
+
+    // 跨源重定向只保留明确表示安全的请求头, 防止自定义鉴权/签名头外泄
+    bool IsCrossOriginHeaderAllowed(const LibString &name)
+    {
+        return (name == "accept") || (name == "accept-language") || (name == "user-agent");
+    }
+
+    // 跟随重定向/池失效重试时重建请求
+    HttpRequest *BuildFollowRequest(Int32 method, const HttpUrl &url
+        , const LibString &body, const std::map<LibString, std::vector<LibString>> &headers, bool keepBody, bool sameOrigin)
+    {
+        auto *nextReq = HttpRequest::NewThreadLocal_HttpRequest(method, MakeAbsoluteUrl(url));
 
         static const char *s_skipHeaders[] =
         {
@@ -426,13 +528,11 @@ namespace
                 }
             }
 
-            if(skip || (!hasBody && (name == "content-type")))
+            if(skip || (!hasBody && (name == "content-type")) || (!sameOrigin && !IsCrossOriginHeaderAllowed(name)))
                 continue;
 
-            if(!sameHost && ((name == "authorization") || (name == "cookie") || (name == "proxy-authorization")))
-                continue;
-
-            nextReq->SetHeader(name, header.second);
+            for(const auto &value : header.second)
+                nextReq->AddHeader(name, value);
         }
 
         if(hasBody)
@@ -440,77 +540,13 @@ namespace
 
         return nextReq;
     }
-
-    struct UrlOrigin
-    {
-        LibString _scheme;
-        LibString _host;
-        UInt16 _port = 0;
-    };
-
-    // 解析绝对 URL 的 scheme/host/port(缺省端口按 scheme 补全); 非绝对 URL 返回 false
-    bool ParseUrlOrigin(const LibString &location, UrlOrigin &origin)
-    {
-        const auto schemePos = location.find("://");
-        if(schemePos == LibString::npos)
-            return false;
-
-        origin._scheme = LibString(location.substr(0, schemePos)).tolower();
-        const auto hostStart = schemePos + 3;
-        auto hostEnd = location.find_first_of(":/?#", hostStart);
-        if(hostEnd == LibString::npos)
-            hostEnd = location.size();
-
-        origin._host = LibString(location.substr(hostStart, hostEnd - hostStart)).tolower();
-        const bool isHttps = (origin._scheme == "https");
-        origin._port = isHttps ? 443 : 80;
-
-        if((hostEnd < location.size()) && (location[hostEnd] == ':'))
-        {
-            const auto portStart = hostEnd + 1;
-            auto portEnd = location.find_first_of("/?#", portStart);
-            if(portEnd == LibString::npos)
-                portEnd = location.size();
-
-            const LibString portText = location.substr(portStart, portEnd - portStart);
-            const auto portValue = std::strtoul(portText.c_str(), NULL, 10);
-            if((portValue > 0) && (portValue <= 65535))
-                origin._port = static_cast<UInt16>(portValue);
-        }
-
-        return true;
-    }
-
-    // 同源 = scheme + host + port 全部相同; 相对 URL 视为同源
-    bool IsSameOriginLocation(const LibString &location, const LibString &curHost, bool curIsTls, UInt16 curPort)
-    {
-        const LibString curScheme = curIsTls ? "https" : "http";
-        LibString normalized = location;
-        // 协议相对 //host/path: 按当前 scheme 补全后再比较
-        if((normalized.size() >= 2) && (normalized[0] == '/') && (normalized[1] == '/'))
-            normalized = LibString(curScheme).AppendData(":").AppendData(location);
-
-        UrlOrigin origin;
-        if(!ParseUrlOrigin(normalized, origin))
-            return true;
-
-        return (origin._scheme == curScheme) && (origin._host == curHost.tolower()) && (origin._port == curPort);
-    }
-
     bool IsReusableResponse(const HttpResponse *response)
     {
-        if(!response)
+        if(!response || !response->IsKeepAlive())
             return false;
 
-        const auto *connection = response->GetHeader("connection");
-        const LibString connectionValue = connection ? connection->tolower() : LibString();
-        if(connectionValue.find("close") != LibString::npos)
-            return false;
-
-        if((response->GetVersion() == "HTTP/1.0") && (connectionValue.find("keep-alive") == LibString::npos))
-            return false;
-
-        return true;
+        // EOF 定界由 parser 在解压/参数处理前标记, 不受 Content-Length 被移除影响
+        return !response->IsEofDelimited();
     }
 }
 
@@ -546,7 +582,7 @@ void HttpClient::_StartPoolSweeper()
         _poolSweepTimer = NULL;
     }
 
-    if(!_isInited || !_keepAlivePool || (_poolIdleTimeoutMs <= 0) || !_ownerPoller)
+    if(!_isInited || _closing || !_keepAlivePool || (_poolIdleTimeoutMs <= 0) || !_ownerPoller)
         return;
 
     auto *timer = LibTimer::NewThreadLocal_LibTimer(_ownerPoller->GetTimerMgr());
@@ -565,6 +601,8 @@ void HttpClient::_StartPoolSweeper()
 void HttpClient::SetPoolMaxIdlePerHost(Int32 maxIdlePerHost)
 {
     _poolMaxIdlePerHost = (maxIdlePerHost > 0) ? maxIdlePerHost : 0;
+    if(_poolMaxIdlePerHost == 0)
+        _CloseAllIdleSessions();
 }
 
 Int32 HttpClient::GetPooledSessionCountForTest() const
@@ -588,6 +626,9 @@ LibString HttpClient::_MakePoolKey(const HttpUrl &url) const
 
 bool HttpClient::_TakeIdleSession(const LibString &key, UInt64 &sessionId, UInt64 &pollerId)
 {
+    if(_poolMaxIdlePerHost <= 0)
+        return false;
+
     auto iter = _idleSessions.find(key);
     if(iter == _idleSessions.end())
         return false;
@@ -597,6 +638,7 @@ bool HttpClient::_TakeIdleSession(const LibString &key, UInt64 &sessionId, UInt6
     {
         auto item = sessions.back();
         sessions.pop_back();
+        _idleSessionKeys.erase(item._sessionId);
 
         if(!_sessionBridge || !_sessionBridge->GetSessionInfo(item._sessionId))
             continue;
@@ -639,13 +681,37 @@ void HttpClient::_ReturnIdleSession(const LibString &key, UInt64 sessionId, UInt
     item._pollerId = pollerId;
     item._lastUsedMs = LibTime::NowMilliTimestamp();
     sessions.push_back(item);
+    _idleSessionKeys[sessionId] = key;
 }
 
 void HttpClient::_RemoveIdleSession(UInt64 sessionId)
 {
-    for(auto &iter : _idleSessions)
+    auto keyIter = _idleSessionKeys.find(sessionId);
+    if(keyIter != _idleSessionKeys.end())
     {
-        auto &sessions = iter.second;
+        auto hostIter = _idleSessions.find(keyIter->second);
+        if(hostIter != _idleSessions.end())
+        {
+            auto &sessions = hostIter->second;
+            for(auto sessionIter = sessions.begin(); sessionIter != sessions.end(); ++sessionIter)
+            {
+                if(sessionIter->_sessionId == sessionId)
+                {
+                    sessions.erase(sessionIter);
+                    break;
+                }
+            }
+            if(sessions.empty())
+                _idleSessions.erase(hostIter);
+        }
+        _idleSessionKeys.erase(keyIter);
+        return;
+    }
+
+    // 兼容未建索引的旧条目, 正常路径由上面的 O(1) 索引处理
+    for(auto iter = _idleSessions.begin(); iter != _idleSessions.end();)
+    {
+        auto &sessions = iter->second;
         for(auto sessionIter = sessions.begin(); sessionIter != sessions.end();)
         {
             if(sessionIter->_sessionId == sessionId)
@@ -653,6 +719,10 @@ void HttpClient::_RemoveIdleSession(UInt64 sessionId)
             else
                 ++sessionIter;
         }
+        if(sessions.empty())
+            iter = _idleSessions.erase(iter);
+        else
+            ++iter;
     }
 }
 
@@ -662,20 +732,25 @@ void HttpClient::_CleanupIdleSessions()
         return;
 
     const Int64 now = LibTime::NowMilliTimestamp();
-    for(auto &iter : _idleSessions)
+    for(auto iter = _idleSessions.begin(); iter != _idleSessions.end();)
     {
-        auto &sessions = iter.second;
+        auto &sessions = iter->second;
         for(auto sessionIter = sessions.begin(); sessionIter != sessions.end();)
         {
             if((now - sessionIter->_lastUsedMs) > _poolIdleTimeoutMs)
             {
                 _sessionBridge->CloseSession(sessionIter->_sessionId);
+                _idleSessionKeys.erase(sessionIter->_sessionId);
                 sessionIter = sessions.erase(sessionIter);
                 continue;
             }
 
             ++sessionIter;
         }
+        if(sessions.empty())
+            iter = _idleSessions.erase(iter);
+        else
+            ++iter;
     }
 }
 
@@ -690,6 +765,7 @@ void HttpClient::_CloseAllIdleSessions()
         }
     }
     _idleSessions.clear();
+    _idleSessionKeys.clear();
 }
 
 void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, HttpResponse *response)
@@ -707,7 +783,7 @@ void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::R
         if(pending->_reusable && !_closing && _keepAlivePool)
         {
             // 可复用: 放回连接池, 省掉下次的 TCP/TLS 握手
-            _ReturnIdleSession(_MakePoolKey(pending->_url), pending->_sessionId, pending->_pollerId);
+            _ReturnIdleSession(pending->_poolKey, pending->_sessionId, pending->_pollerId);
         }
         // 关闭中走优雅关闭: 请求不一定已经全部发出, 要等可发送数据排空再关
         else if(_closing)
@@ -743,10 +819,14 @@ void HttpClient::Shutdown()
     
     const std::vector<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> pendings(_active.begin(), _active.end());
     for(auto pending : pendings)
+    {
+        pending->_allowFollow = false;
         _CompleteRequest(pending, Status::Http_SessionClosed);
+    }
 
     if(_sessionBridge)
     {
+        _sessionCloseErrors.clear();
         // 先摘掉所有回调(其中都捕获了 this), 保证释放后网络线程不会再回调本对象
         _sessionBridge->ClearHandlers();
         // 客户端必须优雅关闭: 请求不一定已经全部发出, 要等可发送数据排空再真正关会话
@@ -758,7 +838,7 @@ Int32 HttpClient::Init()
 {
     // 重复 Init 会重建 tls 上下文/session bridge 并重复注册监听, 这里保持幂等
     if(_isInited)
-        return Status::Success;
+        return _closing ? Status::Http_SessionClosed : Status::Success;
 
     if(UNLIKELY(!_pollerMgr))
     {
@@ -766,16 +846,16 @@ Int32 HttpClient::Init()
         return Status::ParamError;
     }
 
-    if(_baseUrl._host.empty())
-    {
-        CLOG_ERROR("url is empty");
-        return Status::ParamError;
-    }
-
     if(_baseUrlErr != Status::Success)
     {
         CLOG_ERROR("url is bad err:%d, baseUrl:%s", _baseUrlErr);
         return _baseUrlErr;
+    }
+
+    if(_baseUrl._host.empty())
+    {
+        CLOG_ERROR("url is empty");
+        return Status::Http_BadUrl;
     }
     
     if(_baseUrl._isTls)
@@ -851,20 +931,35 @@ Int32 HttpClient::Init()
 
 void HttpClient::_OnSessionDestroyEv(LibEvent *ev)
 {
+    if(ev->GetParam(EventParams::SESSION_BRIDGE).AsPtr<ISessionBridge>() != _sessionBridge)
+        return;
+
     auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     auto closeReason = ev->GetParam(EventParams::SESSION_CLOSE_REASON).AsInt32();
     _RemoveIdleSession(sessionId);
 
     auto iter = _sessionRefPending.find(sessionId);
     if(iter == _sessionRefPending.end())
+    {
+        _sessionCloseErrors.erase(sessionId);
         return;
+    }
 
     // 会话被销毁时一并完成 pending: 已发出的请求不应让调用方等满总超时
     auto pending = iter->second;
     _sessionRefPending.erase(iter);
     pending->_sessionId = 0;
 
-    const Int32 errCode = (closeReason != Status::Success) ? closeReason : Status::Http_SessionClosed;
+    Int32 errCode = Status::Http_SessionClosed;
+    auto errorIter = _sessionCloseErrors.find(sessionId);
+    if(errorIter != _sessionCloseErrors.end())
+    {
+        errCode = errorIter->second;
+        _sessionCloseErrors.erase(errorIter);
+    }
+
+    // SESSION_CLOSE_REASON 是 CloseSessionInfo 枚举/位图, 不是 Status; 对外统一为会话关闭
+    CLOG_DEBUG("http session destroyed session:%llu close reason:%d", sessionId, closeReason);
     _CompleteRequest(pending, errCode);
 }
 
@@ -902,8 +997,11 @@ void HttpClient::_OnStackClosed(UInt64 sessionId, Int32 errCode)
         _sessionRefPending.erase(iter);
         pending->_sessionId = 0;
 
-        // 透传具体解析/传输错误(如超出 maxBodyBytes), 不要一律改成 SessionClosed
-        _CompleteRequest(pending, (errCode != Status::Success) ? errCode : Status::Http_SessionClosed);
+        // 仅透传 HTTP 协议栈明确产生的 Status; 小型 close reason/位图统一映射为 SessionClosed
+        const bool isHttpError = (errCode >= Status::Http_HeaderTooLarge) && (errCode <= Status::Http_Overload);
+        const Int32 mappedErr = isHttpError ? errCode : Status::Http_SessionClosed;
+        _sessionCloseErrors[sessionId] = mappedErr;
+        _CompleteRequest(pending, mappedErr);
     }
 }
 
@@ -933,17 +1031,42 @@ Int32 HttpClient::_ResolveRequestUrl(HttpRequest *request, HttpUrl &out)
 {
     if(!request)
         return Status::ParamError;
-    const LibString &requestPath = request->GetPath();
-    if(requestPath.find("://") != LibString::npos)
+    LibString requestPath = request->GetPath();
+    const auto schemePos = requestPath.find("://");
+    const LibString requestScheme = (schemePos == LibString::npos) ? LibString()
+        : LibString(requestPath.substr(0, schemePos)).tolower();
+    if((requestScheme == "http") || (requestScheme == "https"))
     {
         const Int32 err = HttpUrl::Parse(requestPath, out, false);
         if(err != Status::Success)
             return err;
+        LibString mergedQuery = out._query;
+        if(!request->GetQuery().empty())
+        {
+            if(!mergedQuery.empty())
+                mergedQuery.AppendData("&");
+            mergedQuery.AppendData(request->GetQuery());
+        }
         request->SetPath(out._path);
-        request->SetQuery(out._query);
+        request->SetQuery(mergedQuery);
     }
     else
     {
+        const auto inlineQueryPos = requestPath.find('?');
+        if(inlineQueryPos != LibString::npos)
+        {
+            LibString mergedQuery = requestPath.substr(inlineQueryPos + 1);
+            requestPath = requestPath.substr(0, inlineQueryPos);
+            request->SetPath(requestPath);
+            if(!request->GetQuery().empty())
+            {
+                if(!mergedQuery.empty())
+                    mergedQuery.AppendData("&");
+                mergedQuery.AppendData(request->GetQuery());
+            }
+            request->SetQuery(mergedQuery);
+        }
+
         if(_baseUrlErr != Status::Success)
             return _baseUrlErr;
         out = _baseUrl;
@@ -962,6 +1085,30 @@ Int32 HttpClient::_ResolveRequestUrl(HttpRequest *request, HttpUrl &out)
             request->SetPath(path);
         }
     }
+    // out 必须表示实际 request-target(含 GET AddParam 编码), 后续重定向/重试都以此为当前 hop
+    const LibString actualTarget = request->BuildRequestTarget();
+    const auto actualQueryPos = actualTarget.find('?');
+    out._path = actualTarget;
+    out._query.clear();
+    if(actualQueryPos != LibString::npos)
+    {
+        out._path = actualTarget.substr(0, actualQueryPos);
+        out._query = actualTarget.substr(actualQueryPos + 1);
+    }
+
+    const auto hasControlCharacter = [](const LibString &value)
+    {
+        for(UInt64 idx = 0; idx < value.size(); ++idx)
+        {
+            const unsigned char ch = static_cast<unsigned char>(value[idx]);
+            if((ch <= 0x20) || (ch == 0x7f))
+                return true;
+        }
+        return false;
+    };
+    if(hasControlCharacter(request->GetPath()) || hasControlCharacter(request->GetQuery()))
+        return Status::Http_BadUrl;
+
     // 单请求可以用完整 url 覆盖基础 url, 但 TLS 上下文只在 Init 时按基础 url 创建
     if(out._isTls && !_tlsContext)
     {
@@ -984,10 +1131,10 @@ Int32 HttpClient::_ResolveRequestUrl(HttpRequest *request, HttpUrl &out)
 
 CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending)
 {
-    // 捕获 bridge 而不是每次走 this->_sessionBridge: client 析构后 bridge 由延迟释放保证活到
-    // 所有会话关闭与驱动协程退出, 本协程恢复时只碰 bridge/pending 就不会踩到已释放的 client
+    // driver 计数由投递方登记/反登记; 协程恢复后若 pending 已完成, 只允许访问 bridge/pending
     auto *bridge = _sessionBridge;
-    bridge->AddDriver();
+    const Int64 closeCheckIntervalMs = _closeCheckIntervalMs;
+    const Int64 closeMaxWaitMs = _closeMaxWaitMs;
 
     do
     {
@@ -999,8 +1146,7 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
         {
             UInt64 pooledSessionId = 0;
             UInt64 pooledPollerId = 0;
-            const LibString poolKey = _MakePoolKey(pending->_url);
-            if(_TakeIdleSession(poolKey, pooledSessionId, pooledPollerId))
+            if(_TakeIdleSession(pending->_poolKey, pooledSessionId, pooledPollerId))
             {
                 pending->_sessionId = pooledSessionId;
                 pending->_pollerId = pooledPollerId;
@@ -1031,7 +1177,7 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
         {
             // 请求可能还有数据没发完, 走优雅关闭
             if(connectResult._errCode == Status::Success)
-                bridge->CloseSessionGracefully(connectResult._sessionId, _closeCheckIntervalMs, _closeMaxWaitMs);
+                bridge->CloseSessionGracefully(connectResult._sessionId, closeCheckIntervalMs, closeMaxWaitMs);
 
             CLOG_DEBUG("http pending request is completed url:%s", pending->_url.ToString().c_str());
             break;
@@ -1104,7 +1250,6 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
         pending->_handshakeLocker = NULL;
     }
 
-    bridge->RemoveDriver();
     co_return;
 }
 

@@ -100,9 +100,8 @@ Int32 HttpSessionStateComp::_OnStart()
     if(UNLIKELY(!_impl) || (_impl->_mode != HttpStackMode::Server) || !_tcpPollerMgr || !_session || _impl->_readTimer)
         return Status::Success;
 
-    const Int64 timeoutMs = (_impl->_readHeaderTimeoutMs > 0) ? _impl->_readHeaderTimeoutMs
-        : ((_impl->_readBodyTimeoutMs > 0) ? _impl->_readBodyTimeoutMs : _impl->_idleTimeoutMs);
-    if(timeoutMs <= 0)
+    // header=0 表示 header 阶段不限制; body 超时时器等进入 body 阶段后再启动
+    if((_impl->_readHeaderTimeoutMs <= 0) && (_impl->_readBodyTimeoutMs <= 0) && (_impl->_idleTimeoutMs <= 0))
         return Status::Success;
 
     auto *timer = LibTimer::NewThreadLocal_LibTimer();
@@ -128,7 +127,8 @@ Int32 HttpSessionStateComp::_OnStart()
     });
 
     state->_readTimer = timer;
-    timer->Schedule(TimeSlice::FromMilliSeconds(timeoutMs));
+    if(_impl->_readHeaderTimeoutMs > 0)
+        timer->Schedule(TimeSlice::FromMilliSeconds(_impl->_readHeaderTimeoutMs));
     return Status::Success;
 }
 
@@ -157,21 +157,43 @@ void HttpSessionStateComp::_OnWillClose()
 
     auto &closeReasonInfo = _session->GetCloseInfo();
     const auto closeReason = static_cast<Int32>(closeReasonInfo.GetReason());
-    Int32 err = closeReason;
+    const bool cleanRemoteClose = closeReason == (1 << CloseSessionInfo::REMOTE_DISONNECT);
+    const bool canCompleteEof = cleanRemoteClose && (_impl->_lastProtocolError == Status::Success)
+        && (!_impl->_useTls || (_impl->_handshaked && _impl->_peerCloseNotifyReceived));
+    Int32 err = (_impl->_lastProtocolError != Status::Success) ? _impl->_lastProtocolError
+        : ((closeReason != 0) ? closeReason : Status::Http_SessionClosed);
     auto sessionId = _session->GetId();
     auto httpStack = kernel::KernelCastTo<HttpProtocolStack>(stack);
     auto packetHandler = httpStack->GetPacketHandler();
-    if(LIKELY(packetHandler))
+    if(LIKELY(packetHandler) && canCompleteEof)
     {
         HttpMessage *message = NULL;
         err = _impl->_parser->FinishEof(message);
         if(message)
         {
-            auto *packet = LibPacket::New_LibPacket();
-            packet->SetSessionId(sessionId);
-            packet->SetOpcode(HttpOpcode::Message);
-            packet->SetCoder(message);
-            packetHandler->Invoke(packet);
+            bool bodyAllowed = !_impl->_parser->IsHeadResponse();
+            if(bodyAllowed)
+            {
+                if(auto *response = dynamic_cast<HttpResponse *>(message))
+                {
+                    const Int32 status = response->GetStatusCode();
+                    bodyAllowed = !(((status >= 100) && (status < 200)) || (status == HttpStatusCode::NoContent)
+                        || (status == HttpStatusCode::NotModified));
+                }
+            }
+            err = httpStack->PostProcessMessage(message, bodyAllowed);
+            if(err == Status::Success)
+            {
+                auto *packet = LibPacket::New_LibPacket();
+                packet->SetSessionId(sessionId);
+                packet->SetOpcode(HttpOpcode::Message);
+                packet->SetCoder(message);
+                packetHandler->Invoke(packet);
+            }
+            else
+            {
+                message->Release();
+            }
         }
 
         if((err == Status::Success) && (closeReason != Status::Success))

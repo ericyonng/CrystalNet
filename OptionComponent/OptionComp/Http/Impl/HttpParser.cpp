@@ -28,10 +28,12 @@
 
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpParser.h>
+#include <OptionComp/Http/Impl/HttpUrl.h>
 #include <string>
 #include <vector>
 #include <kernel/common/macro.h>
 #include <charconv>
+#include <cstring>
 #include <string_view>
 #include <algorithm>
 
@@ -46,6 +48,31 @@ namespace
         while(!value.empty() && (value.back() == ' ' || value.back() == '\t'))
             value.remove_suffix(1);
         return value;
+    }
+
+    static bool IsHttpToken(std::string_view value)
+    {
+        if(value.empty())
+            return false;
+        static const char *separators = "()<>@,;:\\\"/[]?={} \t";
+        for(unsigned char ch : value)
+        {
+            if((ch <= 0x20) || (ch >= 0x7f) || (std::strchr(separators, ch) != NULL))
+                return false;
+        }
+        return true;
+    }
+
+    static bool HasInvalidHttpControl(std::string_view value, bool allowTab = false)
+    {
+        for(unsigned char ch : value)
+        {
+            if(allowTab && (ch == '\t'))
+                continue;
+            if((ch < 0x20) || (ch == 0x7f))
+                return true;
+        }
+        return false;
     }
 
     static LibString ToHttpString(std::string_view value)
@@ -368,6 +395,9 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
     if(firstLine.empty() || (firstLine.size() > HttpDefaultLimit::MAX_START_LINE_BYTES))
         return _Fail(Status::Http_BadMessage);
 
+    LibString absoluteQuery;
+    LibString absoluteAuthority;
+    LibString absoluteScheme;
     if(_mode == HttpStackMode::Server)
     {
         const auto firstSpace = firstLine.find(' ');
@@ -383,12 +413,44 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         if((version != "HTTP/1.1") && (version != "HTTP/1.0"))
             return _Fail(Status::Http_BadMessage);
 
-        // 代理可能用 absolute-form(http://host[:port]/path), 只取 path 部分做路由
+        if(HasInvalidHttpControl(target) || (target.find(' ') != std::string_view::npos))
+            return _Fail(Status::Http_BadMessage);
+
+        // absolute-form 只允许 http/https 且 scheme 必须位于起始位置; query 中的 :// 不参与判断
+        bool absoluteForm = false;
         if(const auto schemePos = target.find("://"); schemePos != std::string_view::npos)
         {
-            const auto pathPos = target.find('/', schemePos + 3);
-            target = (pathPos == std::string_view::npos) ? std::string_view("/") : target.substr(pathPos);
+            const auto scheme = ToHttpString(target.substr(0, schemePos)).tolower();
+            absoluteForm = (scheme == "http") || (scheme == "https");
+            if(absoluteForm)
+            {
+                HttpUrl parsedAbsolute;
+                if(HttpUrl::Parse(ToHttpString(target), parsedAbsolute, false) != Status::Success)
+                    return _Fail(Status::Http_BadMessage);
+                absoluteAuthority = parsedAbsolute.MakeHostHeader();
+                absoluteScheme = parsedAbsolute._scheme;
+
+                const auto authorityBegin = schemePos + 3;
+                const auto pathPos = target.find('/', authorityBegin);
+                const auto authorityQueryPos = target.find('?', authorityBegin);
+                if((pathPos == std::string_view::npos)
+                    || ((authorityQueryPos != std::string_view::npos) && (authorityQueryPos < pathPos)))
+                {
+                    if(authorityQueryPos != std::string_view::npos)
+                        absoluteQuery = ToHttpString(target.substr(authorityQueryPos + 1));
+                    target = std::string_view("/");
+                }
+                else
+                {
+                    target = target.substr(pathPos);
+                }
+            }
         }
+
+        if((target == "*") && (method != HttpMethodType::Options))
+            return _Fail(Status::Http_BadMessage);
+        if(!absoluteForm && (target != "*") && (target.front() != '/'))
+            return _Fail(Status::Http_BadMessage);
 
         const auto queryPos = target.find('?');
         const std::string_view rawPath = (queryPos == std::string_view::npos) ? target : target.substr(0, queryPos);
@@ -401,6 +463,8 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         request->SetPath(normalizedPath);
         if(queryPos != std::string_view::npos)
             request->SetQuery(ToHttpString(target.substr(queryPos + 1)));
+        else if(!absoluteQuery.empty())
+            request->SetQuery(absoluteQuery);
         _current = request;
     }
     else
@@ -414,7 +478,7 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
             return _Fail(Status::Http_BadMessage);
         const auto statusText = firstLine.substr(firstSpace + 1, secondSpace == std::string_view::npos ? std::string_view::npos : secondSpace - firstSpace - 1);
         UInt64 status = 0;
-        if(!ParseHttpUInt64(statusText, status) || (status > 999))
+        if((statusText.size() != 3) || !ParseHttpUInt64(statusText, status) || (status < 100) || (status > 999))
             return _Fail(Status::Http_BadMessage);
 
         auto *response = HttpResponse::NewThreadLocal_HttpResponse();
@@ -435,18 +499,19 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         const auto colon = line.find(':');
         if(colon == std::string_view::npos || colon == 0)
             return _Fail(Status::Http_BadMessage);
-        const auto name = TrimHttpOws(line.substr(0, colon));
+        const auto name = line.substr(0, colon);
         const auto value = TrimHttpOws(line.substr(colon + 1));
-        if(name.empty())
+        if(!IsHttpToken(name) || HasInvalidHttpControl(value, true))
             return _Fail(Status::Http_BadMessage);
 
-        // 重复的 content-length/transfer-encoding 是请求走私向量, 直接拒
+        // 重复 CL/TE/Host 会造成前后端解释歧义, 直接拒绝
         const LibString headerName = ToHttpString(name);
         if(const auto lowerName = headerName.tolower();
-            ((lowerName == "content-length") || (lowerName == "transfer-encoding")) && _current->GetHeader(headerName))
+            (((lowerName == "content-length") || (lowerName == "transfer-encoding")
+                || ((_mode == HttpStackMode::Server) && (lowerName == "host"))) && _current->GetHeader(headerName)))
             return _Fail(Status::Http_BadMessage);
 
-        _current->SetHeader(headerName, ToHttpString(value));
+        _current->AddHeader(headerName, ToHttpString(value));
         if(lineEnd == std::string_view::npos)
             break;
         headers.remove_prefix(lineEnd + 2);
@@ -454,9 +519,29 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
 
     _Consume(headerEnd + 4 - _readPos);
 
-    // HTTP/1.1 请求必须带 Host
-    if((_mode == HttpStackMode::Server) && (_current->GetVersion() == "HTTP/1.1") && !_current->GetHeader("host"))
-        return _Fail(Status::Http_BadMessage);
+    // Host 存在时各版本都做语法校验; absolute-form 必须提供一致的 Host
+    if(_mode == HttpStackMode::Server)
+    {
+        const auto *host = _current->GetHeader("host");
+        if(!absoluteAuthority.empty() && !host)
+            return _Fail(Status::Http_BadMessage);
+        if(host)
+        {
+            if(host->empty() || (host->find_first_of(" \t/\\@,#?") != LibString::npos))
+                return _Fail(Status::Http_BadMessage);
+
+            HttpUrl parsedHost;
+            const LibString scheme = absoluteScheme.empty() ? LibString("http") : absoluteScheme;
+            if(HttpUrl::Parse(scheme + "://" + *host + "/", parsedHost, false) != Status::Success)
+                return _Fail(Status::Http_BadMessage);
+            if(!absoluteAuthority.empty() && (parsedHost.MakeHostHeader().tolower() != absoluteAuthority.tolower()))
+                return _Fail(Status::Http_BadMessage);
+        }
+        else if(_current->GetVersion() == "HTTP/1.1")
+        {
+            return _Fail(Status::Http_BadMessage);
+        }
+    }
 
     UInt64 contentLength = 0;
     bool hasContentLength = false;
@@ -466,20 +551,22 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         if(!ParseHttpUInt64(text, contentLength))
             return _Fail(Status::Http_BadMessage);
         hasContentLength = true;
-        if(contentLength > _maxBodyBytes)
-            return _Fail(Status::Http_BodyTooLarge);
     }
 
     bool chunked = false;
     if(auto transfer = _current->GetHeader("transfer-encoding"))
     {
-        const LibString value = transfer->tolower();
-        chunked = value.find("chunked") != LibString::npos;
+        if(_current->GetVersion() == "HTTP/1.0")
+            return _Fail(Status::Http_UnsupportedBody);
+        // 当前实现只支持唯一且最终的 chunked coding, 拒绝子串/多 coding 造成的分帧歧义
+        chunked = transfer->tolower() == "chunked";
         if(!chunked)
             return _Fail(Status::Http_UnsupportedBody);
     }
     if(chunked && hasContentLength)
         return _Fail(Status::Http_BadMessage);
+    if(chunked)
+        _current->SetChunked(true);
 
     bool responseWithoutBody = false;
     if(_mode == HttpStackMode::Client)
@@ -489,9 +576,12 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         responseWithoutBody = _headResponse || ((status >= 100) && (status < 200)) || (status == HttpStatusCode::NoContent) || (status == HttpStatusCode::NotModified);
     }
 
+    if(!responseWithoutBody && hasContentLength && (contentLength > _maxBodyBytes))
+        return _Fail(Status::Http_BodyTooLarge);
+
     if(auto expect = _current->GetHeader("expect"))
     {
-        if((_mode == HttpStackMode::Server) && (expect->tolower() == "100-continue") && (chunked || (hasContentLength && contentLength != 0)))
+        if((_mode == HttpStackMode::Server) && (_current->GetVersion() == "HTTP/1.1") && (expect->tolower() == "100-continue") && (chunked || (hasContentLength && contentLength != 0)))
             _expect100Continue = true;
     }
 
@@ -515,6 +605,7 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
     }
     else
     {
+        static_cast<HttpResponse *>(_current)->SetEofDelimited(true);
         _stage = EofBody;
     }
     return Status::Success;
@@ -540,10 +631,12 @@ Int32 HttpParser::_ParseChunkSize()
     const auto lineEnd = _buffer.find("\r\n", _readPos);
     if(lineEnd == LibString::npos)
     {
-        if(_Remaining() > HttpDefaultLimit::MAX_CHUNKED_LINE_BYTES)
+        if((_Remaining() > HttpDefaultLimit::MAX_CHUNKED_LINE_BYTES))
             return _Fail(Status::Http_BadMessage);
         return Status::Success;
     }
+    if((lineEnd - _readPos) > HttpDefaultLimit::MAX_CHUNKED_LINE_BYTES)
+        return _Fail(Status::Http_BadMessage);
     std::string_view line(_ReadBegin(), lineEnd - _readPos);
     const auto extension = line.find(';');
     if(extension != std::string_view::npos)

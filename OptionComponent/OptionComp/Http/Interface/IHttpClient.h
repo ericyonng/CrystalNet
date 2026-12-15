@@ -61,6 +61,8 @@ public:
     
     // 设置请求超时
     virtual void SetTimeout(const TimeSlice &timeout) = 0;
+    // 单个 client 的最大在途请求数, 默认 1024; 达到上限快速返回 Http_Overload
+    virtual void SetMaxInFlightRequests(Int32 maxInFlightRequests) = 0;
     // 域名解析IP优先级, 取值见 KERNEL_NS::AddrIpConfig::IpPreference, 默认 Ipv4First(ipv4优先, 解析不到回退ipv6)
     virtual void SetIpPreference(Int32 preference) = 0;
     // true表示域名只解析ipv4, false恢复默认策略
@@ -76,6 +78,11 @@ public:
     // http请求
     virtual CoTask<HttpResult> Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req) = 0;
 
+    // 测试优雅关闭的等待间隔与兜底时间
+    virtual void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs) = 0;
+
+    // 关闭未决请求并停止接受新请求; 非阻塞, 必须在 owner poller 调用
+    virtual void Shutdown() = 0;
     virtual void Release() = 0;
 };
 

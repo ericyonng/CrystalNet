@@ -54,6 +54,8 @@ struct HttpSessionContext
     bool _timedOut = false;
     // handler 执行超时定时器(owner poller)
     LibTimer *_handlerTimer = NULL;
+    // 队列及当前 handler 持有的请求 body 字节数
+    UInt64 _bufferedBodyBytes = 0;
     std::deque<HttpRequest *> _requests;
 };
 

@@ -42,9 +42,13 @@ class HttpResponse : public HttpMessage
     
 public:
     HttpResponse();
+    HttpResponse(const HttpResponse &other);
+    HttpResponse &operator=(const HttpResponse &other);
+    HttpResponse(HttpResponse &&other) noexcept;
+    HttpResponse &operator=(HttpResponse &&other) noexcept;
     ~HttpResponse() override;
 
-    // 接管另一个响应的内容(移动字段, 源对象清空), 避免整包拷贝
+    // 接管另一个响应的内容(移动字段, 源对象变为可安全析构状态), 避免整包拷贝
     void TakeFrom(HttpResponse &other);
 
     virtual void Release() override;
@@ -55,13 +59,17 @@ public:
     const LibString &GetReason() const;
     void SetSuppressBody(bool suppress);
     bool IsSuppressBody() const;
+    // 传输层分帧标记: 无 CL/TE 的响应只能由 EOF 定界, 完成后不可复用连接
+    void SetEofDelimited(bool eofDelimited) { _eofDelimited = eofDelimited; }
+    bool IsEofDelimited() const { return _eofDelimited; }
     LibString Serialize() const override;
     // 只序列化 head(含 Content-Length/Transfer-Encoding), body 由调用方分两次写
     LibString SerializeHead() const;
     bool Encode(LibStream<_Build::MT> &stream) const override;
     bool Encode(LibStream<_Build::TL> &stream) const override;
 
-    // 流式响应体: producer 每次产出一块(空块表示结束), 由 SendHttpMsg 按 chunked 分块发送
+    // 流式响应体: producer 每次产出一块(空块表示结束), 由 SendHttpMsg 按 chunked 分块发送。
+    // 组件接管 stream 所有权, 替换/置空/析构时 Release; 移动转移所有权, 普通拷贝不复制流。
     using BodyStream = IDelegate<Int32, LibString &>;
     void SetBodyStream(BodyStream *stream);
     BodyStream *GetBodyStream() const;
@@ -70,6 +78,7 @@ private:
     Int32 _statusCode;
     LibString _reason;
     bool _suppressBody;
+    bool _eofDelimited = false;
     BodyStream *_bodyStream = NULL;
 
     void _CollectParams(std::map<LibString, LibString> &out) const override;

@@ -35,6 +35,7 @@
 #include <kernel/comp/NetEngine/Protocol/ICoder.h>
 #include <kernel/comp/LibString.h>
 #include <map>
+#include <vector>
 
 KERNEL_BEGIN
 
@@ -44,6 +45,10 @@ class HttpMessage : public ICoder
     
 public:
     HttpMessage();
+    HttpMessage(const HttpMessage &) = default;
+    HttpMessage &operator=(const HttpMessage &) = default;
+    HttpMessage(HttpMessage &&other) noexcept;
+    HttpMessage &operator=(HttpMessage &&other) noexcept;
     ~HttpMessage() override;
 
     bool Encode(LibStream<_Build::MT> &stream) const override;
@@ -56,10 +61,15 @@ public:
     void SetVersion(const LibString &version);
     const LibString &GetVersion() const;
     void SetHeader(const LibString &name, const LibString &value);
+    // 追加同名 header(如 Set-Cookie); SetHeader 则替换同名 header 的全部值
+    void AddHeader(const LibString &name, const LibString &value);
     const LibString *GetHeader(const LibString &name) const;
+    std::vector<LibString> GetHeaderAll(const LibString &name) const;
     bool RemoveHeader(const LibString &name);
+    // 仅返回每个 header 名的主值 map, 不含 AddHeader 附加值; 完整多值场景用 GetHeaderAll
     const std::map<LibString, LibString> &GetHeaders() const;
     void SetBody(const LibString &body);
+    void SetBody(LibString &&body);
     void SetBody(const Byte8 *data, UInt64 len);
     void AppendBody(const Byte8 *data, UInt64 len);
     const LibString &GetBody() const;
@@ -70,7 +80,7 @@ public:
 
     // 统一参数读取(已解码, 惰性 + 缓存; 服务端/客户端均在 I/O 线程收包完成时预解析):
     // - HttpRequest : query + urlencoded/multipart 表单体 + 本地 AddParam
-    // - HttpResponse: urlencoded 表单体响应
+    // - HttpResponse: urlencoded 表单体响应 / JSON 顶层字段响应
     // 同名参数 body 覆盖 query; 未找到返回 NULL; 原始串仍可用 GetQuery/GetBody/ParseMultipart
     const LibString *GetParam(const LibString &key) const;
     bool HasParam(const LibString &key) const;
@@ -80,12 +90,13 @@ public:
 
 protected:
     // emitContentLength: 该状态允许携带 Content-Length(HEAD 为 true, 204/304 为 false)
-    LibString _BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength = true, bool includeBody = true) const;
+    LibString _BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength = true, bool includeBody = true
+        , const LibString *bodyOverride = NULL, const LibString *contentTypeOverride = NULL) const;
     static LibString _NormalizeHeaderName(const LibString &name);
     // 剥离 CR/LF, 防止 header 名/值/状态短语造成报文拆分注入
     static LibString _StripCrlf(const LibString &value);
     // header/body 被修改时清理派生缓存(如参数解析缓存)
-    virtual void _OnMessageChanged() {}
+    virtual void _OnMessageChanged() { _InvalidateParams(); _keepAliveState = KeepAliveState::Unknown; }
     // 派生类向参数表追加键值(基类保证已清空)
     virtual void _CollectParams(std::map<LibString, LibString> &out) const {}
     // 解析 urlencoded 串进 map: 已解码('+'->空格, %XX); overrideExisting=false 时同键首现优先
@@ -101,8 +112,16 @@ protected:
     mutable bool _paramsParsed = false;
 
 protected:
+    enum class KeepAliveState : Int32
+    {
+        Unknown = 0,
+        Yes = 1,
+        No = 2,
+    };
+    mutable KeepAliveState _keepAliveState = KeepAliveState::Unknown;
     LibString _version;
     std::map<LibString, LibString> _headers;
+    std::map<LibString, std::vector<LibString>> _additionalHeaders;
     LibString _body;
     bool _chunked;
 };

@@ -44,6 +44,30 @@ HttpMessage::HttpMessage()
 
 HttpMessage::~HttpMessage() = default;
 
+HttpMessage::HttpMessage(HttpMessage &&other) noexcept
+{
+    *this = std::move(other);
+}
+
+HttpMessage &HttpMessage::operator=(HttpMessage &&other) noexcept
+{
+    if(this == &other)
+        return *this;
+
+    _version = std::move(other._version);
+    _headers = std::move(other._headers);
+    _additionalHeaders = std::move(other._additionalHeaders);
+    _body = std::move(other._body);
+    _chunked = other._chunked;
+    _parsedParams = std::move(other._parsedParams);
+    _paramsParsed = other._paramsParsed;
+
+    other._chunked = false;
+    other._paramsParsed = false;
+    other._parsedParams.clear();
+    return *this;
+}
+
 bool HttpMessage::Encode(LibStream<_Build::MT> &stream) const
 {
     const LibString data = Serialize();
@@ -225,12 +249,26 @@ const std::map<LibString, LibString> &HttpMessage::GetParams() const
     return _parsedParams;
 }
 
-void HttpMessage::SetVersion(const LibString &version) { _version = version; }
+void HttpMessage::SetVersion(const LibString &version) { _version = version; _keepAliveState = KeepAliveState::Unknown; }
 const LibString &HttpMessage::GetVersion() const { return _version; }
 
 void HttpMessage::SetHeader(const LibString &name, const LibString &value)
 {
-    _headers[_NormalizeHeaderName(_StripCrlf(name))] = _StripCrlf(value);
+    const LibString normalizedName = _NormalizeHeaderName(_StripCrlf(name));
+    _headers[normalizedName] = _StripCrlf(value);
+    _additionalHeaders.erase(normalizedName);
+    _OnMessageChanged();
+}
+
+void HttpMessage::AddHeader(const LibString &name, const LibString &value)
+{
+    const LibString normalizedName = _NormalizeHeaderName(_StripCrlf(name));
+    const LibString normalizedValue = _StripCrlf(value);
+    auto iter = _headers.find(normalizedName);
+    if(iter == _headers.end())
+        _headers[normalizedName] = normalizedValue;
+    else
+        _additionalHeaders[normalizedName].push_back(normalizedValue);
     _OnMessageChanged();
 }
 
@@ -240,9 +278,27 @@ const LibString *HttpMessage::GetHeader(const LibString &name) const
     return iter == _headers.end() ? NULL : &iter->second;
 }
 
+std::vector<LibString> HttpMessage::GetHeaderAll(const LibString &name) const
+{
+    std::vector<LibString> values;
+    const LibString normalizedName = _NormalizeHeaderName(_StripCrlf(name));
+    auto iter = _headers.find(normalizedName);
+    if(iter == _headers.end())
+        return values;
+
+    values.push_back(iter->second);
+    auto additional = _additionalHeaders.find(normalizedName);
+    if(additional != _additionalHeaders.end())
+        values.insert(values.end(), additional->second.begin(), additional->second.end());
+    return values;
+}
+
 bool HttpMessage::RemoveHeader(const LibString &name)
 {
-    const bool removed = _headers.erase(_NormalizeHeaderName(_StripCrlf(name))) != 0;
+    const LibString normalizedName = _NormalizeHeaderName(_StripCrlf(name));
+    const bool removedPrimary = _headers.erase(normalizedName) != 0;
+    const bool removedAdditional = _additionalHeaders.erase(normalizedName) != 0;
+    const bool removed = removedPrimary || removedAdditional;
     if(removed)
         _OnMessageChanged();
     return removed;
@@ -253,6 +309,12 @@ const std::map<LibString, LibString> &HttpMessage::GetHeaders() const { return _
 void HttpMessage::SetBody(const LibString &body)
 {
     _body = body;
+    _OnMessageChanged();
+}
+
+void HttpMessage::SetBody(LibString &&body)
+{
+    _body = std::move(body);
     _OnMessageChanged();
 }
 
@@ -282,26 +344,45 @@ void HttpMessage::SetKeepAlive(bool keepAlive)
 
 bool HttpMessage::IsKeepAlive() const
 {
-    auto connection = GetHeader("connection");
-    if(connection)
+    if(_keepAliveState != KeepAliveState::Unknown)
+        return _keepAliveState == KeepAliveState::Yes;
+
+    bool hasKeepAliveToken = false;
+    const auto connectionValues = GetHeaderAll("connection");
+    for(const auto &rawValue : connectionValues)
     {
-        const LibString value = connection->tolower();
-        if(value.find("close") != LibString::npos)
-            return false;
-        if(value.find("keep-alive") != LibString::npos)
-            return true;
+        const LibString value = rawValue.tolower();
+        UInt64 pos = 0;
+        while(pos <= value.size())
+        {
+            const auto comma = value.find(',', pos);
+            LibString token = (comma == LibString::npos) ? value.substr(pos) : value.substr(pos, comma - pos);
+            token.strip();
+            if(token == "close")
+                return false;
+            if(token == "keep-alive")
+                hasKeepAliveToken = true;
+            if(comma == LibString::npos)
+                break;
+            pos = comma + 1;
+        }
     }
-    return _version == "HTTP/1.1";
+
+    _keepAliveState = (hasKeepAliveToken || (_version == "HTTP/1.1")) ? KeepAliveState::Yes : KeepAliveState::No;
+    return _keepAliveState == KeepAliveState::Yes;
 }
 
-LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength, bool includeBody) const
+LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength, bool includeBody
+    , const LibString *bodyOverride, const LibString *contentTypeOverride) const
 {
     LibString out(startLine);
     out.AppendData("\r\n");
 
+    const LibString &body = bodyOverride ? *bodyOverride : _body;
+
     // 分帧归一化: Content-Length 与 Transfer-Encoding 只能二选一(RFC 7230 3.3.3),
     // TE 只允许 chunked; 两者同时出现是请求/响应走私向量, 这里强制纠正为 chunked
-    bool bodyAllowedChunked = _chunked;
+    bool bodyAllowedChunked = _chunked && (_version == "HTTP/1.1");
     bool hasContentLength = false;
     for(const auto &iter : _headers)
     {
@@ -310,11 +391,13 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, 
             hasContentLength = true;
             continue;
         }
+        if(contentTypeOverride && (iter.first == "content-type"))
+            continue;
 
         if(iter.first == "transfer-encoding")
         {
             const LibString value = iter.second.tolower();
-            if(value.find("chunked") != LibString::npos)
+            if((value == "chunked") && (_version == "HTTP/1.1"))
             {
                 bodyAllowedChunked = true;
             }
@@ -326,11 +409,21 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, 
         }
 
         out.AppendData(iter.first).AppendData(": ").AppendData(iter.second).AppendData("\r\n");
+        auto additional = _additionalHeaders.find(iter.first);
+        if(additional != _additionalHeaders.end())
+        {
+            for(const auto &value : additional->second)
+                out.AppendData(iter.first).AppendData(": ").AppendData(value).AppendData("\r\n");
+        }
     }
+
+    if(contentTypeOverride && !contentTypeOverride->empty())
+        out.AppendData("content-type: ").AppendData(*contentTypeOverride).AppendData("\r\n");
 
     if(bodyAllowedChunked)
     {
-        if(bodyAllowed)
+        // HEAD 保留 chunked 元数据但不发送 body; 204/304 不输出分帧头
+        if(bodyAllowed || emitContentLength)
             out.AppendData("Transfer-Encoding: chunked\r\n");
     }
     else if(emitContentLength)
@@ -344,16 +437,16 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, 
                     continue;
 
                 const auto handlerLength = ::strtoull(iter.second.c_str(), NULL, 10);
-                if(handlerLength != static_cast<UInt64>(_body.size()))
+                if(handlerLength != static_cast<UInt64>(body.size()))
                 {
                     CLOG_WARN("response content-length mismatch handler:%llu body:%llu, use body size"
-                        , static_cast<UInt64>(handlerLength), static_cast<UInt64>(_body.size()));
+                        , static_cast<UInt64>(handlerLength), static_cast<UInt64>(body.size()));
                 }
                 break;
             }
         }
 
-        out.AppendFormat("Content-Length: %llu\r\n", static_cast<UInt64>(_body.size()));
+        out.AppendFormat("Content-Length: %llu\r\n", static_cast<UInt64>(body.size()));
     }
     out.AppendData("\r\n");
 
@@ -362,16 +455,16 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, 
 
     if(bodyAllowedChunked)
     {
-        if(!_body.empty())
+        if(!body.empty())
         {
-            out.AppendFormat("%llx\r\n", static_cast<UInt64>(_body.size()));
-            out.AppendData(_body).AppendData("\r\n");
+            out.AppendFormat("%llx\r\n", static_cast<UInt64>(body.size()));
+            out.AppendData(body).AppendData("\r\n");
         }
         out.AppendData("0\r\n\r\n");
     }
-    else if(!_body.empty())
+    else if(!body.empty())
     {
-        out.AppendData(_body);
+        out.AppendData(body);
     }
     return out;
 }

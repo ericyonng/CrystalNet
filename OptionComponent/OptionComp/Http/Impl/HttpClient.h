@@ -56,15 +56,14 @@ public:
     // 不对外提供切url, 简化
     void SetBaseUrl(const LibString &url);
     void SetTimeout(const TimeSlice &timeout) override;
+    void SetMaxInFlightRequests(Int32 maxInFlightRequests) override;
     void SetIpPreference(Int32 preference) override;
     void SetIpv4Only(bool enable) override;
     void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
     void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) override;
     
-#ifdef ENABLE_TEST_SERVICE
-    void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs);
-#endif
+    void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs) override;
 
     void SetKeepAlivePool(bool enable) override;
     void SetPoolIdleTimeout(Int64 idleTimeoutMs) override;
@@ -78,8 +77,8 @@ public:
 
     bool IsOwnerThread() const;
 
-    // 关闭client, 析构就代表关闭, 对外部不必调用该接口, 以免产生歧义, 增加心智负担
-    void Shutdown();
+    // 关闭client并结束未决请求, 幂等且非阻塞
+    void Shutdown() override;
 
     Int32 Init() override;
 
@@ -122,6 +121,7 @@ private:
     HttpUrl _baseUrl;
     Int32 _baseUrlErr = Status::Http_BadUrl;
     TimeSlice _timeout = TimeSlice::FromSeconds(30);
+    Int32 _maxInFlightRequests = 1024;
     // 优先解析ipv4
     Int32 _ipPreference = AddrIpConfig::Ipv4First;
     struct HttpIdleSession
@@ -140,9 +140,12 @@ private:
     Int32 _reusedSessionCount = 0;
     LibTimer *_poolSweepTimer = NULL;
     std::unordered_map<LibString, std::vector<HttpIdleSession>> _idleSessions;
+    std::unordered_map<UInt64, LibString> _idleSessionKeys;
 
     std::set<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> _active;
     std::unordered_map<UInt64, SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> _sessionRefPending;
+    // 协议栈明确错误在 SessionDestroy 事件前到达时保留, 防止被普通 SessionClosed 覆盖
+    std::unordered_map<UInt64, Int32> _sessionCloseErrors;
 };
 
 KERNEL_END

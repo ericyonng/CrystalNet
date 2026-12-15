@@ -75,6 +75,8 @@ public:
     void SetIdleTimeout(Int64 idleTimeoutMs);
     
     Int32 StartTlsClient(UInt64 pollerId, UInt64 sessionId, const LibString &host);
+    // 完整 HTTP 消息统一后处理: gzip 解压与参数预解析, 普通收包和 EOF 收包共用
+    Int32 PostProcessMessage(HttpMessage *message, bool bodyAllowed = true);
     void SetRawSendHandler(RawSendHandler *handler);
     void SetTlsHandshakeHandler(TlsHandshakeHandler *handler);
     void SetPacketHandler(PacketHandler *handler);
@@ -85,6 +87,7 @@ public:
     const PacketHandler *GetPacketHandler() const;
     CloseHandler *GetCloseHandler();
     const CloseHandler *GetCloseHandler() const;
+    Int32 GetPendingIoTaskCount() const { return _pendingIoTasks.load(std::memory_order_acquire); }
 
 private:
     Int32 _DriveHandshake(SessionStateImpl &state);
@@ -115,6 +118,9 @@ private:
     TlsHandshakeHandler *_tlsHandshakeHandler;
     PacketHandler *_packetHandler;
     CloseHandler *_closeHandler;
+
+    // I/O poller 上尚未执行完的协议栈任务, 释放 bridge 前必须等待归零
+    std::atomic<Int32> _pendingIoTasks{0};
 
     // pollermgr
     IPollerMgr *_pollerMgr;

@@ -55,6 +55,7 @@ public:
 public:
     SmartPtr<HttpRequest, AutoDelMethods::Release> _request;
     HttpUrl _url;
+    LibString _poolKey;
     TimeSlice _timeout;
     // 总超时截止时间(毫秒), 连接/握手/等响应共享同一个预算
     Int64 _deadLineMs = 0;
@@ -68,6 +69,8 @@ public:
     bool _reusable = false;
     // 本次请求复用了池会话(发送失败时上层可换新连接重试一次)
     bool _reusedSession = false;
+    // Shutdown 完成 pending 后禁止 Request 再进入重试/重定向循环
+    bool _allowFollow = true;
     HttpResult _result;
 
 private:

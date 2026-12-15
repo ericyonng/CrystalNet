@@ -416,6 +416,7 @@ void ISessionBridge::_OnSessionCreated(PollerEvent *&ev)
     {
         auto event = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_WILL_CREATED);
         event->SetParam(EventParams::SESSION_ID, sessionCreatedEv->_sessionId);
+        event->SetParam(EventParams::SESSION_BRIDGE, this);
         event->SetParam(EventParams::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
         event->SetParam(EventParams::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
         event->SetParam(EventParams::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
@@ -433,6 +434,7 @@ void ISessionBridge::_OnSessionCreated(PollerEvent *&ev)
     // 创建完成
     auto event = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_CREATED);
     event->SetParam(EventParams::SESSION_ID, sessionCreatedEv->_sessionId);
+    event->SetParam(EventParams::SESSION_BRIDGE, this);
     event->SetParam(EventParams::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
     event->SetParam(EventParams::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
     event->SetParam(EventParams::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
@@ -511,6 +513,7 @@ void ISessionBridge::_OnSessionDestroy(PollerEvent *&ev)
     {
         auto event = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_WILL_DESTROY);
         event->SetParam(EventParams::SESSION_ID, destroyEv->_sessionId);
+        event->SetParam(EventParams::SESSION_BRIDGE, this);
         event->SetParam(EventParams::SESSION_CLOSE_REASON, destroyEv->_closeReason);
         event->SetParam(EventParams::SERVICE_ID, destroyEv->_serviceId);
         event->SetParam(EventParams::STUB, destroyEv->_stub);

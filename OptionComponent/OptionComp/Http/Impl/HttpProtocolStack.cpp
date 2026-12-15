@@ -34,6 +34,7 @@
 #include <kernel/comp/NetEngine/LibSocket.h>
 #include <kernel/comp/LibStream.h>
 #include <kernel/comp/LibTime.h>
+#include <kernel/comp/KernelFinally.h>
 #include <kernel/common/macro.h>
 #include <kernel/comp/Log/log.h>
 #include <openssl/err.h>
@@ -168,7 +169,10 @@ Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL
         handledBytes = bytes;
         const Int32 err = _ConsumePlain(*state, data, bytes, session, packetCount, recvPacketsBatch);
         if(err != Status::Success)
+        {
+            state->_lastProtocolError = err;
             CLOG_ERROR_GLOBAL(HttpProtocolStack, "consume plain http fail err:%d, session:%llu", err, state->_sessionId);
+        }
         return err;
     }
 
@@ -184,7 +188,10 @@ Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL
 
     Int32 err = _DriveHandshake(*state);
     if(err != Status::Success)
+    {
+        state->_lastProtocolError = err;
         return err;
+    }
     if(!state->_handshaked)
         return Status::Success;
 
@@ -199,15 +206,73 @@ Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL
             auto len = buffer->GetReadableSize();
             err = _ConsumePlain(*state, reinterpret_cast<const Byte8 *>(buffer->GetReadBegin()), static_cast<UInt64>(len), session, packetCount, recvPacketsBatch);
             if(err != Status::Success)
+            {
+                state->_lastProtocolError = err;
                 return err;
+            }
             
             buffer->ShiftReadPos(len);
+            buffer->Reset(); // 明文已全部消费, 回卷写位置以支持单次解析超过 16KB
             continue;
         }
 
         const Int32 sslErr = SSL_get_error(state->_ssl, readBytes);
-        if((sslErr == SSL_ERROR_WANT_READ) || (sslErr == SSL_ERROR_WANT_WRITE) || (sslErr == SSL_ERROR_ZERO_RETURN))
+        if(sslErr == SSL_ERROR_ZERO_RETURN)
+        {
+            state->_peerCloseNotifyReceived = true;
+
+            // 同一批明文可能先于 close_notify 入队, 必须统一禁止复用
+            for(auto *batch = recvPacketsBatch ? recvPacketsBatch->Begin() : NULL; batch; batch = batch->_next)
+            {
+                auto *packets = batch->_data;
+                for(auto *node = packets ? packets->Begin() : NULL; node; node = node->_next)
+                {
+                    if(auto *message = node->_data->GetCoder<HttpMessage>())
+                        message->SetKeepAlive(false);
+                }
+            }
+
+            // close_notify 本身也是合法 EOF, 不依赖随后的 TCP FIN
+            HttpMessage *eofMessage = NULL;
+            const Int32 eofErr = state->_parser->FinishEof(eofMessage);
+            if(eofMessage)
+            {
+                bool bodyAllowed = !state->_parser->IsHeadResponse();
+                if(bodyAllowed)
+                {
+                    if(auto *response = dynamic_cast<HttpResponse *>(eofMessage))
+                    {
+                        const Int32 status = response->GetStatusCode();
+                        bodyAllowed = !(((status >= 100) && (status < 200)) || (status == HttpStatusCode::NoContent)
+                            || (status == HttpStatusCode::NotModified));
+                    }
+                }
+                const Int32 processErr = PostProcessMessage(eofMessage, bodyAllowed);
+                if(processErr != Status::Success)
+                {
+                    state->_lastProtocolError = processErr;
+                    eofMessage->Release();
+                    return processErr;
+                }
+                eofMessage->SetKeepAlive(false);
+                _PushMessage(*state, eofMessage, session, packetCount, recvPacketsBatch);
+            }
+            if(eofErr != Status::Success)
+            {
+                state->_lastProtocolError = eofErr;
+                return eofErr;
+            }
+
+            if(_pollerMgr)
+            {
+                if(auto *tcpPollerMgr = _pollerMgr->GetComp<TcpPollerMgr>())
+                    tcpPollerMgr->PostCloseSession(state->_pollerId, 0, session->GetBridge(), state->_sessionId, 0, true, false);
+            }
             break;
+        }
+        if((sslErr == SSL_ERROR_WANT_READ) || (sslErr == SSL_ERROR_WANT_WRITE))
+            break;
+        state->_lastProtocolError = Status::Http_TlsFail;
         return Status::Http_TlsFail;
     }
     _FlushWbio(*state, NULL);
@@ -282,8 +347,14 @@ Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const
     }
     
     auto mode = _mode;
+    _pendingIoTasks.fetch_add(1, std::memory_order_acq_rel);
     poller->GetPoller()->Push([this, mode, poller, pollerId, sessionId, host]()
     {
+        KERNEL_NS::FinalAction taskGuard([this]()
+        {
+            _pendingIoTasks.fetch_sub(1, std::memory_order_acq_rel);
+        });
+
         // AsyncConnect 成功返回后 session 必然已建立, 这里只处理"正在关闭"的极端情况
         auto session = poller->GetSession(sessionId);
         if (UNLIKELY(!session))
@@ -316,7 +387,6 @@ Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const
         state->_handshakeStarted = true;
         _DriveHandshake(*state);
     });
-    
     return Status::Success;
 }
 
@@ -415,6 +485,45 @@ bool HttpProtocolStack::_ShouldPreParse(HttpMessage *message) const
     return message->GetBody().size() <= _jsonPreParseMaxBytes.load(std::memory_order_acquire);
 }
 
+Int32 HttpProtocolStack::PostProcessMessage(HttpMessage *message, bool bodyAllowed)
+{
+    if(!message)
+        return Status::ParamError;
+
+    const auto contentEncodings = message->GetHeaderAll("content-encoding");
+    if(bodyAllowed && !contentEncodings.empty())
+    {
+        // 仅支持明确的单层 gzip; 多值/多编码不支持时拒绝, 不得静默交付错误 body
+        if((contentEncodings.size() != 1) || (contentEncodings[0].tolower() != "gzip"))
+            return Status::Http_UnsupportedBody;
+
+        LibString inflated;
+        const auto gzipResult = HttpGzip::Decompress(message->GetBody(), inflated
+            , _maxBodyBytes.load(std::memory_order_acquire));
+        if(gzipResult != HttpGzip::Ok)
+            return (gzipResult == HttpGzip::TooLarge) ? Status::Http_BodyTooLarge : Status::Http_BadMessage;
+
+        message->SetBody(std::move(inflated));
+        message->RemoveHeader("content-encoding");
+        message->RemoveHeader("content-length");
+    }
+
+    if(!_ShouldPreParse(message))
+        return Status::Success;
+
+    if(_mode == HttpStackMode::Server)
+    {
+        if(auto *request = dynamic_cast<HttpRequest *>(message))
+            (void)request->GetParams();
+    }
+    else
+    {
+        if(auto *response = dynamic_cast<HttpResponse *>(message))
+            (void)response->GetParams();
+    }
+    return Status::Success;
+}
+
 Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
 {
     Int32 err = state._parser->Append(data, len);
@@ -435,55 +544,30 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
         }
         if(!message)
             break;
-        // gzip body 解压(服务端请求体/客户端响应体), 在 I/O 线程收包完成时处理, 上限同 body 上限(防 zip bomb)
-        if(message != NULL)
+        // 完整消息统一后处理(gzip 解压/参数预解析)
+        bool bodyAllowed = true;
+        if((_mode == HttpStackMode::Client) && !state._parser->IsHeadResponse())
         {
-            if(auto *encoding = message->GetHeader("content-encoding");
-                (encoding != NULL) && (encoding->tolower().find("gzip") != LibString::npos))
-            {
-                LibString inflated;
-                const auto gzipResult = HttpGzip::Decompress(message->GetBody(), inflated
-                    , _maxBodyBytes.load(std::memory_order_acquire));
-                if(gzipResult == HttpGzip::Ok)
-                {
-                    message->SetBody(inflated);
-                    message->RemoveHeader("content-encoding");
-                    message->RemoveHeader("content-length");
-                }
-                else
-                {
-                    const Int32 gzipErr = (gzipResult == HttpGzip::TooLarge) ? Status::Http_BodyTooLarge : Status::Http_BadMessage;
-                    if(_mode == HttpStackMode::Server)
-                    {
-                        CLOG_ERROR("inflate gzip request body fail result:%d, session:%llu", gzipResult, session->GetId());
-                        _SendErrorResponse(state, gzipErr);
-                    }
-                    else
-                    {
-                        CLOG_WARN("inflate gzip response body fail result:%d, session:%llu", gzipResult, session->GetId());
-                    }
-                    message->Release();
-                    return gzipErr;
-                }
-            }
-
-            // I/O 线程预解析参数(业务线程 GetParam/GetParams 只查缓存, 不承担解析开销):
-            // 服务端请求: query + urlencoded/multipart 表单字段; 客户端响应: urlencoded 表单体
-            if(!_ShouldPreParse(message))
-            {
-                // JSON 预解析关闭或超阈值: 业务首次 GetParam 时惰性解析(语义不变)
-            }
-            else if(_mode == HttpStackMode::Server)
-            {
-                if(auto *request = dynamic_cast<HttpRequest *>(message))
-                    (void)request->GetParams();
-            }
-            else
-            {
-                if(auto *response = dynamic_cast<HttpResponse *>(message))
-                    (void)response->GetParams();
-            }
+            const auto *response = dynamic_cast<HttpResponse *>(message);
+            const Int32 status = response ? response->GetStatusCode() : 0;
+            bodyAllowed = !(((status >= 100) && (status < 200)) || (status == HttpStatusCode::NoContent)
+                || (status == HttpStatusCode::NotModified));
         }
+        else if(_mode == HttpStackMode::Client)
+        {
+            bodyAllowed = false;
+        }
+
+        err = PostProcessMessage(message, bodyAllowed);
+        if(err != Status::Success)
+        {
+            if(_mode == HttpStackMode::Server)
+                _SendErrorResponse(state, err);
+            message->Release();
+            return err;
+        }
+        if(state._peerCloseNotifyReceived)
+            message->SetKeepAlive(false);
 
         _PushMessage(state, message, session, packetCount, recvPacketsBatch);
     }
@@ -509,6 +593,13 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
                     state._lastReadTimerArmMs = now;
                     state._lastReadTimerTimeoutMs = timeoutMs;
                 }
+            }
+            else
+            {
+                // 当前阶段明确关闭超时, 取消上一阶段遗留的定时器
+                state._readTimer->Cancel();
+                state._lastReadTimerArmMs = 0;
+                state._lastReadTimerTimeoutMs = -1;
             }
         }
         else
@@ -613,6 +704,7 @@ void HttpProtocolStack::_FlushWbio(SessionStateImpl &state, LibStream<_Build::TL
         }
         
         buffer->ShiftReadPos(len);
+        buffer->Reset(); // 已写出/投递的数据立即消费, 避免 16KB 后停止排空 WBIO
     }
 }
 
@@ -637,23 +729,21 @@ void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCod
     if(state._useTls && !state._handshaked)
         return;
 
-    static const Byte8 badRequest[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    static const Byte8 payloadTooLarge[] = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    static const Byte8 headerTooLarge[] = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-
-    const Byte8 *data = badRequest;
-    UInt64 len = sizeof(badRequest) - 1;
+    const LibString version = state._parser->GetCurrentVersion();
+    LibString data;
     if(errCode == Status::Http_BodyTooLarge)
     {
-        data = payloadTooLarge;
-        len = sizeof(payloadTooLarge) - 1;
+        data.AppendFormat("%s 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", version.c_str());
     }
     else if(errCode == Status::Http_HeaderTooLarge)
     {
-        data = headerTooLarge;
-        len = sizeof(headerTooLarge) - 1;
+        data.AppendFormat("%s 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", version.c_str());
     }
-    _SendRaw(state, data, len, HttpOpcode::HttpLayerData);
+    else
+    {
+        data.AppendFormat("%s 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", version.c_str());
+    }
+    _SendRaw(state, data.data(), data.size(), HttpOpcode::HttpLayerData);
 }
 
 void HttpProtocolStack::_NotifyHandshake(SessionStateImpl &state, Int32 errCode)

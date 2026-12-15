@@ -74,6 +74,7 @@ public:
     
     Int32 GetLiveCountForTest() const override;
     void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs) override;
+    void SetListenTimingForTest(Int64 waitTimeoutMs, Int64 resultDelayMs) override;
     
 private:
     virtual Int32 _OnHostInit() override;
@@ -99,6 +100,7 @@ private:
     CoTask<void> _HandleRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request, HttpResponse *response);
     LibString _MakeRouteKey(Int32 method, const LibString &path) const;
     void _FinishRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context);
+    void _ReleaseRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request);
     CoTask<void> _DriveListen(SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending);
     void _CompleteListen(SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending, Int32 errCode, const std::vector<UInt64> &sessionIds);
 
@@ -131,12 +133,19 @@ private:
     
     Int64 _closeCheckIntervalMs = 5000;
     Int64 _closeMaxWaitMs = 120000;
+    Int64 _listenWaitTimeoutMs = 30000;
+    Int64 _listenResultDelayMsForTest = 0;
     bool _closing = false;
     // owner poller 上的会话事件监听; 释放前必须摘除, 否则事件会打到已释放的 server
     UInt64 _sessionCreatedListenerStub = 0;
     UInt64 _sessionWillDestroyListenerStub = 0;
     // 正在跑的路由 handler 协程数量, IsReadyExit 需要等它归零
     Int32 _inFlightHandlers = 0;
+    // 已投递但尚未完全返回的监听协程, Shutdown 清空 pending 后仍必须等待
+    Int32 _inFlightListens = 0;
+    // 所有会话排队及处理中请求的 body 总字节数
+    UInt64 _bufferedRequestBodyBytes = 0;
+    std::unordered_map<HttpRequest *, UInt64> _bufferedRequestSizes;
 
     struct HttpWildcardRoute
     {

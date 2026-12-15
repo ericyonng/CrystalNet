@@ -129,6 +129,9 @@ public:
         MAX_CHUNKED_LINE_BYTES = 1024,
         // 单连接最大队列请求数量
         MAX_REQUEST_QUEUE_SIZE_PER_SESSION = 128,
+        // 完整 body 已读入内存后, 单连接/整个 server 的排队+处理中 body 预算
+        MAX_BUFFERED_BODY_BYTES_PER_SESSION = 32 * 1024 * 1024,
+        MAX_BUFFERED_BODY_BYTES_PER_SERVER = 256 * 1024 * 1024,
         // 请求头收全的最长空闲时间(期间一个字节都没收到就关闭会话, 防 slowloris)
         READ_HEADER_TIMEOUT_MS = 10 * 1000,
         // 请求 body 收全的最长空闲时间(大文件慢速上传每收到数据会重新计时)

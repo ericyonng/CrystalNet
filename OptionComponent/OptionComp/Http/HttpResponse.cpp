@@ -38,6 +38,42 @@ HttpResponse::HttpResponse()
 {
 }
 
+HttpResponse::HttpResponse(const HttpResponse &other)
+    :HttpMessage(other)
+    ,_statusCode(other._statusCode)
+    ,_reason(other._reason)
+    ,_suppressBody(other._suppressBody)
+    ,_eofDelimited(other._eofDelimited)
+{
+    // BodyStream 是独占委托, 拷贝普通响应内容但不复制流所有权
+}
+
+HttpResponse &HttpResponse::operator=(const HttpResponse &other)
+{
+    if(this == &other)
+        return *this;
+
+    HttpMessage::operator=(other);
+    _statusCode = other._statusCode;
+    _reason = other._reason;
+    _suppressBody = other._suppressBody;
+    _eofDelimited = other._eofDelimited;
+    CRYSTAL_RELEASE_SAFE(_bodyStream);
+    return *this;
+}
+
+HttpResponse::HttpResponse(HttpResponse &&other) noexcept
+    :HttpResponse()
+{
+    TakeFrom(other);
+}
+
+HttpResponse &HttpResponse::operator=(HttpResponse &&other) noexcept
+{
+    TakeFrom(other);
+    return *this;
+}
+
 void HttpResponse::SetStatusCode(Int32 statusCode)
 {
     _statusCode = statusCode;
@@ -49,15 +85,13 @@ void HttpResponse::TakeFrom(HttpResponse &other)
     if(this == &other)
         return;
 
-    _version = std::move(other._version);
-    _headers = std::move(other._headers);
-    _body = std::move(other._body);
-    _chunked = other._chunked;
-    other._chunked = false;
+    HttpMessage::operator=(std::move(other));
 
     _statusCode = other._statusCode;
     _reason = std::move(other._reason);
     _suppressBody = other._suppressBody;
+    _eofDelimited = other._eofDelimited;
+    other._eofDelimited = false;
 
     if(_bodyStream)
     {
@@ -145,7 +179,7 @@ bool HttpResponse::_EncodeTo(StreamType &stream) const
     if(!statusAllowsBody || _suppressBody)
         return true;
 
-    if(_chunked)
+    if(_chunked && (_version == "HTTP/1.1"))
     {
         if(!_body.empty())
         {

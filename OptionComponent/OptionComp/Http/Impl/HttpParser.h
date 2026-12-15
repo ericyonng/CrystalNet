@@ -57,8 +57,10 @@ public:
     Int32 ParseNext(HttpMessage *&message);
     Int32 FinishEof(HttpMessage *&message);
     void SetHeadResponse(bool isHead);
+    bool IsHeadResponse() const { return _headResponse; }
     bool ConsumeExpect100Continue();
     bool IsEofBody() const;
+    LibString GetCurrentVersion() const { return _current ? _current->GetVersion() : LibString("HTTP/1.1"); }
     // 是否还有没解析完的报文(半包 header/body), 用于会话读超时判断
     bool HasPendingData() const;
     // 当前是否停在收 header 阶段(Start 表示还没收全起始行+header)

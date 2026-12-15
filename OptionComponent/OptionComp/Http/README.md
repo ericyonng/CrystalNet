@@ -26,6 +26,9 @@
 
 同一实例采用单 owner Poller 契约：配置、请求/监听、`Shutdown`、`Release` 均由该 owner 串行执行；其他线程必须先投递到 owner。
 
+- Session 创建/销毁公共事件携带 `EventParams::SESSION_BRIDGE`，值为拥有该 Session 的 `ISessionBridge*`。`HttpSessionBridge`、`HttpClient`、`HttpServer` 的监听器必须先比较该指针与自身 bridge，不同立即忽略；同一 Poller 上多个 client/server 不得登记、移除或关闭彼此的会话。新增 Session 事件消费者也必须遵守这一过滤规则。
+- 参数预解析是 **I/O 线程职责**：完整报文（含 gzip 解压）在 I/O 线程完成 query/form/multipart/JSON 解析与缓存，业务线程只读结果。禁止以“I/O 线程应空闲”为由把默认预解析迁到业务线程；业务线程要优先处理业务。仅 `SetJsonPreParse(false, ...)` 或 JSON 超过显式阈值时允许业务首次 `GetParam` 惰性解析，非 JSON 参数不享受该例外。预解析必须有 body/JSON 深度等预算，不能在 I/O 线程做无界 CPU/内存工作。
+
 外部 `Poller` 与 `PollerMgr` 的生命周期必须覆盖 HTTP 的关闭与延迟清理。
 
 ## 2. 客户端
@@ -60,10 +63,10 @@ client->Shutdown();
 
 - `Request` 调用后立即取得 `req` 所有权，成功/失败/丢弃返回值都不要再用或释放该请求。
 - GET 的 `AddParam` 进入 Query；POST/PUT/PATCH 在未设置原始 Body 时按 `application/x-www-form-urlencoded` 编码。
-- 基础 URL 可带路径：`http://host/api` + `HttpGet("health")` → `/api/health`；`SetPath` 也接受完整 `http://`/`https://` URL 覆盖基础 URL（此时仍要求客户端已按基础 URL 初始化好对应的 TLS 上下文）。
-- **keep-alive 连接池（默认开启）**：同一 `scheme://host:port` 复用 TCP/TLS 会话，免重复握手；`SetKeepAlivePool(false)` 关闭（同时清空池），`SetPoolIdleTimeout(ms)`（默认 55s，**运行时修改立即重建清理定时器**），`SetPoolMaxIdlePerHost(n)`（默认 8）；`Shutdown` 关闭所有池内会话。
+- 基础 URL 可带路径：`http://host/api` + `HttpGet("health")` → `/api/health`；`SetPath` 接受完整 `http://`/`https://` URL 覆盖基础 URL，TLS 上下文按首次 https 请求按需创建。完整 URL 自带 query 会与 `SetQuery/AddQueryParamRfc3986` 合并；相对 path 中内嵌的 `?query` 会先拆分再与后续参数合并，避免生成双 `?`。base URL 自带 query 仅在请求 path 为空时沿用，不会自动传播到每个相对请求路径。
+- **keep-alive 连接池（默认开启）**：同一 `scheme://host:port` 复用 TCP/TLS 会话，免重复握手；`SetKeepAlivePool(false)` 关闭（同时清空池），`SetPoolIdleTimeout(ms)`（默认 55s，**运行时修改立即重建清理定时器；0 表示不做空闲回收**），`SetPoolMaxIdlePerHost(n)`（默认 8，只影响后续归还，不裁剪已有连接）；`Shutdown` 关闭所有池内会话，关闭后不会再重建清理定时器。EOF 定界的响应连接不会回池；重复 `Connection` 中任意 `close` 都禁止复用。
 - **签名/编码**：`HttpRequest::AddQueryParamRfc3986(k, v)` 追加 RFC3986 编码（空格 `%20`）；需要整串规范 query 用 `HttpUriEncode::BuildCanonicalQuery(params)`；解码用 `HttpUriEncode::Decode`。
-- `SetTimeout` 是**唯一的总超时**：连接、TLS 握手、等待响应共享同一份剩余预算。超时只由它负责，**不要对 `Request` 返回的 `CoTask` 再调 `SetTimeout`**：任务级超时用 `ForceAwake` 打断协程，会与 Http 的等待/回收流程冲突（组件检测到会告警并忽略）。
+- `SetTimeout` 是**唯一的总超时**：连接、TLS 握手、等待响应以及整个重定向/重试链共享同一份剩余预算。超时只由它负责，**不要对 `Request` 返回的 `CoTask` 再调 `SetTimeout`**：任务级超时用 `ForceAwake` 打断协程，会与 Http 的等待/回收流程冲突（组件检测到会告警并忽略）。底层 `AsyncConnect/AddTcpListen` 尚无独立取消接口，调用方超时/关闭后，后台协程仍可能要等底层返回才能完全释放。
 
 ### 2.2 必须 co_await（不支持即发即弃）
 
@@ -79,9 +82,9 @@ auto res = co_await client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost
 
 ### 2.3 重定向、gzip、multipart 与 TLS 上下文
 
-- **重定向**：自动跟随 301/302/303/307/308，最多 5 次（**默认拦截 https→http 降级**，`SetAllowHttpsToHttpDowngrade(true)` 放行）；303 改 GET（HEAD 保持），301/302 的非 GET/HEAD 改 GET，307/308 保留方法与 body；`Location` 支持绝对 URL、`/path`、相对路径、协议相对 `//host/path`（按当前 scheme 补全）、query-only `?k=v`（保留当前路径）并会剥离 `#fragment`；form 重定向/重试会保留 `Content-Type`；**复制非逐跳请求头**（跨源不携带 `Authorization`/`Cookie`，同源 = scheme+host+port 全等）；**307/308 保留自动构造的 form/multipart body**（重试同样保留）。池内会话失效（服务端刚好关闭）时自动换新连接重试一次。
-- **gzip**：请求默认带 `Accept-Encoding: gzip`；响应 `Content-Encoding: gzip` 自动解压。公共实现 `Impl/HttpGzip.h`（`3rd/miniz`）：支持**多 member 拼接**、逐成员校验 **CRC32/ISIZE**、容忍 0 填充、解压超限中止（防 zip bomb）。不支持 `br`（无依赖）。
-- **multipart/form-data**：`HttpRequest::AddFormFile(field, fileName, contentType, data)` 构造上传体（首次调用生成 boundary 并设置 `Content-Type`）；普通字段仍可用 `AddParam`（会一起进 multipart）。服务端解析 multipart 未提供。
+- **重定向**：自动跟随 301/302/303/307/308，最多 5 次（**默认拦截 https→http 降级**，`SetAllowHttpsToHttpDowngrade(true)` 放行）；303 改 GET（HEAD 保持），301/302 的非 GET/HEAD 改 GET；同源 307/308 保留方法与 body；`Location` 支持绝对 http/https URL、`/path`、相对路径、协议相对 `//host/path`、query-only `?k=v` 并剥离 `#fragment`，不支持的绝对 scheme（如 `ftp:`/`mailto:`）返回 `Http_BadUrl`。每跳以当前 hop 的实际 path/query 解析，整个链共享总超时。**同源复制非逐跳 header 与全部同名值；跨源只保留 `Accept`、`Accept-Language`、`User-Agent`，其他 header（含自定义 trace/API key）均剥离；跨源 307/308 带非空 body 时直接返回 `Http_BadUrl**。池会话失效时，未发送的请求可重试一次；已发送时仅 GET/HEAD/OPTIONS/PUT/DELETE 可重试，POST/PATCH 不自动重发；`Shutdown` 后不再进入重试或重定向。
+- **gzip**：请求默认带 `Accept-Encoding: gzip`；仅当 `Content-Encoding` 恰好为单层 `gzip` 时自动解压，**Content-Length/chunked 与 EOF 定界响应共用同一后处理**。重复/多值/其他 coding（包括 `br`、`identity` 与 `gzip` 组合）明确返回 `Http_UnsupportedBody`，不交付未解码或语义不明的 body。公共实现 `Impl/HttpGzip.h`（`3rd/miniz`）：校验 magic、deflate 方法、reserved flag、可选头长度/FHCRC，支持**多 member 拼接**、逐成员校验 **CRC32/ISIZE**、容忍 0 填充、解压超限中止（防 zip bomb）；`br` 不支持。服务端自动压缩合并多个 `Accept-Encoding`，显式 `gzip;q=0` 优先于任意 `*`，多个同名头也遵循同一优先级；通配符 `*` 只有在没有显式 gzip 时才决定是否允许。
+- **multipart/form-data**：`HttpRequest::AddFormFile(field, fileName, contentType, data)` 构造上传体（首次调用生成 boundary 并设置 `Content-Type`）；普通字段仍可用 `AddParam`（会一起进 multipart），仅添加文件也会生成 body。服务端可用 `HttpRequest::ParseMultipart` 解析普通字段和附件，支持 quoted-pair 与 `filename*`，缺少终止 boundary 时整体解析失败；上传和解析均整包进内存，不提供流式落盘。
 - **TLS 上下文按需创建**：base URL 为 `http://` 时，请求 `https://` URL（或跟随 http→https 重定向）会在 owner poller 上按需创建客户端 TLS 上下文并下发到 bridge。
 
 ### 2.4 HTTPS 与域名解析
@@ -133,7 +136,7 @@ auto listen2 = co_await server->AddListen("https://127.0.0.1:18443");
 - 组件必须 `Init()/Start()` 后才能 `AddListen`。
 - 监听 URL 不允许域名、路径或 Query；例如 `http://0.0.0.0:18080`。
 - 路由是 `method + path` 精确匹配；未匹配走 `SetNotFoundHandler`，默认 404。
-- 每个 Session 有 FIFO 队列（上限 `MAX_REQUEST_QUEUE_SIZE_PER_SESSION`），前一个 handler 完成并投递响应后才处理下一个请求，防止 pipelined 响应乱序。
+- 每个 Session 有 FIFO 队列（个数上限 `MAX_REQUEST_QUEUE_SIZE_PER_SESSION`），排队及处理中 body 默认每连接不超过 32MB、整个 server 不超过 256MB；超限关闭异常会话。前一个 handler 完成并投递响应后才处理下一个请求，防止 pipelined 响应乱序。
 - handler 内的 `req`、`res` 由组件持有，禁止在 handler 返回后继续保存或使用。
 - 无证书时只能监听 `http://`；监听 `https://` 会返回 `Status::Http_HaveNoTlsContexts`。
 - 服务端容量与超时：`SetMaxSessionCount(n)`（0=不限，超限新连接直接关闭）、`SetIdleTimeout(ms)`（keep-alive 空闲回收，默认 75s，**只影响之后建立的会话**）、`SetHandlerTimeout(ms)`（0=关闭，超时回 504 并关会话，handler 协程无法强杀、结果丢弃；每请求即时生效）。`SetReadTimeout` 同样只影响新会话。
@@ -154,8 +157,8 @@ server->Release();                        // 此时才能释放
 
 1. 已调用过 `Shutdown()`；
 2. `_sessions`（已接受连接）、监听 Session、未决监听全部为空；
-3. 没有正在执行的路由 handler 协程；
-4. 底层 bridge 里不再有存活会话。
+3. 没有正在执行的路由 handler 协程，也没有尚未返回的监听 driver；
+4. 底层 bridge 里不再有存活会话，优雅关闭 action/定时器、协议栈 I/O 任务与监听任务全部归零。
 
 注意：
 
@@ -165,13 +168,14 @@ server->Release();                        // 此时才能释放
 
 ## 4. 所有权与弃用说明
 
-- `AddListen` 返回 `HttpListenResult`（传输/监听错误码 + 监听 Session Id 列表）；同样必须 `co_await`。
+- `AddListen` 返回 `HttpListenResult`（传输/监听错误码 + 监听 Session Id 列表）；同样必须 `co_await`。调用方超时或服务关闭后，底层晚到的成功/部分成功监听会由 `_DriveListen` 立即关闭，不能残留无主的监听 Session；`IsReadyExit` 仍会等待底层监听 driver 与关闭任务结束。
 - `HttpResult` 是值对象，响应保存在 `_response` 中，协程返回后可安全使用。
 - 配置接口（路由、TLS、Body 上限、基础 URL、超时）应在首次请求/监听前完成，不要运行中并发修改。
 - `Request` / `AddListen` 都是惰性协程，必须 `co_await`；丢弃返回值请求不会发出（见 §2.2）。
+- `Route/SetNotFoundHandler` 接管 handler 委托所有权，替换和 server 析构时会 `Release()`；不要把同一个裸委托指针重复注册到多个路由，注册后也不要自行释放。
 - **客户端关闭与释放**：
-  1. `Shutdown()` 完成在途请求、清空 bridge 上的所有回调（回调都捕获了 client），并对所有 Session 做**优雅关闭**（请求不一定已全部发出，要等可发送数据排空；最长 `_closeMaxWaitMs`）。
-  2. `~HttpClient` 不阻塞释放 bridge 与 TLS 上下文：它们在 owner poller 上由一个周期 `LibTimer` 轮询释放，条件是**所有 Session 已销毁且所有请求驱动协程已退出**（会话关闭是投递到 I/O poller 异步完成的）；最长等待 `_closeMaxWaitMs`，超时仍未清空会打 ERROR 后强制释放。
+  1. `Shutdown()` 将未决请求以 `Http_SessionClosed` 结束并禁止后续重试/重定向，清空 bridge 上的所有回调，再对所有 Session 发起**优雅关闭**（等待可发送数据排空，最长 `_closeMaxWaitMs`）；它不是等待业务 handler 完成。关闭后池清理定时器不会重建。
+  2. `~HttpClient` 不阻塞释放 bridge 与 TLS 上下文：它们在 owner poller 上异步等待，条件是**所有 Session 已销毁、请求 driver 已退出、优雅关闭 action/定时器与协议栈 I/O 任务全部归零**。超过 `_closeMaxWaitMs` 会打 ERROR 并强制关闭残余 Session，但仍会等待这些计数归零后才释放 bridge，避免把泄漏变成 UAF。超时 delegate 不在自身回调内销毁，定时器统一延后到下一次 Poller 循环释放。
   3. 因此 `~HttpClient` 返回时网络资源可能还在延迟释放中，但不会再回调已释放的 client；`Shutdown()` 仍然是推荐的显式关闭入口。
 
 ## 5. 工厂与宿主组件
@@ -186,7 +190,7 @@ void MyHost::OnRegisterComps()
 }
 ```
 
-然后按接口获取 `IHttpServer` / `IHttpClient`，并在 owner Poller 上完成 `SetPoller/SetPollerMgr` 与 `Init`。
+然后按接口获取对象：server 通过 `SetPoller/SetPollerMgr` 注入网络环境，client 在创建时注入 `PollerMgr` 并在 owner Poller 上 `Init()`；client 不使用 `SetPoller/SetPollerMgr` 接口。
 
 ## 6. 当前边界
 
@@ -194,19 +198,21 @@ void MyHost::OnRegisterComps()
 - gzip 由 `HttpGzip` 统一实现：多 member/CRC/ISIZE 已校验，客户端与服务端解压都有 `maxBodyBytes` 上限；空 body 视为空；`br` 不支持；成员间非 0 尾部垃圾会被判为坏包。
 - 不支持即发即弃：`Request`/`AddListen` 必须 `co_await`（惰性协程，丢弃返回值不会执行）。
 - 不支持 HTTP/2、HTTP/3、WebSocket、代理、mTLS、`br` 压缩。
-- multipart：客户端 `AddFormFile` 构造，服务端 `HttpRequest::ParseMultipart` 解析（字段/附件，均整包进内存）；`Content-Disposition` 参数按 `;` 分段（**引号内的 `;` 不切分**）精确匹配（`name`/`filename`/`filename*`，`filename*` 走 RFC5987 百分号解码）。
+- multipart：客户端 `AddFormFile` 构造，服务端 `HttpRequest::ParseMultipart` 解析（字段/附件，均整包进内存）；`Content-Disposition` 参数按 `;` 分段（**引号内的 `;` 不切分**）精确匹配（`name`/`filename`/`filename*`，`filename*` 走 RFC5987 百分号解码）。任何 part 或终止 boundary 不完整时整体失败并返回空字段列表，不交付前半部分已解析字段。
 - 解析失败按错误码回响应：`400 Bad Request`（格式错误/不支持的方法）、`413 Payload Too Large`（body 超限）、`431 Request Header Fields Too Large`（header 超限）；依赖"先发后关"的 I/O 投递顺序（已有裸 socket/裸 TLS 回归），**没有显式 flush 保证**。
 - 路径规范化会拒绝 `%00` 与控制字符（`<0x20`/`0x7f`），避免日志截断与比较异常。
 - 支持接收 chunked；发送既支持整包 `SetChunked(true)`，也支持流式 `SetBodyStream`（无背压）；客户端接收仍是整包缓冲。
-- 报文默认上限：Header 64KB、Body 16MB（`SetMaxBodyBytes` 可调）。
+- 报文默认上限：Header 64KB、Body 16MB（`SetMaxBodyBytes` 可调）。服务端另对**已完整解析、排队或处理中的请求 body**做预算：单连接 `max(32MB, maxBodyBytes)`、整个 server 256MB，超限拒绝并关闭会话；该预算不覆盖上传中、TLS、gzip 解压和事件队列尚未投递的临时内存，也不是进程总内存上限。
 - Header 名/值与响应状态短语会剥离 `\r`/`\n`，避免报文拆分注入。
-- 响应 `Content-Length` 一律按实际 body 长度重算：handler 设错会 `CLOG_WARN` 并纠正；`204/304` 不发送 body 与 `Content-Length`；`HEAD` 不发送 body 但保留 body 长度的 `Content-Length`。
-- **服务端读超时**：每个服务端会话有一个 `LibTimer`，按"两个阶段"给空闲上限——header 阶段 `READ_HEADER_TIMEOUT_MS`（默认 10s），body 阶段 `READ_BODY_TIMEOUT_MS`（默认 60s，每次收到数据重新计时）。**报文收全后停止计时**，所以不会打断慢 handler，空闲 keep-alive 也不计时；超时（连上不发数据、半包 header/body、TLS 握手不推进）投递 `PostCloseSession` 关会话。可用 `SetReadTimeout(headerMs, bodyMs)` 调整（0 = 关闭对应阶段，只影响之后建立的会话）。客户端不启用该定时器，响应等待由 `Request` 的总超时负责。
-- 请求侧硬化：HTTP/1.1 缺 `Host` 直接拒绝；重复的 `Content-Length`/`Transfer-Encoding` 直接拒绝（请求走私）；absolute-form 请求行（`GET http://host/path`）只取 path/query 做路由。明文解析失败时会**尽力**回 `400 Bad Request`（body 超限回 `413 Payload Too Large`），随后关闭连接；TLS 会话不在错误路径上再写响应。
+- 响应 `Content-Length` 一律按实际 body 长度重算：handler 设错会 `CLOG_WARN` 并纠正；`204/304` 不发送 body 与 `Content-Length`；`HEAD` 不发送 body，非 chunked 保留 body 长度的 `Content-Length`，chunked 保留 `Transfer-Encoding: chunked` 但不发送 chunk 或终止块。响应版本跟随请求版本；HTTP/1.0 不输出 `Transfer-Encoding`，整包 body 改用 Content-Length，流式响应因需要 chunked/EOF 语义不支持并关闭连接。
+- **服务端读超时**：每个服务端会话有一个 `LibTimer`，按"两个阶段"给空闲上限——header 阶段 `READ_HEADER_TIMEOUT_MS`（默认 10s），body 阶段 `READ_BODY_TIMEOUT_MS`（默认 60s，每次收到数据重新计时）。**报文收全后停止计时**，所以不会打断慢 handler，空闲 keep-alive 也不计时；超时（连上不发数据、半包 header/body、TLS 握手不推进）投递 `PostCloseSession` 关会话。可用 `SetReadTimeout(headerMs, bodyMs)` 调整（0 = 关闭对应阶段并取消上一阶段遗留定时器，只影响之后建立的会话；header=0 时 body 定时器进入 body 阶段才启动，不会退化为 idle timeout）。客户端不启用该定时器，响应等待由 `Request` 的总超时负责。
+- 请求侧硬化：HTTP/1.1 要求唯一非空且语法有效的 `Host`（端口、IPv6 方括号等按 `HttpUrl` 解析校验）；absolute-form 仅识别起始 http/https scheme，**包括 HTTP/1.0** 都要求提供并校验一致的 Host/authority（默认端口归一化），origin-form 的 HTTP/1.0 仍允许缺 Host，但存在时必须语法有效。拒绝空 authority、非法端口和 authority 与 Host 不一致。query 中的 `://` 不会误触发 absolute-form；asterisk-form 仅限 OPTIONS，响应状态码必须恰好 3 位数字。重复 CL/TE、CL+TE 直接拒绝，HTTP/1.0 的 `Transfer-Encoding` 直接拒绝，chunk-size 行（含扩展）上限 1KB。HTTP/1.0 的 `Expect` 不产生 `100 Continue`，默认 close 或显式 `Connection: close` 后不再执行后续 pipelined 请求，协议错误与 handler 超时响应沿用请求版本。HEAD/204/304 的大 Content-Length 只按元数据处理。明文解析失败时尽力回 `400/413/431` 后关闭，TLS 错误路径不再写响应。TLS 收发缓冲在每段消费后回卷，单次连续明文/密文超过 16KB 不会截断。
 - 域名解析默认 IPv4 优先、解析不到回退 IPv6（`SetIpPreference`/`SetIpv4Only` 可改）；监听地址必须是 IP 字面量，不支持 IPv6 zone id。
 - 本组件不抛业务异常，错误通过 `Status` 与结果对象返回。
 
 ## 7. API 速查
+
+> 兼容性：`IHttpClient` 的虚函数、`HttpMessage` 多值 header 成员、`HttpResponse` EOF 标记及 `Status::Http_Overload` 均属于接口/布局变更；上层模块和测试必须**全量重编**，不要混用新旧 DLL、静态库或头文件。
 
 ### 7.1 IHttpClient
 
@@ -221,7 +227,8 @@ void MyHost::OnRegisterComps()
 | `SetKeepAlivePool(bool)` / `SetPoolIdleTimeout(ms)` / `SetPoolMaxIdlePerHost(n)` | 连接池：开关 / 空闲回收（默认 55s，运行时生效）/ 单主机空闲上限（默认 8） |
 | `SetAllowHttpsToHttpDowngrade(bool)` | 是否允许重定向把 https 降级为 http（默认 false，返回 `Http_BadUrl`） |
 | `GetPooledSessionCountForTest()` / `GetReusedSessionCountForTest()` | 观测：池内空闲会话数、复用次数 |
-| `Init()` / `Shutdown()` / `Release()` | 生命周期；`Init` 幂等；`Shutdown` 优雅关闭并清回调（含关闭池内会话） |
+| `SetMaxInFlightRequests(n)` | 单 client 在途请求上限（默认 1024；达到后快速返回 `Http_Overload`，n<=0 忽略并保留旧值；重定向/重试 hop 同样检查） |
+| `Init()` / `Shutdown()` / `Release()` | 生命周期；`Init` 幂等（关闭后返回 `Http_SessionClosed`）；`Shutdown` 以 `Http_SessionClosed` 结束未决请求并清回调，不再重试，随后异步优雅关闭 Session |
 | `co_await Request(HttpRequest*)` | 发起并等待；**不要对返回的 CoTask 再 `SetTimeout`** |
 
 ### 7.2 IHttpServer
@@ -230,9 +237,9 @@ void MyHost::OnRegisterComps()
 |---|---|
 | `HttpServerFactory().Create()->CastTo<IHttpServer>()` | 创建服务端 |
 | `SetPollerMgr(IPollerMgr*)` / `SetPoller(Poller*)` | 必须在 `Init()` 前 |
-| `SetTlsCert(certFile, keyFile)` | 需要 HTTPS 时设置（PEM） |
+| `SetTlsCert(certFile, keyFile)` | HTTPS 证书（PEM），**必须在 `Init()` 前设置**；Init 后修改不生效 |
 | `co_await AddListen(url)` | 多地址/多端口监听，URL 不允许域名与 path |
-| `Get/Post/Put/Patch/Delete(path, lambda)` | 精确路由；`path` 以 `*` 结尾为前缀路由 |
+| `Get/Post(path, lambda)` / `Route(method, path, lambda)` | 精确路由；PUT/PATCH/DELETE 等使用 `Route`；`path` 以 `*` 结尾为前缀路由，路径存在但方法不匹配时精确/通配均返回 405 + Allow |
 | `SetNotFoundHandler(lambda)` | 兜底 404 |
 | `SetMaxBodyBytes(UInt64)` / `SetReadTimeout(headerMs, bodyMs)` | 报文上限 / 分阶段读超时（0=关闭） |
 | `SetJsonPreParse(bool, UInt64)` | JSON 请求体参数预解析开关与体积阈值（默认 true / 256KB；超限时业务首次 `GetParam` 惰性解析） |
@@ -255,7 +262,10 @@ void MyHost::OnRegisterComps()
 | `HttpUriEncode::Encode/Decode/BuildCanonicalQuery` | 编码/解码/规范 query 拼接工具 |
 | `HttpResponse::SetStatusCode/SetReason/SetHeader/SetBody` | 响应组装 |
 | `HttpResponse::SetChunked(true)` | 整包 chunked |
-| `HttpResponse::SetBodyStream(producer)` | 流式 chunked（`IDelegate<Int32, LibString&>`，空块结束，无背压） |
+| `HttpResponse::SetBodyStream(producer)` | 流式 chunked（`IDelegate<Int32, LibString&>`，空块结束，无背压）。组件接管委托所有权，替换、置 NULL 或析构时会 `Release()`；调用方不得重复释放或共享同一裸委托。producer 出错时关闭连接，不发送正常终止块 |
+| `HttpMessage::SetHeader/AddHeader/GetHeader/GetHeaderAll` | `SetHeader` 替换全部同名值；`AddHeader` 追加；`GetHeader` 取首值；`GetHeaderAll` 取全部值 |
+| `HttpMessage::GetHeaders()` | 仅返回每个名字的主值 map，不含附加值；完整多值场景必须按名字调用 `GetHeaderAll` |
+| `HttpResponse` 拷贝/移动 | 普通内容可拷贝；拷贝**不复制 BodyStream 所有权**，移动/`TakeFrom` 转移 BodyStream 且源流为空。参数缓存随内容移动 |
 | `HttpResponse::SetSuppressBody` | HEAD 响应由框架自动设置 |
 
 ### 7.4 参数读取细则（GetParam / JSON / 多值）
@@ -265,12 +275,13 @@ void MyHost::OnRegisterComps()
 - `HttpResponse`：urlencoded 表单体 / JSON 顶层字段
 
 **同键重复规则**：
-- 同一来源内（如 `?a=1&a=2`、表单 `a=1&a=2`）**首现优先**（`emplace`，取 `1`）；
+- URL query 与客户端本地 `AddParam`：**首现优先**；
+- urlencoded 表单体（请求或响应）与 multipart 普通字段：**末现优先**；
 - 不同来源之间：**body 覆盖 query**（请求 `?a=1` + JSON `{"a":2}` → 取 `2`）；
 - JSON 对象内重复键：由 `nlohmann::json` 决定，保留最后一个；
 - 客户端本地 `AddParam` 与 `AddQueryParamRfc3986` 混用同一 key 时：发送前 `GetParam` 看到本地值，服务端看到 URL query 里的值（避免同键混用）。
 
-**`GetParams()` 返回引用**：指向请求/响应内部的缓存 map；若之后又修改了该消息（`SetHeader/SetBody/AppendBody/RemoveHeader/SetQuery/AddParam/ClearParams/AddFormFile` 等），缓存会被清空重建，旧引用失效，需重新调用获取。
+**`GetParams()` 返回引用**：指向请求/响应内部的缓存 map；若之后又修改了该消息（`SetHeader/AddHeader/SetBody/AppendBody/RemoveHeader/SetQuery/SetPath/AddParam/AddQueryParamRfc3986/ClearParams/AddFormFile` 等），缓存会被清空重建，旧引用失效，需重新调用获取。`ClearParams()` 仅清除本地 `AddParam` 参数，不会清除 `AddFormFile` 添加的文件。
 
 **JSON 文本规则**（`nlohmann::json::parse`，仅在 I/O 线程预解析或首次 `GetParam` 时执行一次）：
 - 只解析**顶层对象/数组**；嵌套对象、数组以 compact JSON 文本作为值（如 `{"a":1}`、`[1,2]`，业务可再 `parse` 该字符串）；
@@ -288,7 +299,7 @@ void MyHost::OnRegisterComps()
 - **gzip 解压上限**读取协议栈当前值 → 运行时修改立即生效（含已有会话）；
 - **解析器 body 上限**在会话创建时捕获 → 只影响之后建立的会话（与 `SetReadTimeout` 的"只影响新会话"一致）。
 
-**多值 header 限制**：header 容器是 `std::map<name, value>`（单值），同名 header（多个 `Set-Cookie`、多个 `WWW-Authenticate`、多段 `Link`）在解析时后者覆盖前者，发送时 `SetHeader` 也只能设一个；无 `AddHeader/GetHeaderAll`、无 Cookie jar。不影响以 JSON/表单 + Authorization 为主的服务器 API；如涉及网页登录/收银台/多 Cookie 会话需另行扩展（见 §12.2）。
+**多值 header**：`SetHeader` 替换同名 header 的全部值；`AddHeader` 追加同名值，`GetHeaderAll` 按线上顺序取全部值，`GetHeader` 返回首个值。`GetHeaders()` 仅含主值，遍历完整多值字段必须按名字调用 `GetHeaderAll`。解析器保留多个 `Set-Cookie`、`WWW-Authenticate`、`Link` 等字段；自动 gzip 会合并判断多个 `Accept-Encoding`，合并 `Vary` 时保留原有全部值。Cookie 存储和自动回传仍需业务实现 Cookie jar。
 
 ## 8. 测试与验证
 
@@ -310,7 +321,7 @@ testsuit_debug.exe --http-only
 - 通过标准：`========== OptionComp/Http test end, fail:0 ==========`；单条失败打印 `[FAIL] 用例名`。
 - 用例代码：`testsuit/testsuit/testinst/TestHttp.cpp`（`RunNetworkTests` 串行编排，`CheckTrue` 断言）。
 
-### 8.2 用例与特性对照（共 139 条断言，全绿）
+### 8.2 用例与特性对照
 
 | 分组 | 代表用例 |
 |---|---|
@@ -324,7 +335,7 @@ testsuit_debug.exe --http-only
 | 并发/压力 | `concurrent short-connection requests`、`client create/destroy stress keeps requests working` |
 | 容量/超时策略 | `prefix route matches longest prefix`、`307 redirect keeps post body`、`server idle timeout closes keep-alive session`、`max session count rejects extra session`、`handler timeout returns 504` |
 | 参数编码 | `params demo get query string`、`params demo post form body`、`params demo post json with rfc3986 query`、`params api get param`、`params api post form param`、`params api ignores json body`、`params api multipart field`、`response params from form body`、`response params after gzip decompress`、`params api parses json body`、`request params from json body`、`response params from json body`、`response json depth limit rejects`、`params api multipart with large file`、`json preparse disabled still parses lazily`、`json preparse threshold falls back to lazy` |
-| 重定向 body/解析边界 | `307 redirect keeps form post body`、`307 redirect keeps multipart body`、`pool retry keeps form post body`、`parser rejects percent-encoded nul path`、`multipart parses name/filename order and filename star`、`oversized header gets 431`、`307 redirect keeps form content type`、`scheme relative redirect resolved as absolute`、`empty gzip body treated as empty`、`multipart quoted semicolon in name`、`redirect strips fragment`、`redirect query only keeps path`、`partial response and rst reports error promptly` |
+| 重定向 body/解析边界 | `307 redirect keeps form post body`、`307 redirect keeps multipart body`、`pool retry keeps idempotent form body`、`parser rejects percent-encoded nul path`、`multipart parses name/filename order and filename star`、`oversized header gets 431`、`307 redirect keeps form content type`、`scheme relative redirect resolved as absolute`、`empty gzip body treated as empty`、`multipart quoted semicolon in name`、`redirect strips fragment`、`redirect query only keeps path`、`partial response and rst reports error promptly` |
 | 裸 socket/协议边界 | `parser options asterisk form`（`OPTIONS *`→`/*`）、`parser http1.0 keep-alive semantics`、`parser thousand small headers`、`connect method rejected with 400`、`trace method rejected with 400`、`oversized header gets 400` |
 | 容量/证书/版本 | `large streaming response delivered`（4MB/64 块）、`128 concurrent requests succeed`（两波 64）、`partial response and rst reports error`、`expired certificate rejected`、`tls negotiated version observable:0x304` |
 | 压力/边界 | `303 redirect keeps head method`、`redirect stops after 5 follows`、`options on existing path returns 405 with allow`、`pool max idle 0 closes session after response`、`concurrent requests on same client`、`oversized response rejected err:6301`、`dns failure reports error`、`tls handshake against plain http fails` |
@@ -333,6 +344,9 @@ testsuit_debug.exe --http-only
 | 协议边界 | `parser expect 100-continue waits body`、`parser expect 100-continue body completes`、`parser chunk extension accepted`、`response content-length recomputed from body`、`head response keeps content-length of body`、`204 response has no body and no content-length`、`304 response has no body` |
 | 健壮性 | `tls malformed request gets 400 before close`、`pool idle timeout closes session`、`keep-alive reuses pooled session`、`inflight request times out before destroy`、`client destroyed during inflight request keeps others working`、`redirect keeps authorization header`、`303 redirect downgrades to get`、`gzip response over max body rejected`、`requests survive server closing pooled session` |
 | 退出契约 | `large response started before service shutdown`、`server ready exit after all sessions closed`、`network tests completed before timeout` |
+| 第二轮安全/边界回归 | `shutdown completes reused in-flight request without retry`、`pooled connection failure never retries post`、`absolute url merges appended query`、`relative inline query merges form params`、`redirect rejects unsupported absolute scheme`、`zero read timeout does not fall back to idle timeout`、`https plaintext larger than tls read buffer round trips`、`wildcard route method mismatch returns 405`、`multi accept-encoding and vary values are preserved`、`multipart missing closing boundary fails` |
+| 第三轮协议与关闭回归 | `parser rejects absolute authority host mismatch`、`parser rejects empty absolute authority`、`parser rejects http1.0 chunked transfer`、`parser rejects asterisk form for non-options`、`http1.0 response uses content-length instead of chunked`、`head stream keeps chunked metadata without chunks`、`eof-delimited gzip response is decompressed`、`tls eof without close_notify is not a successful truncated response`、`tls close_notify completes eof response without pool reuse` |
+| 生命周期与第四轮边界回归 | `session destroy events are isolated by owner bridge`、`deferred timer teardown completes without affecting other clients`、`add listen returns configured timeout`、`late successful listen is closed after caller timeout`、`pool keys isolate ports and max idle applies per origin`、`http1.0 expect does not trigger 100 continue`、`http1.0 default close stops later pipelined requests`、`http1.0 protocol error uses request version`、`http1.0 handler timeout uses request version`、`multiple content encodings are explicitly rejected`、`gzip rejects bad magic reserved flags and truncated header`、`parser rejects overlong chunk size line`、`multipart failure leaves no partial fields`、`explicit gzip q0 overrides wildcard across repeated headers` |
 
 ### 8.3 加新用例
 
@@ -344,7 +358,7 @@ testsuit_debug.exe --http-only
 
 - **不抛异常**：失败经 `Int32` / `HttpResult::_errCode` 返回，值为 `Status::Http_*`。
 - **传输成功 ≠ HTTP 成功**：`_errCode == Success` 且 `_hasResponse` 时还要看 `GetStatusCode()`（404/500 也是"传输成功"）。
-- 会话关闭时解析/超限错误会**透传具体错误码**（如响应超 `maxBodyBytes` 得到 `Http_BodyTooLarge`），只有内核未给具体码时才回落为 `Http_SessionClosed`。
+- 会话关闭原因枚举/位图与 `Status` 不同：普通远端关闭、RST 等统一映射为 `Http_SessionClosed`；协议栈明确返回的 `Http_HeaderTooLarge/Http_BodyTooLarge/Http_TlsFail/...` 才保留具体错误码。会话同时记录 `_lastProtocolError`，即使销毁事件先于错误事件到达，也优先返回具体协议错误，避免把底层 reason `1/2/...` 误当成框架状态码。
 - 传输层错误码全表（`kernel/common/status.h`）：
 
 | 错误码 | 值 | 含义 / 处理 |
@@ -354,10 +368,11 @@ testsuit_debug.exe --http-only
 | `Http_BadMessage` | 6302 | 报文格式错误（含解析失败、缺 Host、重复 CL/TE） |
 | `Http_UnsupportedBody` | 6303 | 响应既无 CL 也非 chunked |
 | `Http_TlsFail` | 6304 | TLS 握手/校验失败 |
-| `Http_BadUrl` | 6305 | URL 不合法/基础 URL 未配置 |
+| `Http_BadUrl` | 6305 | 空/非法 base URL、非法端口、非法 request-target、重定向到不支持的 scheme；`Init()` 对非法 base URL 统一返回此码 |
 | `Http_ConnectFail` | 6306 | TCP 连接失败 |
-| `Http_SessionClosed` | 6307 | 会话关闭/请求未完成；池复用失效时组件会先重试一次 |
+| `Http_SessionClosed` | 6307 | 会话关闭/请求未完成；池复用失效时，未发送请求或 GET/HEAD/OPTIONS/PUT/DELETE 可重试一次，POST/PATCH 已发送后绝不自动重发 |
 | `Http_HaveNoTlsContexts` | 6308 | 旧版本 https 无 TLS 上下文（现已按需创建） |
+| `Http_Overload` | 6309 | 单 client 在途请求达到 `SetMaxInFlightRequests` 上限（默认 1024），快速失败 |
 | `CoTaskTimeout` | 0x28 | 总超时（`SetTimeout` 预算耗尽） |
 
 - 常见错误码：`Http_BadUrl`、`Http_ConnectFail`、`Http_TlsFail`、`Http_SessionClosed`、`Http_HaveNoTlsContexts`、`Http_BadMessage`、`Http_BodyTooLarge`、`Http_HeaderTooLarge`、`Http_UnsupportedBody`、`CoTaskTimeout`（总超时）。
@@ -370,7 +385,7 @@ testsuit_debug.exe --http-only
 - **HTTP/2 不支持**：APNs 不能用；Google/字节的 REST 一般可回退 1.1。
 - **大文件**：客户端整包缓冲，默认 16MB；CDN/热更下载请用专用下载器。
 - **mTLS / 代理**：未支持，需网关侧处理。
-- **连接池调优**：客户端 `SetPoolIdleTimeout` 应**小于**服务端 keep-alive 空闲（默认 55s < 75s），否则池内连接会被服务端先关（组件会重试一次但浪费一次 RTT）；`SetPoolMaxIdlePerHost` 按并发峰值设，池只缓存空闲会话、不限制在途连接数。
+- **连接池调优**：客户端 `SetPoolIdleTimeout` 应**小于**服务端 keep-alive 空闲（默认 55s < 75s），否则池内连接会被服务端先关（幂等请求可重试一次但浪费一次 RTT）；`SetPoolMaxIdlePerHost` 按并发峰值设，`SetMaxInFlightRequests` 限制单 client 在途请求数（默认 1024，超限返回 `Http_Overload`）。
 
 ## 11. 最小示例
 
@@ -423,8 +438,9 @@ res->SetBodyStream(producer);   // IDelegate<Int32, LibString&>, 空块结束（
 |---|---|---|
 | ✅ | 解析器去 front-erase（已完成） | `HttpParser` 改为 `_readPos` 读偏移 + 阈值压缩（≥64KB 或过半才 erase），消除 chunked/流水线的 O(n²) |
 | ✅ | 接收侧响应移动（已完成） | `HttpResponse::TakeFrom` 接管字段，`Complete` 不再整包拷贝 body |
-| ✅ | 发送分两次写（已完成） | `HttpResponse::SerializeHead()` + 重写 `Encode`：head 与 body 分两次写，非 chunked 不再拼整包 |
+| P1 | 主发送路径接入分段编码 | `HttpResponse::SerializeHead()/Encode()` 已存在，但 `HttpProtocolStack::PacketsToBin` 当前仍统一 `message->Serialize()`；大 body 的 head/body 分写尚未真正落地 |
 | ✅ | 读超时续期节流（已完成） | 仅档位变化/首次/距上次续期 ≥timeout/4（≥10ms）时重排定时器 |
+| ✅ | TLS 收发缓冲回卷（已完成） | `SSL_read` 明文缓冲与 `_FlushWbio` 密文缓冲每段消费后 `Reset()`，单次超过 16KB 不再截断 |
 | P2 | 服务端 pause/resume 按需 | 每请求 2 次 `_PostToIo`（超时全关时可跳过；同 poller 可直接调用） |
 | P2 | 减少每请求字符串构造 | 路由 key `AppendFormat`、池 key、`GetHeader` 的 `StripCrlf+tolower` |
 
@@ -439,13 +455,17 @@ res->SetBodyStream(producer);   // IDelegate<Int32, LibString&>, 空块结束（
 | HTTP/2 + ALPN | APNs 前提；需 HPACK/流控，工程量大 |
 | 代理 | HTTP 代理 / CONNECT 隧道 |
 | `br` 压缩 | 需引入 brotli 依赖（`3rd/` 无产物）；`deflate`（zlib 格式）也未支持 |
-| 连接池并发上限 | 池只限制"空闲数"，不限制在途连接 |
-| 每 IP 限流 / handler 并发上限 | 仅 `SetMaxSessionCount` |
-| 多值 header / Cookie jar | header 为单值 map（多个 `Set-Cookie` 只保留最后一个、无 `AddHeader/GetHeaderAll`）；Cookie 存储/回传需业务自建，影响网页登录/收银台/SSO 类流程 |
+| 每 IP 限流 / handler 并发上限 | 仅 `SetMaxSessionCount` 和请求 body 内存预算 |
+| Cookie jar | 已支持多值 header 与 `AddHeader/GetHeaderAll`；Cookie 存储/回传需业务自建 |
 | Cookie/认证/重试退避 | 均需业务层自建 |
 
-### 12.3 已知限制（不再视为缺陷）
+### 12.3 已知限制与未解决风险
 
+- **TLS 关闭完整性**：已记录对端 `close_notify`，收到后禁止连接复用；只有正常远端关闭且 TLS 已收到 `close_notify` 时，EOF 定界响应才允许按成功交付，异常断开/无 `close_notify` 的截断响应返回错误。**本端主动优雅关闭仍未实现 `SSL_shutdown` 发送流程**，需要单独改造 I/O 关闭状态机，不能在 `WillClose()` 中直接补一句 `SSL_shutdown`。关键业务仍应优先使用 Content-Length/chunked 与幂等/对账。
+- **底层等待不可取消**：`AsyncConnect/AddTcpListen` 尚无独立取消接口。请求或监听等待超时后，driver/listen 协程可能要等底层返回，关闭流程会因此延迟；`IsReadyExit` 不会在它们存活时放行。
+- **上传中内存**：请求 body 预算只统计完整报文进入队列/handler 后的字节，上传中、TLS 解密、gzip 解压和尚未投递事件的内存不受 256MB 全局预算约束；公网部署仍需边缘连接数/速率限制。
+- **Host/absolute-form 边界**：已校验 absolute-form authority 与 Host 一致性，Host/端口/IPv6 复用 `HttpUrl` 基础语法校验，但不声称覆盖 RFC 的全部 DNS/IDNA/注册名规则；公网入口仍建议在受控反向代理/WAF 后使用。
+- **handler 不可强杀**：handler 超时只回 504 并丢弃结果，业务协程仍可继续执行副作用；永不返回的 handler 会阻止优雅退出，支付/登录业务必须自行实现超时取消与幂等。
 - 400/413/431 采用"发完即关"，依赖内核 I/O 队列顺序，**无显式 flush 保证**（延迟关闭实测会丢响应，已回滚）。
 - multipart 解析与上传均整包进内存；服务端不提供流式落盘。
 - TLS1.3 依赖 OpenSSL 协商（无强制版本接口）；`HttpTlsContext::GetLastNegotiatedVersionForTest` 仅用于测试观测。
@@ -460,7 +480,7 @@ res->SetBodyStream(producer);   // IDelegate<Int32, LibString&>, 空块结束（
 - 缺独立 samples 工程（server/client、自签 TLS、gzip、multipart、流式、池参数）。
 - 缺迁移指南（旧 `HttpRuntime` → 当前模型：必须 `co_await`、不要对任务 `SetTimeout`）。
 - 缺性能基准（有/无池 QPS、TLS 握手占比、大 body 内存峰值）。
-- 测试环境说明：端口 18080/18081/18083/18084/18085/18443、自签/过期证书生成、用例顺序依赖。
+- 测试环境说明：端口 18080/18081/18083/18084/18085/18086/18087/18088/18089/18090/18443、自签/过期证书生成、用例顺序依赖；原始 TCP 重试用例兼容 Windows 与 POSIX `select`，原始 TLS 关闭用例在创建 SSL 对象前完成 `SSL_CTX` 证书配置。`SetListenTimingForTest` 用于 deterministic 构造监听调用超时和晚到成功，`SetGracefulCloseTimingForTest` 用于缩短真实延迟析构等待；压力用例使用正常读超时，慢速攻击专项才使用短超时，避免配置型假阳性。
 - 安全模型应独立成节（已做：Host/CL-TE/CRLF/路径规范化/431；业务侧：鉴权、限流、Cookie）。
 
 测试入口：`testsuit/testsuit/testinst/TestHttp.cpp`；Windows 构建后在输出目录执行 `testsuit_debug.exe --http-only`。

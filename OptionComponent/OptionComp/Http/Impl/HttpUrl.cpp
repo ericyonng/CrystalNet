@@ -37,6 +37,13 @@ KERNEL_BEGIN
 Int32 HttpUrl::Parse(const LibString &url, HttpUrl &out, bool listenUrl)
 {
     out = HttpUrl();
+    for(UInt64 idx = 0; idx < url.size(); ++idx)
+    {
+        const unsigned char ch = static_cast<unsigned char>(url[idx]);
+        if((ch <= 0x20) || (ch == 0x7f))
+            return Status::Http_BadUrl;
+    }
+
     const auto schemeEnd = url.find("://");
     if(schemeEnd == LibString::npos)
         return Status::Http_BadUrl;
@@ -171,7 +178,7 @@ bool HttpUrl::IsDefaultPort() const
 
 LibString HttpUrl::ToString() const
 {
-    return LibString().AppendFormat("%s:%hu path:%s, query:%s is tls:%d", _host.c_str(), _port, _path.c_str(), _query.c_str(), _isTls);
+    return LibString().AppendFormat("%s:%hu path:%s, query:%s is tls:%d", _host.c_str(), _port, _path.c_str(), _query.empty() ? "" : "<redacted>", _isTls);
 }
 
 

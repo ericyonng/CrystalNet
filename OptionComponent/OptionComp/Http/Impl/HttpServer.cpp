@@ -34,6 +34,8 @@
 #include <OptionComp/Http/Impl/HttpSessionContext.h>
 #include <OptionComp/Http/HttpDefs.h>
 #include <kernel/comp/Timer/LibTimer.h>
+#include <kernel/comp/Coroutines/CoDelay.h>
+#include <kernel/comp/KernelFinally.h>
 #include <OptionComp/Http/Impl/HttpGzip.h>
 
 #include "service/common/EventParams.h"
@@ -53,6 +55,11 @@ HttpServer::~HttpServer()
     {
         CLOG_WARN("http server release without shutdown, will shutdown now");
         Shutdown();
+    }
+    if(!IsReadyExit())
+    {
+        CLOG_ERROR("http server release before all sessions and io tasks exit, skip unsafe cleanup");
+        return; // 未满足退出契约时不得删除 TLS/路由/会话状态
     }
 
     // 释放后事件管理器仍会把其它会话的事件派发过来, 先摘监听
@@ -147,15 +154,21 @@ CoTask<HttpListenResult> HttpServer::AddListen(const LibString& url)
     pending->_url = listenUrl;
     _pendingListens.insert(pending);
     
-    PostCaller([this, pending]()->CoTask<>
+    RunRightNow([this, pending]()->CoTask<>
     {
+        ++_inFlightListens;
+        KERNEL_NS::FinalAction listenGuard([this]()
+        {
+            if(_inFlightListens > 0)
+                --_inFlightListens;
+        });
         co_await _DriveListen(pending);
     });
     
     // 等待监听成功
     err = Status::Success;
     if (!pending->IsCompleted() && pending->_resultLocker)
-        err = co_await pending->_resultLocker->TimeWait(TimeSlice::FromSeconds(30));
+        err = co_await pending->_resultLocker->TimeWait(TimeSlice::FromMilliSeconds(_listenWaitTimeoutMs));
     
     // 完成返回结果
     if (pending->IsCompleted())
@@ -176,22 +189,30 @@ CoTask<HttpListenResult> HttpServer::AddListen(const LibString& url)
 CoTask<void> HttpServer::_DriveListen(SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending)
 {
     auto bridge = GetComp<HttpSessionBridge>();
+    if(_listenResultDelayMsForTest > 0)
+        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(_listenResultDelayMsForTest));
     auto result = co_await bridge->AddTcpListen(pending->_url._isTls ? HttpProtocolStackType::HTTPS : HttpProtocolStackType::HTTP
         , pending->_url._port, pending->_url._host, 1, PacketOptions());
     
+    if(pending->IsCompleted() || _closing)
+    {
+        // AddListen 已超时或 server 正在关闭: 晚到/部分成功的监听必须回收, 不得残留
+        for(auto sessionId : result._sessionIds)
+            bridge->CloseSession(sessionId);
+        co_return;
+    }
+
     if(result._errCode == Status::Success)
     {
-        if(!_closing)
-            _listenSessionIds.insert(result._sessionIds.begin(), result._sessionIds.end());
-        else
-        {
-            for(auto sessionId : result._sessionIds)
-                bridge->CloseSession(sessionId);
-        }
+        _listenSessionIds.insert(result._sessionIds.begin(), result._sessionIds.end());
+    }
+    else
+    {
+        for(auto sessionId : result._sessionIds)
+            bridge->CloseSession(sessionId);
     }
     
-    if(!pending->IsCompleted())
-        _CompleteListen(pending, result._errCode, result._sessionIds);
+    _CompleteListen(pending, result._errCode, result._sessionIds);
     
     co_return;
 }
@@ -207,6 +228,10 @@ void HttpServer::_CompleteListen(SmartPtr<HttpPendingListen, AutoDelMethods::Rel
 
 void HttpServer::_OnSessionCreatedEv(LibEvent *ev)
 {
+    auto *ownerBridge = GetComp<HttpSessionBridge>();
+    if(!ownerBridge || (ev->GetParam(EventParams::SESSION_BRIDGE).AsPtr<ISessionBridge>() != ownerBridge))
+        return;
+
     auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     auto pollerId = ev->GetParam(EventParams::SESSION_POLLER_ID).AsUInt64();
     auto isFromConnect = ev->GetParam(EventParams::IS_FROM_CONNECT).AsBool();
@@ -234,6 +259,10 @@ void HttpServer::_OnSessionCreatedEv(LibEvent *ev)
 
 void HttpServer::_OnSessionDestroyEv(LibEvent *ev)
 {
+    auto *ownerBridge = GetComp<HttpSessionBridge>();
+    if(!ownerBridge || (ev->GetParam(EventParams::SESSION_BRIDGE).AsPtr<ISessionBridge>() != ownerBridge))
+        return;
+
     auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     auto closeReason = ev->GetParam(EventParams::SESSION_CLOSE_REASON).AsInt32();
 
@@ -245,6 +274,17 @@ void HttpServer::_OnSessionDestroyEv(LibEvent *ev)
     auto context = iter->second;
     _sessions.erase(iter);
     context->_closed = true;
+    for(auto *request : context->_requests)
+    {
+        auto sizeIter = _bufferedRequestSizes.find(request);
+        const UInt64 bodyBytes = (sizeIter == _bufferedRequestSizes.end()) ? 0 : sizeIter->second;
+        if(sizeIter != _bufferedRequestSizes.end())
+            _bufferedRequestSizes.erase(sizeIter);
+        context->_bufferedBodyBytes = (bodyBytes < context->_bufferedBodyBytes) ? (context->_bufferedBodyBytes - bodyBytes) : 0;
+        _bufferedRequestBodyBytes = (bodyBytes < _bufferedRequestBodyBytes) ? (_bufferedRequestBodyBytes - bodyBytes) : 0;
+        request->Release();
+    }
+    context->_requests.clear();
     CLOG_INFO("http session destroyed session: sessionId%llu, closeReason:%d", sessionId, closeReason);
 }
 
@@ -384,21 +424,28 @@ bool HttpServer::IsReadyExit() const
     if(!_sessions.empty() || !_listenSessionIds.empty() || !_pendingListens.empty())
         return false;
 
-    if(_inFlightHandlers != 0)
+    if((_inFlightHandlers != 0) || (_inFlightListens != 0))
         return false;
 
     const auto *bridge = GetComp<HttpSessionBridge>();
-    return bridge ? (bridge->GetLiveSessionCount() == 0) : true;
+    return bridge ? ((bridge->GetLiveSessionCount() == 0) && (bridge->GetPendingCloseTaskCount() == 0)
+        && (bridge->GetPendingIoTaskCount() == 0)) : true;
 }
 
 Int32 HttpServer::GetLiveCountForTest() const
 {
-    return static_cast<Int32>(_sessions.size() + _listenSessionIds.size() + _inFlightHandlers);
+    return static_cast<Int32>(_sessions.size() + _listenSessionIds.size() + _inFlightHandlers + _inFlightListens);
 }
 void HttpServer::SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs)
 {
     _closeCheckIntervalMs = checkIntervalMs;
     _closeMaxWaitMs = maxWaitMs;
+}
+
+void HttpServer::SetListenTimingForTest(Int64 waitTimeoutMs, Int64 resultDelayMs)
+{
+    _listenWaitTimeoutMs = std::max<Int64>(1, waitTimeoutMs);
+    _listenResultDelayMsForTest = std::max<Int64>(0, resultDelayMs);
 }
 
 Int32 HttpServer::_OnHostInit()
@@ -500,15 +547,29 @@ void HttpServer::_OnRequest(UInt64 sessionId, HttpRequest *request)
     
     auto bridge = GetComp<HttpSessionBridge>();
     auto context = iter->second;
-    if(context->_closed || (context->_requests.size() >= HttpDefaultLimit::MAX_REQUEST_QUEUE_SIZE_PER_SESSION))
+    const UInt64 bodyBytes = request->GetBody().size();
+    const UInt64 sessionBodyLimit = std::max<UInt64>(HttpDefaultLimit::MAX_BUFFERED_BODY_BYTES_PER_SESSION, _maxBodyBytes);
+    const bool sessionBodyExceeded = (bodyBytes > sessionBodyLimit)
+        || (context->_bufferedBodyBytes > (sessionBodyLimit - bodyBytes));
+    const bool serverBodyExceeded = (bodyBytes > HttpDefaultLimit::MAX_BUFFERED_BODY_BYTES_PER_SERVER)
+        || (_bufferedRequestBodyBytes > (HttpDefaultLimit::MAX_BUFFERED_BODY_BYTES_PER_SERVER - bodyBytes));
+    if(context->_closed || (context->_requests.size() >= HttpDefaultLimit::MAX_REQUEST_QUEUE_SIZE_PER_SESSION)
+        || sessionBodyExceeded || serverBodyExceeded)
     {
-        // 队列数量超量了, 认定为异常连接, 直接close
+        CLOG_WARN("http request buffer limit session:%llu queued:%llu body:%llu server buffered:%llu"
+            , sessionId, static_cast<UInt64>(context->_requests.size()), bodyBytes, _bufferedRequestBodyBytes);
         request->Release();
         if(!context->_closed)
+        {
+            context->_closed = true;
             bridge->CloseSession(sessionId);
+        }
         return;
     }
     context->_requests.push_back(request);
+    context->_bufferedBodyBytes += bodyBytes;
+    _bufferedRequestBodyBytes += bodyBytes;
+    _bufferedRequestSizes[request] = bodyBytes;
     _StartNext(context);
 }
 
@@ -523,6 +584,7 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
     context->_requests.pop_front();
     context->_handling = true;
     auto *response = HttpResponse::NewThreadLocal_HttpResponse();
+    response->SetVersion(request->GetVersion());
     // 记录在跑的处理协程, 供 IsReadyExit 判断是否可以安全释放
     ++_inFlightHandlers;
     context->_timedOut = false;
@@ -533,19 +595,24 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
         bridge->PauseSessionReadTimeout(context->_sessionId);
 
     // handler 执行超时: 回 504 并关闭会话; handler 协程无法强杀, 其结果丢弃
+    const LibString requestVersion = request->GetVersion();
     if(_handlerTimeoutMs > 0)
     {
         auto *timer = LibTimer::NewThreadLocal_LibTimer(_ownerPoller->GetTimerMgr());
         if(LIKELY(timer))
         {
-            timer->SetTimeOutHandler([this, context, timer](LibTimer *) mutable
+            timer->SetTimeOutHandler([this, context, timer, requestVersion](LibTimer *) mutable
             {
                 if(context->_handlerTimer == timer)
                     context->_handlerTimer = NULL;
 
+                auto *ownerPoller = _ownerPoller;
                 if(context->_timedOut || context->_closed || !context->_handling)
                 {
-                    LibTimer::DeleteThreadLocal_LibTimer(timer);
+                    ownerPoller->Push([timer]()
+                    {
+                        LibTimer::DeleteThreadLocal_LibTimer(timer);
+                    });
                     return;
                 }
 
@@ -553,6 +620,7 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
                 CLOG_WARN("http handler timeout session:%llu", context->_sessionId);
 
                 auto *timeoutRes = HttpResponse::NewThreadLocal_HttpResponse();
+                timeoutRes->SetVersion(requestVersion);
                 timeoutRes->SetStatusCode(HttpStatusCode::GatewayTimeout);
                 timeoutRes->SetHeader("Content-Type", "text/plain; charset=utf-8");
                 timeoutRes->SetBody("504 Gateway Timeout");
@@ -562,14 +630,17 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
                 if(bridge)
                 {
                     bridge->SendHttpMsg(context->_sessionId, timeoutRes);
-                    bridge->CloseSession(context->_sessionId);
+                    bridge->CloseSession(context->_sessionId, 100);
                 }
                 else
                 {
                     timeoutRes->Release();
                 }
 
-                LibTimer::DeleteThreadLocal_LibTimer(timer);
+                ownerPoller->Push([timer]()
+                {
+                    LibTimer::DeleteThreadLocal_LibTimer(timer);
+                });
             });
 
             context->_handlerTimer = timer;
@@ -597,12 +668,41 @@ namespace
         return value.substr(begin, end - begin);
     }
 
-    // 解析 Accept-Encoding, 判断是否允许 gzip(q=0 视为拒绝; * 视为允许)
+    double ParseEncodingQ(const LibString &params)
+    {
+        UInt64 pos = 0;
+        while(pos < params.size())
+        {
+            const auto semiPos = params.find(';', pos);
+            const LibString param = TrimOws(params.substr(pos, semiPos == LibString::npos ? LibString::npos : semiPos - pos));
+            if(param.size() >= 2 && (param[0] == 'q') && (param[1] == '='))
+            {
+                const LibString value = TrimOws(param.substr(2));
+                if(value.empty())
+                    return 0.0;
+                char *end = NULL;
+                const double q = std::strtod(value.c_str(), &end);
+                if((end == value.c_str()) || !end || (*end != '\0') || (q < 0.0) || (q > 1.0))
+                    return 0.0;
+                return q;
+            }
+            if(semiPos == LibString::npos)
+                break;
+            pos = semiPos + 1;
+        }
+        return 1.0;
+    }
+
+    // 显式 gzip 的优先级高于通配符; q=0 表示拒绝, 未给 q 表示 1
     bool AcceptsGzip(const LibString *acceptEncoding)
     {
         if(!acceptEncoding)
             return false;
 
+        bool hasGzip = false;
+        bool hasWildcard = false;
+        double gzipQ = 1.0;
+        double wildcardQ = 1.0;
         const LibString value = acceptEncoding->tolower();
         UInt64 pos = 0;
         while(pos < value.size())
@@ -613,46 +713,78 @@ namespace
 
             token = TrimOws(token);
             const auto semiPos = token.find(';');
-            const LibString coding = (semiPos == LibString::npos) ? token : TrimOws(token.substr(0, semiPos));
-            if((coding != "gzip") && (coding != "*"))
-                continue;
-
-            if(semiPos == LibString::npos)
-                return true;
-
-            const LibString param = token.substr(semiPos + 1);
-            const auto qPos = param.find("q=");
-            if(qPos == LibString::npos)
-                return true;
-
-            const LibString qValue = TrimOws(param.substr(qPos + 2));
-            bool qZero = !qValue.empty();
-            for(UInt64 idx = 0; idx < qValue.size(); ++idx)
+            const LibString coding = TrimOws((semiPos == LibString::npos) ? token : token.substr(0, semiPos));
+            const double q = (semiPos == LibString::npos) ? 1.0 : ParseEncodingQ(token.substr(semiPos + 1));
+            if(coding == "gzip")
             {
-                const char ch = qValue[idx];
-                if((ch == '.') || (ch == ' '))
-                    continue;
-                if(ch != '0')
-                {
-                    qZero = false;
-                    break;
-                }
+                hasGzip = true;
+                gzipQ = q;
             }
-            return !qZero;
+            else if(coding == "*")
+            {
+                hasWildcard = true;
+                wildcardQ = q;
+            }
         }
+
+        if(hasGzip)
+            return gzipQ > 0.0;
+        if(hasWildcard)
+            return wildcardQ > 0.0;
         return false;
+    }
+
+    bool AcceptsGzip(const HttpRequest *request)
+    {
+        const auto values = request->GetHeaderAll("accept-encoding");
+        if(values.empty())
+            return false;
+
+        // 多个同名头与逗号合并语义相同, 显式 gzip;q=0 必须覆盖其它头里的通配符
+        LibString combined;
+        for(const auto &value : values)
+        {
+            if(!combined.empty())
+                combined.AppendData(",");
+            combined.AppendData(value);
+        }
+        return AcceptsGzip(&combined);
     }
 
     void AddVaryAcceptEncoding(HttpResponse *response)
     {
-        if(auto *vary = response->GetHeader("vary"))
+        const auto values = response->GetHeaderAll("vary");
+        if(values.empty())
         {
-            if(vary->tolower().find("accept-encoding") != LibString::npos)
-                return;
-            response->SetHeader("Vary", LibString().AppendFormat("%s, Accept-Encoding", vary->c_str()));
+            response->SetHeader("Vary", "Accept-Encoding");
             return;
         }
-        response->SetHeader("Vary", "Accept-Encoding");
+
+        LibString combined;
+        bool hasAcceptEncoding = false;
+        for(const auto &value : values)
+        {
+            UInt64 pos = 0;
+            while(pos <= value.size())
+            {
+                const auto comma = value.find(',', pos);
+                LibString token = (comma == LibString::npos) ? value.substr(pos) : value.substr(pos, comma - pos);
+                token = TrimOws(token).tolower();
+                if(token == "accept-encoding")
+                    hasAcceptEncoding = true;
+                if(comma == LibString::npos)
+                    break;
+                pos = comma + 1;
+            }
+            if(!combined.empty())
+                combined.AppendData(", ");
+            combined.AppendData(value);
+        }
+        if(hasAcceptEncoding)
+            return;
+
+        combined.AppendData(", Accept-Encoding");
+        response->SetHeader("Vary", combined);
     }
 }
 
@@ -695,7 +827,19 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
         LibString allow;
         for(Int32 knownMethod : knownMethods)
         {
-            if(_routes.find(_MakeRouteKey(knownMethod, path)) == _routes.end())
+            bool exists = _routes.find(_MakeRouteKey(knownMethod, path)) != _routes.end();
+            if(!exists)
+            {
+                for(const auto &route : _wildcardRoutes)
+                {
+                    if((route._method == knownMethod) && (path.compare(0, route._prefix.size(), route._prefix) == 0))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+            }
+            if(!exists)
                 continue;
 
             if(!allow.empty())
@@ -735,7 +879,7 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
     if(context->_timedOut)
     {
         // 会话已由超时逻辑回 504 并关闭, handler 的结果直接丢弃
-        request->Release();
+        _ReleaseRequest(context, request);
         response->Release();
         context->_handling = false;
         if(_inFlightHandlers > 0)
@@ -750,12 +894,12 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
         && (response->GetStatusCode() == HttpStatusCode::Ok)
         && (response->GetBody().size() >= _responseGzipMinBytes))
     {
-        if(AcceptsGzip(request->GetHeader("accept-encoding")))
+        if(AcceptsGzip(request))
         {
             LibString compressed;
             if(HttpGzip::Compress(response->GetBody(), compressed))
             {
-                response->SetBody(compressed);
+                response->SetBody(std::move(compressed));
                 response->SetHeader("Content-Encoding", "gzip");
                 response->RemoveHeader("content-length");
                 AddVaryAcceptEncoding(response);
@@ -767,21 +911,25 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
         }
     }
 
-    const bool keepAlive = request->IsKeepAlive() && response->IsKeepAlive() && !context->_closed && !_closing;
+    const bool responseAllowsKeepAlive = response->GetHeader("connection") ? response->IsKeepAlive() : true;
+    const bool keepAlive = request->IsKeepAlive() && responseAllowsKeepAlive && !context->_closed && !_closing;
     response->SetKeepAlive(keepAlive);
     response->SetSuppressBody(request->GetMethod() == HttpMethodType::Head);
     
     auto bridge = GetComp<HttpSessionBridge>();
+    bool sendOk = true;
     if(!context->_closed)
     {
-        bridge->SendHttpMsg(context->_sessionId, response);
+        sendOk = bridge->SendHttpMsg(context->_sessionId, response);
         response = NULL;
     }
-    request->Release();
+    _ReleaseRequest(context, request);
     if(response)
         response->Release();
-    if(!keepAlive)
+    if(!keepAlive || !sendOk)
     {
+        // Connection: close 或发送失败都停止后续 pipelined 请求, 不等待异步销毁事件
+        context->_closed = true;
         if(_closing)
             bridge->CloseSessionGracefully(context->_sessionId, _closeCheckIntervalMs, _closeMaxWaitMs);
         else
@@ -793,6 +941,20 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
     co_return;
 }
 
+
+void HttpServer::_ReleaseRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request)
+{
+    if(request)
+    {
+        auto sizeIter = _bufferedRequestSizes.find(request);
+        const UInt64 bodyBytes = (sizeIter == _bufferedRequestSizes.end()) ? 0 : sizeIter->second;
+        if(sizeIter != _bufferedRequestSizes.end())
+            _bufferedRequestSizes.erase(sizeIter);
+        context->_bufferedBodyBytes = (bodyBytes < context->_bufferedBodyBytes) ? (context->_bufferedBodyBytes - bodyBytes) : 0;
+        _bufferedRequestBodyBytes = (bodyBytes < _bufferedRequestBodyBytes) ? (_bufferedRequestBodyBytes - bodyBytes) : 0;
+        request->Release();
+    }
+}
 
 void HttpServer::_FinishRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context)
 {
