@@ -28,6 +28,8 @@
 
 #include <pch.h>
 #include <OptionComp/Http/Impl/HttpProtocolStack.h>
+#include <OptionComp/Http/HttpRequest.h>
+#include <OptionComp/Http/HttpResponse.h>
 #include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
 #include <kernel/comp/NetEngine/LibSocket.h>
 #include <kernel/comp/LibStream.h>
@@ -394,8 +396,8 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
         }
         if(!message)
             break;
-        // 服务端支持 gzip 请求体: 解压后再交给业务, 解压上限与 body 上限一致(防 zip bomb)
-        if((_mode == HttpStackMode::Server) && (message != NULL))
+        // gzip body 解压(服务端请求体/客户端响应体), 在 I/O 线程收包完成时处理, 上限同 body 上限(防 zip bomb)
+        if(message != NULL)
         {
             if(auto *encoding = message->GetHeader("content-encoding");
                 (encoding != NULL) && (encoding->tolower().find("gzip") != LibString::npos))
@@ -412,11 +414,31 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
                 else
                 {
                     const Int32 gzipErr = (gzipResult == HttpGzip::TooLarge) ? Status::Http_BodyTooLarge : Status::Http_BadMessage;
-                    CLOG_ERROR("inflate gzip request body fail result:%d, session:%llu", gzipResult, session->GetId());
-                    _SendErrorResponse(state, gzipErr);
+                    if(_mode == HttpStackMode::Server)
+                    {
+                        CLOG_ERROR("inflate gzip request body fail result:%d, session:%llu", gzipResult, session->GetId());
+                        _SendErrorResponse(state, gzipErr);
+                    }
+                    else
+                    {
+                        CLOG_WARN("inflate gzip response body fail result:%d, session:%llu", gzipResult, session->GetId());
+                    }
                     message->Release();
                     return gzipErr;
                 }
+            }
+
+            // I/O 线程预解析参数(业务线程 GetParam/GetParams 只查缓存, 不承担解析开销):
+            // 服务端请求: query + urlencoded/multipart 表单字段; 客户端响应: urlencoded 表单体
+            if(_mode == HttpStackMode::Server)
+            {
+                if(auto *request = dynamic_cast<HttpRequest *>(message))
+                    (void)request->GetParams();
+            }
+            else
+            {
+                if(auto *response = dynamic_cast<HttpResponse *>(message))
+                    (void)response->GetParams();
             }
         }
 

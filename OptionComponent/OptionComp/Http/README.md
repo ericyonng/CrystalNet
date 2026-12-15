@@ -247,6 +247,7 @@ void MyHost::OnRegisterComps()
 | `HttpRequest::AddParam(k, v)` | GET→query（form 编码，空格为 `+`）；POST→urlencoded body |
 | `HttpRequest::AddFormFile(field, fileName, contentType, data)` | multipart/form-data 上传 |
 | `HttpRequest::ParseMultipart(parts)` | 服务端解析 multipart（`FormPart{_name,_fileName,_contentType,_data}`） |
+| `HttpMessage::GetParam(key)` / `HasParam` / `GetParams()`（`HttpRequest` 与 `HttpResponse` 通用） | 统一参数读取（已解码）：请求 = query + urlencoded 表单体 + multipart 普通字段 + JSON 顶层字段 + 本地 `AddParam`；响应 = urlencoded 表单体或 JSON 顶层字段（`nlohmann::json`；字符串原样，数字/布尔/null/嵌套为 compact 文本，顶层数组用下标键）；同名 body 覆盖 query；未找到返回 NULL。**收发双向均在 I/O 线程收包完成（含 gzip 解压）后预解析并缓存，业务线程只查缓存**；原始串仍可用 `GetQuery()/GetBody()/ParseMultipart()` |
 | `HttpRequest::SetPath/SetQuery/SetHeader/SetBody` | 签名类接口建议用 `SetQuery` 传已编码串 |
 | `HttpRequest::AddQueryParamRfc3986(k, v)` | RFC3986 编码后追加 query（空格 `%20`，签名场景用这个） |
 | `HttpUriEncode::Encode/Decode/BuildCanonicalQuery` | 编码/解码/规范 query 拼接工具 |
@@ -275,7 +276,7 @@ testsuit_debug.exe --http-only
 - 通过标准：`========== OptionComp/Http test end, fail:0 ==========`；单条失败打印 `[FAIL] 用例名`。
 - 用例代码：`testsuit/testsuit/testinst/TestHttp.cpp`（`RunNetworkTests` 串行编排，`CheckTrue` 断言）。
 
-### 8.2 用例与特性对照（共 124 条断言，全绿）
+### 8.2 用例与特性对照（共 135 条断言，全绿）
 
 | 分组 | 代表用例 |
 |---|---|
@@ -288,6 +289,7 @@ testsuit_debug.exe --http-only
 | 客户端能力 | `client follows 302 redirect`、`client gunzip response body`、`client receives chunked stream response`、`client builds multipart form data`、`server inflates gzip request body` |
 | 并发/压力 | `concurrent short-connection requests`、`client create/destroy stress keeps requests working` |
 | 容量/超时策略 | `prefix route matches longest prefix`、`307 redirect keeps post body`、`server idle timeout closes keep-alive session`、`max session count rejects extra session`、`handler timeout returns 504` |
+| 参数编码 | `params demo get query string`、`params demo post form body`、`params demo post json with rfc3986 query`、`params api get param`、`params api post form param`、`params api ignores json body`、`params api multipart field`、`response params from form body`、`response params after gzip decompress`、`params api parses json body`、`request params from json body`、`response params from json body` |
 | 重定向 body/解析边界 | `307 redirect keeps form post body`、`307 redirect keeps multipart body`、`pool retry keeps form post body`、`parser rejects percent-encoded nul path`、`multipart parses name/filename order and filename star`、`oversized header gets 431`、`307 redirect keeps form content type`、`scheme relative redirect resolved as absolute`、`empty gzip body treated as empty`、`multipart quoted semicolon in name`、`redirect strips fragment`、`redirect query only keeps path`、`partial response and rst reports error promptly` |
 | 裸 socket/协议边界 | `parser options asterisk form`（`OPTIONS *`→`/*`）、`parser http1.0 keep-alive semantics`、`parser thousand small headers`、`connect method rejected with 400`、`trace method rejected with 400`、`oversized header gets 400` |
 | 容量/证书/版本 | `large streaming response delivered`（4MB/64 块）、`128 concurrent requests succeed`（两波 64）、`partial response and rst reports error`、`expired certificate rejected`、`tls negotiated version observable:0x304` |

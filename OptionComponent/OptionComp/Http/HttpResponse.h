@@ -72,6 +72,8 @@ private:
     bool _suppressBody;
     BodyStream *_bodyStream = NULL;
 
+    void _CollectParams(std::map<LibString, LibString> &out) const override;
+
     template<typename StreamType>
     bool _EncodeTo(StreamType &stream) const;
 };

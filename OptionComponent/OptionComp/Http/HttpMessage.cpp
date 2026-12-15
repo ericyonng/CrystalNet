@@ -28,6 +28,8 @@
 
 #include <pch.h>
 #include <OptionComp/Http/HttpMessage.h>
+#include <OptionComp/Http/HttpUriEncode.h>
+#include <nlohmann/json.hpp>
 #include <kernel/comp/LibStream.h>
 #include <kernel/common/macro.h>
 #include <cstdlib>
@@ -82,12 +84,119 @@ bool HttpMessage::Decode(LibStream<_Build::TL> &stream)
     return false;
 }
 
+bool HttpMessage::LooksLikeJsonBody(const LibString &body)
+{
+    for(UInt64 idx = 0; idx < body.size(); ++idx)
+    {
+        const char ch = body[idx];
+        if((ch == ' ') || (ch == '\t') || (ch == '\r') || (ch == '\n'))
+            continue;
+        return (ch == '{') || (ch == '[');
+    }
+    return false;
+}
+
+bool HttpMessage::ParseJsonParams(const LibString &body, std::map<LibString, LibString> &out)
+{
+    if(body.empty())
+        return false;
+
+    const auto doc = nlohmann::json::parse(body.c_str(), body.c_str() + body.size(), nullptr, false);
+    if(doc.is_discarded() || ((!doc.is_object()) && (!doc.is_array())))
+        return false;
+
+    auto putValue = [&out](const LibString &key, const nlohmann::json &value)
+    {
+        if(value.is_string())
+            out[key] = LibString(value.get<std::string>());
+        else
+            out[key] = LibString(value.dump());
+    };
+
+    if(doc.is_object())
+    {
+        for(auto iter = doc.begin(); iter != doc.end(); ++iter)
+            putValue(LibString(iter.key()), iter.value());
+    }
+    else
+    {
+        UInt64 index = 0;
+        for(const auto &element : doc)
+        {
+            putValue(LibString().AppendFormat("%llu", static_cast<UInt64>(index)), element);
+            ++index;
+        }
+    }
+    return true;
+}
+
+void HttpMessage::_InvalidateParams()
+{
+    _parsedParams.clear();
+    _paramsParsed = false;
+}
+
+void HttpMessage::ParseUrlEncodedParams(const LibString &encoded, std::map<LibString, LibString> &out, bool overrideExisting)
+{
+    UInt64 pos = 0;
+    while(pos < encoded.size())
+    {
+        const auto ampPos = encoded.find('&', pos);
+        const LibString pair = (ampPos == LibString::npos)
+            ? encoded.substr(pos) : encoded.substr(pos, ampPos - pos);
+        pos = (ampPos == LibString::npos) ? encoded.size() : (ampPos + 1);
+        if(pair.empty())
+            continue;
+
+        const auto eqPos = pair.find('=');
+        const LibString rawKey = (eqPos == LibString::npos) ? pair : LibString(pair.substr(0, eqPos));
+        const LibString rawVal = (eqPos == LibString::npos) ? LibString() : LibString(pair.substr(eqPos + 1));
+        const LibString key = HttpUriEncode::Decode(rawKey, true);
+        const LibString value = HttpUriEncode::Decode(rawVal, true);
+
+        if(overrideExisting)
+            out[key] = value;
+        else
+            out.emplace(key, value);
+    }
+}
+
+void HttpMessage::_EnsureParamsParsed() const
+{
+    if(_paramsParsed)
+        return;
+
+    _paramsParsed = true;
+    _parsedParams.clear();
+    _CollectParams(_parsedParams);
+}
+
+const LibString *HttpMessage::GetParam(const LibString &key) const
+{
+    _EnsureParamsParsed();
+    auto iter = _parsedParams.find(key);
+    return iter == _parsedParams.end() ? NULL : &iter->second;
+}
+
+bool HttpMessage::HasParam(const LibString &key) const
+{
+    _EnsureParamsParsed();
+    return _parsedParams.find(key) != _parsedParams.end();
+}
+
+const std::map<LibString, LibString> &HttpMessage::GetParams() const
+{
+    _EnsureParamsParsed();
+    return _parsedParams;
+}
+
 void HttpMessage::SetVersion(const LibString &version) { _version = version; }
 const LibString &HttpMessage::GetVersion() const { return _version; }
 
 void HttpMessage::SetHeader(const LibString &name, const LibString &value)
 {
     _headers[_NormalizeHeaderName(_StripCrlf(name))] = _StripCrlf(value);
+    _OnMessageChanged();
 }
 
 const LibString *HttpMessage::GetHeader(const LibString &name) const
@@ -98,24 +207,33 @@ const LibString *HttpMessage::GetHeader(const LibString &name) const
 
 bool HttpMessage::RemoveHeader(const LibString &name)
 {
-    return _headers.erase(_NormalizeHeaderName(_StripCrlf(name))) != 0;
+    const bool removed = _headers.erase(_NormalizeHeaderName(_StripCrlf(name))) != 0;
+    if(removed)
+        _OnMessageChanged();
+    return removed;
 }
 
 const std::map<LibString, LibString> &HttpMessage::GetHeaders() const { return _headers; }
 
-void HttpMessage::SetBody(const LibString &body) { _body = body; }
+void HttpMessage::SetBody(const LibString &body)
+{
+    _body = body;
+    _OnMessageChanged();
+}
 
 void HttpMessage::SetBody(const Byte8 *data, UInt64 len)
 {
     _body.clear();
     if(data && len)
         _body.AppendData(data, static_cast<Int64>(len));
+    _OnMessageChanged();
 }
 
 void HttpMessage::AppendBody(const Byte8 *data, UInt64 len)
 {
     if(data && len)
         _body.AppendData(data, static_cast<Int64>(len));
+    _OnMessageChanged();
 }
 
 const LibString &HttpMessage::GetBody() const { return _body; }

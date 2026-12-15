@@ -102,6 +102,29 @@ const LibString &HttpResponse::GetReason() const { return _reason; }
 void HttpResponse::SetSuppressBody(bool suppress) { _suppressBody = suppress; }
 bool HttpResponse::IsSuppressBody() const { return _suppressBody; }
 
+void HttpResponse::_CollectParams(std::map<LibString, LibString> &out) const
+{
+    if(_body.empty())
+        return;
+
+    const LibString lowerContentType = GetHeader("content-type")
+        ? GetHeader("content-type")->tolower() : LibString();
+    if(lowerContentType.find("application/x-www-form-urlencoded") != LibString::npos)
+    {
+        ParseUrlEncodedParams(_body, out, true);
+    }
+    else if((lowerContentType.find("json") != LibString::npos)
+        || (lowerContentType.empty() && LooksLikeJsonBody(_body)))
+    {
+        ParseJsonParams(_body, out);
+    }
+    else if(lowerContentType.empty() && (_body[0] != '<') && (_body.find('=') != LibString::npos))
+    {
+        // 未声明 Content-Type、不是 JSON/XML 且形如 k=v 时按表单兜底
+        ParseUrlEncodedParams(_body, out, true);
+    }
+}
+
 LibString HttpResponse::SerializeHead() const
 {
     const bool statusAllowsBody = !((_statusCode >= 100 && _statusCode < 200) || _statusCode == HttpStatusCode::NoContent || _statusCode == HttpStatusCode::NotModified);

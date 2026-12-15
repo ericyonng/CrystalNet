@@ -46,6 +46,9 @@ struct HttpResult
     bool IsSuccess() const { return _errCode == Status::Success; }
     Int32 GetStatusCode() const { return _hasResponse ? _response.GetStatusCode() : 0; }
     const LibString &GetBody() const { return _response.GetBody(); }
+    const LibString *GetParam(const LibString &key) const { return _response.GetParam(key); }
+    bool HasParam(const LibString &key) const { return _response.HasParam(key); }
+    const std::map<LibString, LibString> &GetParams() const { return _response.GetParams(); }
 };
 
 struct HttpListenResult

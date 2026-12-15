@@ -31,7 +31,6 @@
 #include <kernel/comp/Utils/RttiUtil.h>
 #include <kernel/comp/LibTime.h>
 #include <kernel/comp/Coroutines/CoDelay.h>
-#include <OptionComp/Http/Impl/HttpGzip.h>
 #include <cstdlib>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 
@@ -862,33 +861,6 @@ void HttpClient::_OnSessionDestroyEv(LibEvent *ev)
 
 void HttpClient::_OnResponse(UInt64 sessionId, HttpResponse *response)
 {
-    // gzip 响应体解压(只处理 gzip, brotli 未引入依赖)
-    if(auto *encoding = response->GetHeader("content-encoding");
-        (encoding != NULL) && (encoding->tolower().find("gzip") != LibString::npos))
-    {
-        LibString inflated;
-        const auto gzipResult = HttpGzip::Decompress(response->GetBody(), inflated, _maxBodyBytes);
-        if(gzipResult == HttpGzip::Ok)
-        {
-            response->SetBody(inflated);
-            response->RemoveHeader("content-encoding");
-            response->RemoveHeader("content-length");
-        }
-        else
-        {
-            // 解压失败(格式/CRC)或超过上限(防 zip bomb): 按错误结束请求
-            CLOG_WARN("gunzip response fail result:%d, session:%llu", gzipResult, sessionId);
-            auto failIter = _sessionRefPending.find(sessionId);
-            if(failIter != _sessionRefPending.end())
-            {
-                _CompleteRequest(failIter->second
-                    , gzipResult == HttpGzip::TooLarge ? Status::Http_BodyTooLarge : Status::Http_BadMessage);
-            }
-            response->Release();
-            return;
-        }
-    }
-
     auto iter = _sessionRefPending.find(sessionId);
     if(iter != _sessionRefPending.end())
     {

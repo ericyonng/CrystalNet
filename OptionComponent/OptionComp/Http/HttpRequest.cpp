@@ -74,6 +74,7 @@ const LibString &HttpRequest::GetQuery() const { return _query; }
 void HttpRequest::AddParam(const LibString &name, const LibString &value)
 {
     _params.push_back(std::make_pair(name, value));
+    _InvalidateParams();
 }
 
 namespace
@@ -258,7 +259,55 @@ void HttpRequest::AddQueryParamRfc3986(const LibString &name, const LibString &v
     _query.AppendData(HttpUriEncode::Encode(name)).AppendData("=").AppendData(HttpUriEncode::Encode(value));
 }
 
-void HttpRequest::ClearParams() { _params.clear(); }
+void HttpRequest::ClearParams()
+{
+    _params.clear();
+    _InvalidateParams();
+}
+
+void HttpRequest::_CollectParams(std::map<LibString, LibString> &out) const
+{
+    // 客户端本地 AddParam(尚未编码进 query/body 时也能取)
+    for(const auto &param : _params)
+        out.emplace(param.first, param.second);
+
+    // 1) query string(所有方法)
+    if(!_query.empty())
+        ParseUrlEncodedParams(_query, out, false);
+
+    // 2) 表单体 / multipart 字段
+    if(!_body.empty())
+    {
+        const LibString lowerContentType = GetHeader("content-type")
+            ? GetHeader("content-type")->tolower() : LibString();
+        if(lowerContentType.find("application/x-www-form-urlencoded") != LibString::npos)
+        {
+            ParseUrlEncodedParams(_body, out, true);
+        }
+        else if(lowerContentType.find("multipart/form-data") != LibString::npos)
+        {
+            std::vector<FormPart> parts;
+            if(ParseMultipart(parts))
+            {
+                for(const auto &part : parts)
+                {
+                    if(part._fileName.empty())
+                        out[part._name] = part._data;
+                }
+            }
+        }
+        else if((lowerContentType.find("json") != LibString::npos)
+            || (lowerContentType.empty() && LooksLikeJsonBody(_body)))
+        {
+            ParseJsonParams(_body, out);
+        }
+        else if(lowerContentType.empty() && (_body[0] != '<') && (_body.find('=') != LibString::npos))
+        {
+            // 未声明 Content-Type 且形如 k=v 的简单表单体
+            ParseUrlEncodedParams(_body, out, true);
+        }
+    }
+}
 
 LibString HttpRequest::BuildRequestTarget() const
 {
@@ -298,6 +347,7 @@ void HttpRequest::AddFormFile(const LibString &field, const LibString &fileName,
     file._contentType = contentType;
     file._data = data;
     _files.push_back(file);
+    _InvalidateParams();
 }
 
 LibString HttpRequest::BuildMultipartBody() const

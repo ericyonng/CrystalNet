@@ -118,6 +118,30 @@ namespace
 #endif
     }
 
+    // 解析 application/x-www-form-urlencoded 或 query string: 返回 "k1=v1;k2=v2;"
+    static KERNEL_NS::LibString ParseUrlEncodedFields(const KERNEL_NS::LibString &encoded)
+    {
+        KERNEL_NS::LibString out;
+        UInt64 pos = 0;
+        while(pos < encoded.size())
+        {
+            const auto ampPos = encoded.find('&', pos);
+            const KERNEL_NS::LibString pair = (ampPos == KERNEL_NS::LibString::npos)
+                ? encoded.substr(pos) : encoded.substr(pos, ampPos - pos);
+            pos = (ampPos == KERNEL_NS::LibString::npos) ? encoded.size() : (ampPos + 1);
+            if(pair.empty())
+                continue;
+
+            const auto eqPos = pair.find('=');
+            const KERNEL_NS::LibString rawKey = (eqPos == KERNEL_NS::LibString::npos) ? pair : KERNEL_NS::LibString(pair.substr(0, eqPos));
+            const KERNEL_NS::LibString rawVal = (eqPos == KERNEL_NS::LibString::npos) ? KERNEL_NS::LibString() : KERNEL_NS::LibString(pair.substr(eqPos + 1));
+            out.AppendFormat("%s=%s;"
+                , KERNEL_NS::HttpUriEncode::Decode(rawKey, true).c_str()
+                , KERNEL_NS::HttpUriEncode::Decode(rawVal, true).c_str());
+        }
+        return out;
+    }
+
     // 裸 socket 发一段请求, 读到出现 needle 或超时为止
     static bool RawExchange(UInt16 port, const KERNEL_NS::LibString &request, KERNEL_NS::LibString &response, const char *needle)
     {
@@ -1008,6 +1032,101 @@ namespace
         }
 
         {
+            auto paramsApi = [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+            {
+                auto valueOrNull = [req](const char *key) -> KERNEL_NS::LibString
+                {
+                    auto *value = req->GetParam(key);
+                    return value ? *value : KERNEL_NS::LibString("<null>");
+                };
+
+                KERNEL_NS::LibString body;
+                body.AppendFormat("a=%s;s=%s;field=%s;missing=%s;count=%llu"
+                    , valueOrNull("a").c_str()
+                    , valueOrNull("s").c_str()
+                    , valueOrNull("field").c_str()
+                    , valueOrNull("missing").c_str()
+                    , static_cast<UInt64>(req->GetParams().size()));
+                res->SetBody(body);
+                co_return;
+            };
+            server->Route(KERNEL_NS::HttpMethodType::Get, "/params-api", paramsApi);
+            server->Route(KERNEL_NS::HttpMethodType::Post, "/params-api", paramsApi);
+        }
+
+        server->Get("/form-response", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetHeader("Content-Type", "application/x-www-form-urlencoded");
+            res->SetBody("code=0&msg=hello+world&p=a%2Fb");
+            co_return;
+        });
+
+        server->Get("/form-response-gzip", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            KERNEL_NS::LibString compressed;
+            KERNEL_NS::HttpGzip::Compress("code=0&msg=gzip+ok", compressed);
+            res->SetHeader("Content-Type", "application/x-www-form-urlencoded");
+            res->SetHeader("Content-Encoding", "gzip");
+            res->SetBody(compressed);
+            co_return;
+        });
+
+        server->Get("/json-response", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetHeader("Content-Type", "application/json");
+            res->SetBody("{\"code\":0,\"msg\":\"ok\",\"nested\":{\"a\":1},\"list\":[1,2]}");
+            co_return;
+        });
+
+        {
+            auto jsonParams = [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+            {
+                auto valueOrNull = [req](const char *key) -> KERNEL_NS::LibString
+                {
+                    auto *value = req->GetParam(key);
+                    return value ? *value : KERNEL_NS::LibString("<null>");
+                };
+
+                KERNEL_NS::LibString body;
+                body.AppendFormat("name=%s;n=%s;nested=%s;list=%s;missing=%s;count=%llu"
+                    , valueOrNull("name").c_str()
+                    , valueOrNull("n").c_str()
+                    , valueOrNull("nested").c_str()
+                    , valueOrNull("list").c_str()
+                    , valueOrNull("missing").c_str()
+                    , static_cast<UInt64>(req->GetParams().size()));
+                res->SetBody(body);
+                co_return;
+            };
+            server->Route(KERNEL_NS::HttpMethodType::Post, "/json-params", jsonParams);
+        }
+
+        {
+            auto paramsDemo = [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+            {
+                const std::string contentType = req->GetHeader("content-type")
+                    ? std::string(*req->GetHeader("content-type")) : std::string("none");
+                const bool isFormPost = (req->GetMethod() == KERNEL_NS::HttpMethodType::Post)
+                    && (contentType.find("application/x-www-form-urlencoded") != std::string::npos);
+
+                const KERNEL_NS::LibString fields = isFormPost ? ParseUrlEncodedFields(req->GetBody())
+                    : ((req->GetMethod() == KERNEL_NS::HttpMethodType::Get) ? ParseUrlEncodedFields(req->GetQuery()) : KERNEL_NS::LibString());
+
+                KERNEL_NS::LibString body;
+                body.AppendFormat("method=%s;ct=%s;query=%s;body=%s;fields=%s"
+                    , KERNEL_NS::HttpMethodType::ToString(req->GetMethod())
+                    , contentType.c_str()
+                    , req->GetQuery().c_str()
+                    , req->GetBody().c_str()
+                    , fields.c_str());
+                res->SetBody(body);
+                co_return;
+            };
+            server->Route(KERNEL_NS::HttpMethodType::Get, "/params-demo", paramsDemo);
+            server->Route(KERNEL_NS::HttpMethodType::Post, "/params-demo", paramsDemo);
+        }
+
+        {
             auto echoContentType = [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
             {
                 if(auto *contentType = req->GetHeader("content-type"))
@@ -1600,6 +1719,140 @@ namespace
         co_return;
     }
 
+    // 参数添加与解出演示: GET 查询串 / POST 表单 / POST JSON + RFC3986 query
+    static KERNEL_NS::CoTask<void> RunParamsDemoTests(KERNEL_NS::IHttpClient *client)
+    {
+        {
+            // GET: SetQuery(原样) + AddQueryParamRfc3986(%20) + AddParam(表单编码, 空格变 +)
+            auto *req = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/params-demo");
+            req->SetQuery("fixed=0");
+            req->AddQueryParamRfc3986("r", "x y/z");
+            req->AddParam("a", "1");
+            req->AddParam("s", "a b");
+            auto res = co_await client->Request(req);
+            const KERNEL_NS::LibString &body = res.GetBody();
+            CheckTrue(res._errCode == Status::Success
+                && (body.find("method=GET;") != KERNEL_NS::LibString::npos)
+                && (body.find("query=fixed=0&r=x%20y%2Fz&a=1&s=a+b") != KERNEL_NS::LibString::npos)
+                && (body.find("fields=fixed=0;r=x y/z;a=1;s=a b;") != KERNEL_NS::LibString::npos)
+                , "params demo get query string");
+        }
+        {
+            // POST 表单: AddParam 进 body, 自动带 application/x-www-form-urlencoded
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/params-demo");
+            req->AddParam("a", "1");
+            req->AddParam("s", "a b");
+            auto res = co_await client->Request(req);
+            const KERNEL_NS::LibString &body = res.GetBody();
+            CheckTrue(res._errCode == Status::Success
+                && (body.find("method=POST;ct=application/x-www-form-urlencoded;query=;body=a=1&s=a+b;fields=a=1;s=a b;")
+                    != KERNEL_NS::LibString::npos)
+                , "params demo post form body");
+        }
+        {
+            // POST JSON: body 自己设, query 签名参数用 AddQueryParamRfc3986
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/params-demo");
+            req->AddQueryParamRfc3986("q", "a b");
+            req->SetHeader("Content-Type", "application/json");
+            req->SetBody("{\"k\":\"v\"}");
+            auto res = co_await client->Request(req);
+            const KERNEL_NS::LibString &body = res.GetBody();
+            CheckTrue(res._errCode == Status::Success
+                && (body.find("method=POST;ct=application/json;query=q=a%20b;body={\"k\":\"v\"};fields=")
+                    != KERNEL_NS::LibString::npos)
+                , "params demo post json with rfc3986 query");
+        }
+        {
+            // 统一 GetParam: GET query(RFC3986 + AddParam) 自动解码
+            auto *req = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/params-api");
+            req->AddQueryParamRfc3986("r", "x y/z");
+            req->AddParam("a", "1");
+            req->AddParam("s", "a b");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success
+                && (res.GetBody() == "a=1;s=a b;field=<null>;missing=<null>;count=3")
+                , "params api get param");
+        }
+        {
+            // 统一 GetParam: POST 表单
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/params-api");
+            req->AddParam("a", "1");
+            req->AddParam("s", "a b");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success
+                && (res.GetBody() == "a=1;s=a b;field=<null>;missing=<null>;count=2")
+                , "params api post form param");
+        }
+        {
+            // 统一 GetParam: POST JSON 顶层字段也解析(不是表单但自动走 JSON)
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/params-api");
+            req->SetHeader("Content-Type", "application/json");
+            req->SetBody("{\"k\":\"v\"}");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success
+                && (res.GetBody() == "a=<null>;s=<null>;field=<null>;missing=<null>;count=1")
+                , "params api parses json body");
+        }
+        {
+            // 统一 GetParam: JSON 请求字段(字符串/数字/嵌套/数组)
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/json-params");
+            req->SetHeader("Content-Type", "application/json");
+            req->SetBody("{\"name\":\"alice\",\"n\":42,\"nested\":{\"a\":1},\"list\":[1,2]}");
+            auto res = co_await client->Request(req);
+            auto expected = "name=alice;n=42;nested={\"a\":1};list=[1,2];missing=<null>;count=4";
+            CheckTrue(res._errCode == Status::Success && (res.GetBody() == expected)
+                , "request params from json body");
+        }
+        {
+            // 统一 GetParam: multipart 普通字段可取, 附件不进参数
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/params-api");
+            req->AddParam("field", "value");
+            req->AddFormFile("file", "a.txt", "text/plain", "file-data");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success
+                && (res.GetBody() == "a=<null>;s=<null>;field=value;missing=<null>;count=1")
+                , "params api multipart field");
+        }
+        {
+            // 响应统一 GetParam: urlencoded 表单响应体自动解析(IO 线程收包完成时已预解析)
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/form-response"));
+            auto *code = res.GetParam("code");
+            auto *msg = res.GetParam("msg");
+            auto *path = res.GetParam("p");
+            CheckTrue(res._errCode == Status::Success
+                && (code != NULL) && (*code == "0")
+                && (msg != NULL) && (*msg == "hello world")
+                && (path != NULL) && (*path == "a/b")
+                && !res.HasParam("missing")
+                && (res.GetParams().size() == 3)
+                , "response params from form body");
+        }
+        {
+            // 响应先 gzip 解压(协议栈 IO 线程)再预解析参数
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/form-response-gzip"));
+            auto *msg = res.GetParam("msg");
+            CheckTrue(res._errCode == Status::Success && (msg != NULL) && (*msg == "gzip ok")
+                , "response params after gzip decompress");
+        }
+        {
+            // JSON 响应: nlohmann 在 IO 线程预解析顶层字段(嵌套/数组为 compact 文本)
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/json-response"));
+            auto *code = res.GetParam("code");
+            auto *msg = res.GetParam("msg");
+            auto *nested = res.GetParam("nested");
+            auto *list = res.GetParam("list");
+            CheckTrue(res._errCode == Status::Success
+                && (code != NULL) && (*code == "0")
+                && (msg != NULL) && (*msg == "ok")
+                && (nested != NULL) && (*nested == "{\"a\":1}")
+                && (list != NULL) && (*list == "[1,2]")
+                && (res.GetParam("missing") == NULL)
+                && (res.GetParams().size() == 4)
+                , "response params from json body");
+        }
+        co_return;
+    }
+
     static KERNEL_NS::CoTask<void> RunNetworkTests(KERNEL_NS::Poller *owner, KERNEL_NS::IPollerMgr *pollerMgr)
     {
         constexpr Int32 concurrentCount = 64;
@@ -2021,6 +2274,7 @@ namespace
         co_await RunProtocolEdgeTests(client.AsSelf(), server, pollerMgr);
         co_await RunStressTests(client.AsSelf(), pollerMgr);
         co_await RunRawAndStressTests(owner, pollerMgr, client.AsSelf());
+        co_await RunParamsDemoTests(client.AsSelf());
         {
             auto untrusted = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18443");
             untrusted->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
