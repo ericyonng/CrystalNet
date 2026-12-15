@@ -59,6 +59,7 @@ public:
     void SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) override;
     void SetTlsCert(const LibString &certFile, const LibString &keyFile) override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
+    void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) override;
     void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs) override;
     void SetMaxSessionCount(Int32 maxSessionCount) override;
     void SetIdleTimeout(Int64 idleTimeoutMs) override;
@@ -111,6 +112,8 @@ private:
     HttpTlsContext *_tlsContext = NULL;
 
     UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
+    bool _jsonPreParse = true;
+    UInt64 _jsonPreParseMaxBytes = 256 * 1024;
     // 读超时(毫秒), 0 表示对应阶段不限制
     Int64 _readHeaderTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS);
     Int64 _readBodyTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS);

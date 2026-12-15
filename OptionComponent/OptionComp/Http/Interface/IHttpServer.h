@@ -56,6 +56,9 @@ public:
     virtual void SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) = 0;
     virtual void SetTlsCert(const LibString &certFile, const LibString &keyFile) = 0;
     virtual void SetMaxBodyBytes(UInt64 maxBodyBytes) = 0;
+    // JSON 参数预解析(I/O 线程收包完成时): 关闭或 body 超过 maxJsonBytes 则跳过预解析,
+    // 业务首次 GetParam 时惰性解析(语义不变)
+    virtual void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) = 0;
     // 服务端读超时(毫秒): header 阶段/body 阶段各自的"空闲"上限, 每次收到数据重新计时;
     // 请求收全后停表, 所以不会打断慢 handler. 传 0 表示关闭对应阶段, 只影响之后建立的会话
     virtual void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs) = 0;

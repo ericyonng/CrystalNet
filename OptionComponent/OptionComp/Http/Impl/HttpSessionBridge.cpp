@@ -113,6 +113,7 @@ Int32 HttpSessionBridge::_OnInit()
     _protocolStack = new HttpProtocolStack(_mode);
     _protocolStack->SetTlsContext(_tlsContext);
     _protocolStack->SetMaxBodyBytes(_maxBodyBytes);
+    _protocolStack->SetJsonPreParse(_jsonPreParse, _jsonPreParseMaxBytes);
     _protocolStack->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
     _protocolStack->SetPollerMgr(_pollerMgr);
 
@@ -199,6 +200,14 @@ void HttpSessionBridge::SetMaxBodyBytes(UInt64 maxBodyBytes)
     _maxBodyBytes = maxBodyBytes;
     if(_protocolStack)
         _protocolStack->SetMaxBodyBytes(maxBodyBytes);
+}
+
+void HttpSessionBridge::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
+{
+    _jsonPreParse = enabled;
+    _jsonPreParseMaxBytes = maxJsonBytes;
+    if(_protocolStack)
+        _protocolStack->SetJsonPreParse(enabled, maxJsonBytes);
 }
 
 void HttpSessionBridge::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)

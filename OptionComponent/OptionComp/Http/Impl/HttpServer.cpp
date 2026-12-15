@@ -314,6 +314,15 @@ void HttpServer::SetMaxBodyBytes(UInt64 maxBodyBytes)
         bridge->SetMaxBodyBytes(_maxBodyBytes);
 }
 
+void HttpServer::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
+{
+    _jsonPreParse = enabled;
+    _jsonPreParseMaxBytes = maxJsonBytes;
+    auto bridge = GetComp<HttpSessionBridge>();
+    if(LIKELY(bridge))
+        bridge->SetJsonPreParse(enabled, maxJsonBytes);
+}
+
 void HttpServer::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
 {
     _readHeaderTimeoutMs = headerTimeoutMs;
@@ -427,6 +436,7 @@ Int32 HttpServer::_OnCompsCreated()
     bridge->SetPollerMgr(_pollerMgr);
     bridge->SetPoller(_ownerPoller);
     bridge->SetMaxBodyBytes(_maxBodyBytes);
+    bridge->SetJsonPreParse(_jsonPreParse, _jsonPreParseMaxBytes);
     bridge->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
     bridge->SetIdleTimeout(_idleTimeoutMs);
     bridge->SetMode(HttpStackMode::Server);

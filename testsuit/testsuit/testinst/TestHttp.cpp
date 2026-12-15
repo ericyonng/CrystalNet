@@ -1071,6 +1071,22 @@ namespace
             co_return;
         });
 
+        server->Get("/json-deep", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            static const std::string s_deep = []
+            {
+                std::string body = "{\"a\":";
+                body += std::string(80, '[');
+                body += "1";
+                body += std::string(80, ']');
+                body += "}";
+                return body;
+            }();
+            res->SetHeader("Content-Type", "application/json");
+            res->SetBody(s_deep.data(), s_deep.size());
+            co_return;
+        });
+
         server->Get("/json-response", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
         {
             res->SetHeader("Content-Type", "application/json");
@@ -1720,7 +1736,7 @@ namespace
     }
 
     // 参数添加与解出演示: GET 查询串 / POST 表单 / POST JSON + RFC3986 query
-    static KERNEL_NS::CoTask<void> RunParamsDemoTests(KERNEL_NS::IHttpClient *client)
+    static KERNEL_NS::CoTask<void> RunParamsDemoTests(KERNEL_NS::IHttpClient *client, KERNEL_NS::IPollerMgr *pollerMgr)
     {
         {
             // GET: SetQuery(原样) + AddQueryParamRfc3986(%20) + AddParam(表单编码, 空格变 +)
@@ -1849,6 +1865,47 @@ namespace
                 && (res.GetParam("missing") == NULL)
                 && (res.GetParams().size() == 4)
                 , "response params from json body");
+        }
+        {
+            // 深层嵌套 JSON 超过深度限制不解析(防递归栈溢出), body 原始可读
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/json-deep"));
+            CheckTrue(res._errCode == Status::Success && (res.GetParam("a") == NULL) && (res.GetBody().size() > 100)
+                , "response json depth limit rejects");
+        }
+        {
+            // 大附件 multipart: 预解析只扫字段不复制附件, 字段仍可取
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/params-api");
+            const std::string bigFile(128 * 1024, 'F');
+            KERNEL_NS::LibString bigData;
+            bigData.AppendData(bigFile.data(), bigFile.size());
+            req->AddFormFile("file", "big.bin", "application/octet-stream", bigData);
+            req->AddParam("field", "value");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::Success
+                && (res.GetBody() == "a=<null>;s=<null>;field=value;missing=<null>;count=1")
+                , "params api multipart with large file");
+        }
+        {
+            // 关闭 JSON 预解析: 业务首次 GetParam 惰性解析, 结果不变
+            auto noPre = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            noPre->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            noPre->SetJsonPreParse(false, 256 * 1024);
+            noPre->Init();
+            auto res = co_await noPre->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/json-response"));
+            auto *code = res.GetParam("code");
+            CheckTrue(res._errCode == Status::Success && (code != NULL) && (*code == "0")
+                , "json preparse disabled still parses lazily");
+        }
+        {
+            // JSON 预解析体积阈值: 超过阈值跳过预解析, GetParam 惰性解析结果一致
+            auto smallPre = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            smallPre->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            smallPre->SetJsonPreParse(true, 4);
+            smallPre->Init();
+            auto res = co_await smallPre->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/json-response"));
+            auto *msg = res.GetParam("msg");
+            CheckTrue(res._errCode == Status::Success && (msg != NULL) && (*msg == "ok")
+                , "json preparse threshold falls back to lazy");
         }
         co_return;
     }
@@ -2274,7 +2331,7 @@ namespace
         co_await RunProtocolEdgeTests(client.AsSelf(), server, pollerMgr);
         co_await RunStressTests(client.AsSelf(), pollerMgr);
         co_await RunRawAndStressTests(owner, pollerMgr, client.AsSelf());
-        co_await RunParamsDemoTests(client.AsSelf());
+        co_await RunParamsDemoTests(client.AsSelf(), pollerMgr);
         {
             auto untrusted = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18443");
             untrusted->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));

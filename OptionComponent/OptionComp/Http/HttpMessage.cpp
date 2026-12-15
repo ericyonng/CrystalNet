@@ -101,6 +101,41 @@ bool HttpMessage::ParseJsonParams(const LibString &body, std::map<LibString, Lib
     if(body.empty())
         return false;
 
+    // 限制嵌套深度(恶意 [[[[... 深层 JSON 会拖垮 nlohmann 递归解析/栈溢出)
+    static constexpr Int32 kMaxJsonDepth = 64;
+    Int32 depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    for(UInt64 idx = 0; idx < body.size(); ++idx)
+    {
+        const char ch = body[idx];
+        if(inString)
+        {
+            if(escaped)
+                escaped = false;
+            else if(ch == '\\')
+                escaped = true;
+            else if(ch == '"')
+                inString = false;
+            continue;
+        }
+        if(ch == '"')
+        {
+            inString = true;
+            continue;
+        }
+        if((ch == '{') || (ch == '['))
+        {
+            if(++depth > kMaxJsonDepth)
+                return false;
+        }
+        else if((ch == '}') || (ch == ']'))
+        {
+            if(depth > 0)
+                --depth;
+        }
+    }
+
     const auto doc = nlohmann::json::parse(body.c_str(), body.c_str() + body.size(), nullptr, false);
     if(doc.is_discarded() || ((!doc.is_object()) && (!doc.is_array())))
         return false;

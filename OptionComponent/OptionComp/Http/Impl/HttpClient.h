@@ -60,6 +60,7 @@ public:
     void SetIpv4Only(bool enable) override;
     void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
+    void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) override;
     
 #ifdef ENABLE_TEST_SERVICE
     void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs);
@@ -111,6 +112,8 @@ private:
 
     bool _closing = false;
     UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
+    bool _jsonPreParse = true;
+    UInt64 _jsonPreParseMaxBytes = 256 * 1024;
     bool _verifyPeer = true;
     LibString _caFile;
     Int64 _closeCheckIntervalMs = 5000;

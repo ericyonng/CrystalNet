@@ -76,6 +76,7 @@ public:
     IProtocolStack *GetProtocolStack(LibSession *session) override;
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
+    void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes);
     // 服务端读超时(毫秒), 0 表示对应阶段不限制
     void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs);
     // keep-alive 空闲超时(毫秒), 0 表示不限; 只影响之后建立的会话
@@ -130,6 +131,8 @@ private:
     Int32 _mode;
     HttpTlsContext *_tlsContext;
     UInt64 _maxBodyBytes;
+    bool _jsonPreParse = true;
+    UInt64 _jsonPreParseMaxBytes = 256 * 1024;
     HttpProtocolStack *_protocolStack;
     std::unordered_map<UInt64, HttpSessionInfo *> _sessions;
     std::unordered_set<UInt64> _closingSessions;

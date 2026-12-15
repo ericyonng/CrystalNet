@@ -160,6 +160,14 @@ void HttpClient::SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile)
     _caFile = caFile;
 }
 
+void HttpClient::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
+{
+    _jsonPreParse = enabled;
+    _jsonPreParseMaxBytes = maxJsonBytes;
+    if(_sessionBridge)
+        _sessionBridge->SetJsonPreParse(enabled, maxJsonBytes);
+}
+
 void HttpClient::SetMaxBodyBytes(UInt64 maxBodyBytes)
 {
     _maxBodyBytes = maxBodyBytes ? maxBodyBytes : HttpDefaultLimit::MAX_BODY_BYTES;
@@ -795,6 +803,7 @@ Int32 HttpClient::Init()
     _sessionBridge->SetPollerMgr(_pollerMgr);
     _sessionBridge->SetPoller(_ownerPoller);
     _sessionBridge->SetMaxBodyBytes(_maxBodyBytes);
+    _sessionBridge->SetJsonPreParse(_jsonPreParse, _jsonPreParseMaxBytes);
 
     // 会话创建
     auto eventMgr = _ownerPoller->GetEventManager();

@@ -67,6 +67,8 @@ public:
     Int32 Init();
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
+    // JSON 参数预解析开关与体积阈值(超过阈值跳过预解析, 业务 GetParam 惰性解析)
+    void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes);
     // 服务端读超时(毫秒), 0 表示对应阶段不限制; 只影响之后建立的会话
     void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs);
     // keep-alive 空闲超时(毫秒), 0 表示不限; 只影响之后建立的会话
@@ -100,6 +102,9 @@ private:
     const Int32 _mode;
     std::atomic<HttpTlsContext *> _tlsContext;
     std::atomic<UInt64> _maxBodyBytes;
+    std::atomic<bool> _jsonPreParse{true};
+    std::atomic<UInt64> _jsonPreParseMaxBytes{256 * 1024};
+    bool _ShouldPreParse(HttpMessage *message) const;
     // 读超时(毫秒), 0 表示对应阶段不限制
     std::atomic<Int64> _readHeaderTimeoutMs;
     std::atomic<Int64> _readBodyTimeoutMs;

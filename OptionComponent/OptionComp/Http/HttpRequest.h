@@ -92,6 +92,8 @@ private:
 
     LibString BuildMultipartBody() const;
     void _CollectParams(std::map<LibString, LibString> &out) const override;
+    // 仅提取 multipart 普通字段(跳过附件数据, 不复制 form-data 内容)
+    bool ExtractMultipartFields(std::map<LibString, LibString> &out) const;
 
     LibString _boundary;
     std::vector<FormFile> _files;

@@ -69,6 +69,9 @@ public:
     virtual void SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") = 0;
     // 设置body数据量上限
     virtual void SetMaxBodyBytes(UInt64 maxBodyBytes) = 0;
+    // JSON 参数预解析(I/O 线程收包完成时): 关闭或 body 超过 maxJsonBytes 则跳过预解析,
+    // 业务首次 GetParam 时惰性解析(语义不变, 只影响解析所在线程)
+    virtual void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) = 0;
 
     // http请求
     virtual CoTask<HttpResult> Request(SmartPtr<HttpRequest, AutoDelMethods::Release> req) = 0;

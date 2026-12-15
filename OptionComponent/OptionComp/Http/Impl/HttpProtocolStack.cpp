@@ -376,6 +376,45 @@ Int32 HttpProtocolStack::_DriveHandshake(SessionStateImpl &state)
     return Status::Http_TlsFail;
 }
 
+void HttpProtocolStack::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
+{
+    _jsonPreParse.store(enabled, std::memory_order_release);
+    _jsonPreParseMaxBytes.store(maxJsonBytes, std::memory_order_release);
+}
+
+bool HttpProtocolStack::_ShouldPreParse(HttpMessage *message) const
+{
+    if(!message)
+        return false;
+
+    // 仅 JSON body 受开关/阈值约束; 表单/query/multipart 仍照常预解析
+    bool jsonLike = false;
+    if(auto *contentType = message->GetHeader("content-type"))
+    {
+        jsonLike = (contentType->tolower().find("json") != LibString::npos);
+    }
+    else
+    {
+        const LibString &body = message->GetBody();
+        for(UInt64 idx = 0; idx < body.size(); ++idx)
+        {
+            const char ch = body[idx];
+            if((ch == ' ') || (ch == '\t') || (ch == '\r') || (ch == '\n'))
+                continue;
+            jsonLike = (ch == '{') || (ch == '[');
+            break;
+        }
+    }
+
+    if(!jsonLike)
+        return true;
+
+    if(!_jsonPreParse.load(std::memory_order_acquire))
+        return false;
+
+    return message->GetBody().size() <= _jsonPreParseMaxBytes.load(std::memory_order_acquire);
+}
+
 Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
 {
     Int32 err = state._parser->Append(data, len);
@@ -430,7 +469,11 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
 
             // I/O 线程预解析参数(业务线程 GetParam/GetParams 只查缓存, 不承担解析开销):
             // 服务端请求: query + urlencoded/multipart 表单字段; 客户端响应: urlencoded 表单体
-            if(_mode == HttpStackMode::Server)
+            if(!_ShouldPreParse(message))
+            {
+                // JSON 预解析关闭或超阈值: 业务首次 GetParam 时惰性解析(语义不变)
+            }
+            else if(_mode == HttpStackMode::Server)
             {
                 if(auto *request = dynamic_cast<HttpRequest *>(message))
                     (void)request->GetParams();

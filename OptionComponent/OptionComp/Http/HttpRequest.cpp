@@ -265,6 +265,101 @@ void HttpRequest::ClearParams()
     _InvalidateParams();
 }
 
+bool HttpRequest::ExtractMultipartFields(std::map<LibString, LibString> &out) const
+{
+    auto *contentType = GetHeader("content-type");
+    if(!contentType)
+        return false;
+
+    const LibString lowerContentType = contentType->tolower();
+    if(lowerContentType.find("multipart/form-data") == LibString::npos)
+        return false;
+
+    const auto boundaryPos = lowerContentType.find("boundary=");
+    if(boundaryPos == LibString::npos)
+        return false;
+
+    LibString boundary = contentType->substr(boundaryPos + 9);
+    const auto semiPos = boundary.find(';');
+    if(semiPos != LibString::npos)
+        boundary = boundary.substr(0, semiPos);
+    boundary = TrimMultipartOws(boundary);
+    if((boundary.size() >= 2) && (boundary[0] == '"') && (boundary[boundary.size() - 1] == '"'))
+        boundary = boundary.substr(1, boundary.size() - 2);
+    if(boundary.empty())
+        return false;
+
+    const LibString delimiter = LibString("--") + boundary;
+    const LibString &body = _body;
+    UInt64 pos = body.find(delimiter);
+    if(pos == LibString::npos)
+        return false;
+
+    bool anyField = false;
+    while(true)
+    {
+        pos += delimiter.size();
+        if(((pos + 1) < body.size()) && (body[pos] == '-') && (body[pos + 1] == '-'))
+            break;
+
+        if(((pos + 1) < body.size()) && (body[pos] == '\r') && (body[pos + 1] == '\n'))
+            pos += 2;
+
+        const LibString nextDelimiter = LibString("\r\n") + delimiter;
+        const auto nextPos = body.find(nextDelimiter, pos);
+        if(nextPos == LibString::npos)
+            break;
+
+        const auto headEnd = body.find("\r\n\r\n", pos);
+        if((headEnd == LibString::npos) || (headEnd > nextPos))
+            return false;
+
+        // 只扫头部: 有 filename/filename* 的附件直接跳过数据, 不复制附件内容
+        LibString name;
+        bool isFile = false;
+        UInt64 linePos = pos;
+        while(linePos < headEnd)
+        {
+            const auto lineEnd = body.find("\r\n", linePos);
+            const UInt64 lineStop = (lineEnd == LibString::npos) ? headEnd : (lineEnd < headEnd ? lineEnd : headEnd);
+            const LibString line = LibString(body.substr(linePos, lineStop - linePos));
+            linePos = (lineEnd == LibString::npos) ? headEnd : (lineEnd + 2);
+
+            const auto colonPos = line.find(':');
+            if(colonPos == LibString::npos)
+                continue;
+
+            const LibString headerName = LibString(line.substr(0, colonPos)).tolower();
+            if(headerName != "content-disposition")
+                continue;
+
+            const LibString headerValue = line.substr(colonPos + 1);
+            ReadDispositionParam(headerValue, "name", name);
+            LibString fileName;
+            LibString fileNameExt;
+            if(ReadDispositionParam(headerValue, "filename*", fileNameExt)
+                || ReadDispositionParam(headerValue, "filename", fileName))
+            {
+                isFile = true;
+            }
+        }
+
+        if(!isFile && !name.empty())
+        {
+            const UInt64 dataStart = headEnd + 4;
+            if(dataStart <= nextPos)
+            {
+                out[name] = LibString(body.substr(dataStart, nextPos - dataStart));
+                anyField = true;
+            }
+        }
+
+        pos = nextPos + 2;
+    }
+
+    return anyField;
+}
+
 void HttpRequest::_CollectParams(std::map<LibString, LibString> &out) const
 {
     // 客户端本地 AddParam(尚未编码进 query/body 时也能取)
@@ -286,15 +381,7 @@ void HttpRequest::_CollectParams(std::map<LibString, LibString> &out) const
         }
         else if(lowerContentType.find("multipart/form-data") != LibString::npos)
         {
-            std::vector<FormPart> parts;
-            if(ParseMultipart(parts))
-            {
-                for(const auto &part : parts)
-                {
-                    if(part._fileName.empty())
-                        out[part._name] = part._data;
-                }
-            }
+            ExtractMultipartFields(out);
         }
         else if((lowerContentType.find("json") != LibString::npos)
             || (lowerContentType.empty() && LooksLikeJsonBody(_body)))

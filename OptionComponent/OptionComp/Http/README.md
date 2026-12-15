@@ -216,7 +216,8 @@ void MyHost::OnRegisterComps()
 | `SetTimeout(TimeSlice)` | **唯一总超时**：连接/TLS/等响应共享剩余预算（默认 30s） |
 | `SetTlsVerifyPeer(bool verify, caFile = "")` | 校验开关；`caFile` 空则用内置 Mozilla CA，非空用指定文件 |
 | `SetIpPreference(Int32)` / `SetIpv4Only(bool)` | 解析策略（默认 IPv4 优先、回退 IPv6） |
-| `SetMaxBodyBytes(UInt64)` | 响应体上限（默认 16MB） |
+| `SetMaxBodyBytes(UInt64)` | 响应体上限（默认 16MB）；运行时改 gzip 立即生效、解析器只影响新会话 |
+| `SetJsonPreParse(bool, UInt64)` | JSON 参数预解析开关与体积阈值（默认 true / 256KB；关闭或超阈值时业务首次 `GetParam` 惰性解析） |
 | `SetKeepAlivePool(bool)` / `SetPoolIdleTimeout(ms)` / `SetPoolMaxIdlePerHost(n)` | 连接池：开关 / 空闲回收（默认 55s，运行时生效）/ 单主机空闲上限（默认 8） |
 | `SetAllowHttpsToHttpDowngrade(bool)` | 是否允许重定向把 https 降级为 http（默认 false，返回 `Http_BadUrl`） |
 | `GetPooledSessionCountForTest()` / `GetReusedSessionCountForTest()` | 观测：池内空闲会话数、复用次数 |
@@ -234,6 +235,7 @@ void MyHost::OnRegisterComps()
 | `Get/Post/Put/Patch/Delete(path, lambda)` | 精确路由；`path` 以 `*` 结尾为前缀路由 |
 | `SetNotFoundHandler(lambda)` | 兜底 404 |
 | `SetMaxBodyBytes(UInt64)` / `SetReadTimeout(headerMs, bodyMs)` | 报文上限 / 分阶段读超时（0=关闭） |
+| `SetJsonPreParse(bool, UInt64)` | JSON 请求体参数预解析开关与体积阈值（默认 true / 256KB；超限时业务首次 `GetParam` 惰性解析） |
 | `SetMaxSessionCount(n)` | 会话上限（0=不限，超限新连接直接关闭） |
 | `SetIdleTimeout(ms)` | keep-alive 空闲回收（默认 75s，0=不限） |
 | `SetHandlerTimeout(ms)` | handler 超时回 504 并关会话（0=关闭；handler 协程无法强杀） |
@@ -247,7 +249,7 @@ void MyHost::OnRegisterComps()
 | `HttpRequest::AddParam(k, v)` | GET→query（form 编码，空格为 `+`）；POST→urlencoded body |
 | `HttpRequest::AddFormFile(field, fileName, contentType, data)` | multipart/form-data 上传 |
 | `HttpRequest::ParseMultipart(parts)` | 服务端解析 multipart（`FormPart{_name,_fileName,_contentType,_data}`） |
-| `HttpMessage::GetParam(key)` / `HasParam` / `GetParams()`（`HttpRequest` 与 `HttpResponse` 通用） | 统一参数读取（已解码）：请求 = query + urlencoded 表单体 + multipart 普通字段 + JSON 顶层字段 + 本地 `AddParam`；响应 = urlencoded 表单体或 JSON 顶层字段（`nlohmann::json`；字符串原样，数字/布尔/null/嵌套为 compact 文本，顶层数组用下标键）；同名 body 覆盖 query；未找到返回 NULL。**收发双向均在 I/O 线程收包完成（含 gzip 解压）后预解析并缓存，业务线程只查缓存**；原始串仍可用 `GetQuery()/GetBody()/ParseMultipart()` |
+| `HttpMessage::GetParam(key)` / `HasParam` / `GetParams()`（`HttpRequest` 与 `HttpResponse` 通用） | 统一参数读取（已解码）；请求 = query + urlencoded 表单体 + multipart 普通字段 + JSON 顶层字段 + 本地 `AddParam`，响应 = urlencoded 表单体或 JSON 顶层字段；未找到返回 NULL。**收发双向均在 I/O 线程收包完成（含 gzip 解压）后预解析并缓存，业务线程只查缓存**；原始串仍可用 `GetQuery()/GetBody()/ParseMultipart()`。细则见 §7.4 |
 | `HttpRequest::SetPath/SetQuery/SetHeader/SetBody` | 签名类接口建议用 `SetQuery` 传已编码串 |
 | `HttpRequest::AddQueryParamRfc3986(k, v)` | RFC3986 编码后追加 query（空格 `%20`，签名场景用这个） |
 | `HttpUriEncode::Encode/Decode/BuildCanonicalQuery` | 编码/解码/规范 query 拼接工具 |
@@ -255,6 +257,38 @@ void MyHost::OnRegisterComps()
 | `HttpResponse::SetChunked(true)` | 整包 chunked |
 | `HttpResponse::SetBodyStream(producer)` | 流式 chunked（`IDelegate<Int32, LibString&>`，空块结束，无背压） |
 | `HttpResponse::SetSuppressBody` | HEAD 响应由框架自动设置 |
+
+### 7.4 参数读取细则（GetParam / JSON / 多值）
+
+**合并来源与优先级**（后写入覆盖先写入的同名键）：
+- `HttpRequest`：本地 `AddParam` → URL query → body（urlencoded 表单 / multipart 普通字段 / JSON 顶层字段）
+- `HttpResponse`：urlencoded 表单体 / JSON 顶层字段
+
+**同键重复规则**：
+- 同一来源内（如 `?a=1&a=2`、表单 `a=1&a=2`）**首现优先**（`emplace`，取 `1`）；
+- 不同来源之间：**body 覆盖 query**（请求 `?a=1` + JSON `{"a":2}` → 取 `2`）；
+- JSON 对象内重复键：由 `nlohmann::json` 决定，保留最后一个；
+- 客户端本地 `AddParam` 与 `AddQueryParamRfc3986` 混用同一 key 时：发送前 `GetParam` 看到本地值，服务端看到 URL query 里的值（避免同键混用）。
+
+**`GetParams()` 返回引用**：指向请求/响应内部的缓存 map；若之后又修改了该消息（`SetHeader/SetBody/AppendBody/RemoveHeader/SetQuery/AddParam/ClearParams/AddFormFile` 等），缓存会被清空重建，旧引用失效，需重新调用获取。
+
+**JSON 文本规则**（`nlohmann::json::parse`，仅在 I/O 线程预解析或首次 `GetParam` 时执行一次）：
+- 只解析**顶层对象/数组**；嵌套对象、数组以 compact JSON 文本作为值（如 `{"a":1}`、`[1,2]`，业务可再 `parse` 该字符串）；
+- 字符串原样（UTF-8）；数字/布尔按 JSON 文本（`42`、`1.5`、`true`）；`null` → 文本 `"null"`；
+- 顶层数组用下标键 `"0"`、`"1"`…；
+- 嵌套深度 > 64、非对象/数组、解析失败：不产生参数（不修改参数表），`GetBody()` 仍可读；
+- 识别条件：`Content-Type` 含 `json`（`application/json`、`text/json`、`*+json`），或空 `Content-Type` 且 body 跳过前导空白以 `{`/`[` 开头；空 `Content-Type` 且含 `=` 才按 urlencoded 兜底。
+
+**`SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)`**（client/server，默认 `true`、256KB）：
+- 仅约束 **JSON body**；表单/query/multipart 仍照常预解析；
+- `enabled=false` 或 JSON body 大于 `maxJsonBytes` → 跳过 I/O 线程预解析，业务首次 `GetParam` 时在**调用线程**惰性解析（结果不变，只改变解析所在线程）；
+- 运行时修改经 bridge 透传到协议栈，对已有会话生效。
+
+**`SetMaxBodyBytes(UInt64)`**（默认 16MB）：
+- **gzip 解压上限**读取协议栈当前值 → 运行时修改立即生效（含已有会话）；
+- **解析器 body 上限**在会话创建时捕获 → 只影响之后建立的会话（与 `SetReadTimeout` 的"只影响新会话"一致）。
+
+**多值 header 限制**：header 容器是 `std::map<name, value>`（单值），同名 header（多个 `Set-Cookie`、多个 `WWW-Authenticate`、多段 `Link`）在解析时后者覆盖前者，发送时 `SetHeader` 也只能设一个；无 `AddHeader/GetHeaderAll`、无 Cookie jar。不影响以 JSON/表单 + Authorization 为主的服务器 API；如涉及网页登录/收银台/多 Cookie 会话需另行扩展（见 §12.2）。
 
 ## 8. 测试与验证
 
@@ -276,7 +310,7 @@ testsuit_debug.exe --http-only
 - 通过标准：`========== OptionComp/Http test end, fail:0 ==========`；单条失败打印 `[FAIL] 用例名`。
 - 用例代码：`testsuit/testsuit/testinst/TestHttp.cpp`（`RunNetworkTests` 串行编排，`CheckTrue` 断言）。
 
-### 8.2 用例与特性对照（共 135 条断言，全绿）
+### 8.2 用例与特性对照（共 139 条断言，全绿）
 
 | 分组 | 代表用例 |
 |---|---|
@@ -289,7 +323,7 @@ testsuit_debug.exe --http-only
 | 客户端能力 | `client follows 302 redirect`、`client gunzip response body`、`client receives chunked stream response`、`client builds multipart form data`、`server inflates gzip request body` |
 | 并发/压力 | `concurrent short-connection requests`、`client create/destroy stress keeps requests working` |
 | 容量/超时策略 | `prefix route matches longest prefix`、`307 redirect keeps post body`、`server idle timeout closes keep-alive session`、`max session count rejects extra session`、`handler timeout returns 504` |
-| 参数编码 | `params demo get query string`、`params demo post form body`、`params demo post json with rfc3986 query`、`params api get param`、`params api post form param`、`params api ignores json body`、`params api multipart field`、`response params from form body`、`response params after gzip decompress`、`params api parses json body`、`request params from json body`、`response params from json body` |
+| 参数编码 | `params demo get query string`、`params demo post form body`、`params demo post json with rfc3986 query`、`params api get param`、`params api post form param`、`params api ignores json body`、`params api multipart field`、`response params from form body`、`response params after gzip decompress`、`params api parses json body`、`request params from json body`、`response params from json body`、`response json depth limit rejects`、`params api multipart with large file`、`json preparse disabled still parses lazily`、`json preparse threshold falls back to lazy` |
 | 重定向 body/解析边界 | `307 redirect keeps form post body`、`307 redirect keeps multipart body`、`pool retry keeps form post body`、`parser rejects percent-encoded nul path`、`multipart parses name/filename order and filename star`、`oversized header gets 431`、`307 redirect keeps form content type`、`scheme relative redirect resolved as absolute`、`empty gzip body treated as empty`、`multipart quoted semicolon in name`、`redirect strips fragment`、`redirect query only keeps path`、`partial response and rst reports error promptly` |
 | 裸 socket/协议边界 | `parser options asterisk form`（`OPTIONS *`→`/*`）、`parser http1.0 keep-alive semantics`、`parser thousand small headers`、`connect method rejected with 400`、`trace method rejected with 400`、`oversized header gets 400` |
 | 容量/证书/版本 | `large streaming response delivered`（4MB/64 块）、`128 concurrent requests succeed`（两波 64）、`partial response and rst reports error`、`expired certificate rejected`、`tls negotiated version observable:0x304` |
@@ -407,6 +441,7 @@ res->SetBodyStream(producer);   // IDelegate<Int32, LibString&>, 空块结束（
 | `br` 压缩 | 需引入 brotli 依赖（`3rd/` 无产物）；`deflate`（zlib 格式）也未支持 |
 | 连接池并发上限 | 池只限制"空闲数"，不限制在途连接 |
 | 每 IP 限流 / handler 并发上限 | 仅 `SetMaxSessionCount` |
+| 多值 header / Cookie jar | header 为单值 map（多个 `Set-Cookie` 只保留最后一个、无 `AddHeader/GetHeaderAll`）；Cookie 存储/回传需业务自建，影响网页登录/收银台/SSO 类流程 |
 | Cookie/认证/重试退避 | 均需业务层自建 |
 
 ### 12.3 已知限制（不再视为缺陷）
