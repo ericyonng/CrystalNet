@@ -157,6 +157,8 @@
 
 - 支持ShortIdGenerator，生成短字符id, 原理: UInt64 id => FF1 => BASE62
 
+- 支持http/https server/client, 版本:http 1.1
+
   
   
   
