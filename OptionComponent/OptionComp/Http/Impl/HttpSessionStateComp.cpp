@@ -64,21 +64,13 @@ HttpSessionStateComp *HttpSessionStateComp::Create(Int32 mode, bool useTls, UInt
     return HttpSessionStateComp::NewThreadLocal_HttpSessionStateComp(mode, useTls, sessionId, pollerId, tlsContext, maxBodyBytes, inboundBudget);
 }
 
-void HttpSessionStateComp::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
+void HttpSessionStateComp::SetSessionLifetime(Int64 lifetimeMs)
 {
     if(UNLIKELY(!_impl))
         return;
 
-    _impl->_readHeaderTimeoutMs = headerTimeoutMs;
-    _impl->_readBodyTimeoutMs = bodyTimeoutMs;
-}
-
-void HttpSessionStateComp::SetIdleTimeout(Int64 idleTimeoutMs)
-{
-    if(UNLIKELY(!_impl))
-        return;
-
-    _impl->_idleTimeoutMs = idleTimeoutMs;
+    const Int64 maxLifetimeMs = static_cast<Int64>(HttpDefaultLimit::SESSION_LIFETIME_MS);
+    _impl->_sessionLifetimeMs = lifetimeMs <= 0 ? 0 : std::min(lifetimeMs, maxLifetimeMs);
 }
 
 Int32 HttpSessionStateComp::_OnInit()
@@ -94,20 +86,16 @@ Int32 HttpSessionStateComp::_OnInit()
 
 Int32 HttpSessionStateComp::_OnStart()
 {
-    // 只有服务端需要防 slowloris: 一个请求收全前超时就关会话;
-    // 收全后停止计时, 所以不会打断慢 handler(空闲 keep-alive 也不计时)
-    // 客户端的响应等待由 Request 的 TimeWait 负责, 这里不重复计时
-    if(UNLIKELY(!_impl) || (_impl->_mode != HttpStackMode::Server) || !_tcpPollerMgr || !_session || _impl->_readTimer)
+    // Session 总生命周期从 Start 起算; 只在此处 Schedule 一次, 后续任何网络/业务事件都不得重排
+    if(UNLIKELY(!_impl) || (_impl->_mode != HttpStackMode::Server) || !_tcpPollerMgr || !_session || _impl->_lifetimeTimer)
         return Status::Success;
-
-    // header=0 表示 header 阶段不限制; body 超时时器等进入 body 阶段后再启动
-    if((_impl->_readHeaderTimeoutMs <= 0) && (_impl->_readBodyTimeoutMs <= 0) && (_impl->_idleTimeoutMs <= 0))
+    if(_impl->_sessionLifetimeMs <= 0)
         return Status::Success;
 
     auto *timer = LibTimer::NewThreadLocal_LibTimer();
     if(UNLIKELY(!timer))
     {
-        CLOG_WARN("create read timeout timer fail session id:%llu", _impl->_sessionId);
+        CLOG_WARN("create session lifetime timer fail session id:%llu", _impl->_sessionId);
         return Status::Success;
     }
 
@@ -116,19 +104,19 @@ Int32 HttpSessionStateComp::_OnStart()
     auto *bridge = _session->GetBridge();
     timer->SetTimeOutHandler([state, tcpPollerMgr, bridge](LibTimer *timer)
     {
-        CLOG_WARN_GLOBAL(HttpSessionStateComp, "http session read timeout, will close session:%llu, poller:%llu", state->_sessionId, state->_pollerId);
+        CLOG_WARN_GLOBAL(HttpSessionStateComp, "http session lifetime expired, close session:%llu, poller:%llu", state->_sessionId, state->_pollerId);
 
+        // 生命周期结束是终止状态: 直接禁止当前 Session 读写并关闭, 不影响其他 Session
         if(LIKELY(tcpPollerMgr))
-            tcpPollerMgr->PostCloseSession(state->_pollerId, 0, bridge, state->_sessionId, 0, true, false);
+            tcpPollerMgr->PostCloseSession(state->_pollerId, 0, bridge, state->_sessionId, 0, true, true);
 
         // 末尾销毁定时器: 之后不再使用捕获对象
-        state->_readTimer = NULL;
+        state->_lifetimeTimer = NULL;
         LibTimer::DeleteThreadLocal_LibTimer(timer);
     });
 
-    state->_readTimer = timer;
-    if(_impl->_readHeaderTimeoutMs > 0)
-        timer->Schedule(TimeSlice::FromMilliSeconds(_impl->_readHeaderTimeoutMs));
+    state->_lifetimeTimer = timer;
+    timer->Schedule(TimeSlice::FromMilliSeconds(state->_sessionLifetimeMs));
     return Status::Success;
 }
 
@@ -140,12 +128,12 @@ void HttpSessionStateComp::_OnWillClose()
         return;
     }
 
-    // 关闭流程里不再需要读超时
-    if(_impl->_readTimer)
+    // 关闭流程里清理尚未到期的一次性生命周期定时器
+    if(_impl->_lifetimeTimer)
     {
-        _impl->_readTimer->Cancel();
-        LibTimer::DeleteThreadLocal_LibTimer(_impl->_readTimer);
-        _impl->_readTimer = NULL;
+        _impl->_lifetimeTimer->Cancel();
+        LibTimer::DeleteThreadLocal_LibTimer(_impl->_lifetimeTimer);
+        _impl->_lifetimeTimer = NULL;
     }
 
     auto stack = _session->GetProtocolStack();

@@ -60,7 +60,7 @@ struct SessionStateImpl
     void ReleasePendingInbound();
     void AdoptCompletedMessageBudget(HttpMessage *message);
     bool IsValid() const;
-    
+
     const bool _useTls;
     const Int32 _mode;
     const UInt64 _sessionId;
@@ -84,15 +84,9 @@ struct SessionStateImpl
     LibSession *_session = NULL;
     bool _closeAfterFlushQueued = false;
     bool _errorResponseQueued = false;
-    // 读超时: 请求收全前计时, 收全或会话结束时停止
-    LibTimer *_readTimer;
-    // 读超时续期节流: 上次续期时间与对应档位
-    Int64 _lastReadTimerArmMs = 0;
-    Int64 _lastReadTimerTimeoutMs = -1;
-    Int64 _readHeaderTimeoutMs;
-    Int64 _readBodyTimeoutMs;
-    // keep-alive 空闲超时(毫秒), 0 表示不限
-    Int64 _idleTimeoutMs;
+    // 生命周期定时器仅在 Session Start 时 Schedule 一次; 网络事件与业务 handler 不得 Cancel 后重排
+    LibTimer *_lifetimeTimer;
+    Int64 _sessionLifetimeMs;
     bool _handshakeStarted;
     bool _handshaked;
     bool _handshakeNotified;

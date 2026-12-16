@@ -344,26 +344,18 @@ void HttpServer::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
         bridge->SetJsonPreParse(enabled, maxJsonBytes);
 }
 
-void HttpServer::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
+void HttpServer::SetSessionLifetime(Int64 lifetimeMs)
 {
-    _readHeaderTimeoutMs = headerTimeoutMs;
-    _readBodyTimeoutMs = bodyTimeoutMs;
+    const Int64 maxLifetimeMs = static_cast<Int64>(HttpDefaultLimit::SESSION_LIFETIME_MS);
+    _sessionLifetimeMs = lifetimeMs <= 0 ? 0 : std::min(lifetimeMs, maxLifetimeMs);
     auto bridge = GetComp<HttpSessionBridge>();
     if(LIKELY(bridge))
-        bridge->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
+        bridge->SetSessionLifetime(_sessionLifetimeMs);
 }
 
 void HttpServer::SetMaxSessionCount(Int32 maxSessionCount)
 {
     _maxSessionCount = (maxSessionCount > 0) ? maxSessionCount : 0;
-}
-
-void HttpServer::SetIdleTimeout(Int64 idleTimeoutMs)
-{
-    _idleTimeoutMs = (idleTimeoutMs > 0) ? idleTimeoutMs : 0;
-    auto bridge = GetComp<HttpSessionBridge>();
-    if(LIKELY(bridge))
-        bridge->SetIdleTimeout(_idleTimeoutMs);
 }
 
 void HttpServer::SetHandlerTimeout(Int64 handlerTimeoutMs)
@@ -473,8 +465,7 @@ Int32 HttpServer::_OnCompsCreated()
     bridge->SetPoller(_ownerPoller);
     bridge->SetMaxBodyBytes(_maxBodyBytes);
     bridge->SetJsonPreParse(_jsonPreParse, _jsonPreParseMaxBytes);
-    bridge->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
-    bridge->SetIdleTimeout(_idleTimeoutMs);
+    bridge->SetSessionLifetime(_sessionLifetimeMs);
     bridge->SetMode(HttpStackMode::Server);
     
     if (_tlsContext)
@@ -614,11 +605,7 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
     ++_inFlightHandlers;
     context->_timedOut = false;
 
-    auto *bridge = GetComp<HttpSessionBridge>();
-    // 请求处理期间暂停读/空闲计时, 避免慢 handler 被会话超时提前关掉
-    if(bridge)
-        bridge->PauseSessionReadTimeout(context->_sessionId);
-
+    // Session 生命周期定时器与 handler 独立, 这里不得暂停或重排它
     // handler 执行超时: 回 504 并关闭会话; handler 协程无法强杀, 其结果丢弃
     const LibString requestVersion = request->GetVersion();
     if(_handlerTimeoutMs > 0)
@@ -974,14 +961,6 @@ void HttpServer::_FinishRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Rel
         return;
     
     _StartNext(context);
-
-    // 没有待处理请求时开始 keep-alive 空闲计时
-    if(!context->_handling && !context->_closed)
-    {
-        auto bridge = GetComp<HttpSessionBridge>();
-        if(bridge)
-            bridge->ResumeSessionIdleTimeout(context->_sessionId);
-    }
 }
 
 LibString HttpServer::_MakeRouteKey(Int32 method, const LibString &path) const

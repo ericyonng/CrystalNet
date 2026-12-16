@@ -59,13 +59,11 @@ public:
     // JSON 参数预解析(I/O 线程收包完成时): 关闭或 body 超过 maxJsonBytes 则跳过预解析,
     // 业务首次 GetParam 时惰性解析(语义不变)
     virtual void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) = 0;
-    // 服务端读超时(毫秒): header 阶段/body 阶段各自的"空闲"上限, 每次收到数据重新计时;
-    // 请求收全后停表, 所以不会打断慢 handler. 传 0 表示关闭对应阶段, 只影响之后建立的会话
-    virtual void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs) = 0;
+    // 单个 Session 的总生命周期(毫秒): 启动时只调度一次, 收包/完整请求/handler 均不暂停或续期;
+    // 默认及最大值为 30000ms, 到期直接关闭当前 Session. 0 表示不限制, 只影响之后建立的会话
+    virtual void SetSessionLifetime(Int64 lifetimeMs) = 0;
     // 会话数量上限(0=不限): 超过后新连入的会话直接关闭, 防止连接耗尽
     virtual void SetMaxSessionCount(Int32 maxSessionCount) = 0;
-    // keep-alive 空闲超时(毫秒, 0=不限): 请求处理完且响应已投递后开始计时, 到期关闭会话
-    virtual void SetIdleTimeout(Int64 idleTimeoutMs) = 0;
     // 路由handler执行超时(毫秒, 0=不限): 超时回504并关闭会话; handler协程无法被强杀, 其结果会被丢弃
     virtual void SetHandlerTimeout(Int64 handlerTimeoutMs) = 0;
     // 响应体超过该字节数且客户端 Accept-Encoding 允许 gzip 时自动压缩(0=关闭, 默认关)

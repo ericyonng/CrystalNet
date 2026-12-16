@@ -135,12 +135,8 @@ public:
         // 完整 body 已读入内存后, 单连接/整个 server 的排队+处理中 body 预算
         MAX_BUFFERED_BODY_BYTES_PER_SESSION = 32 * 1024 * 1024,
         MAX_BUFFERED_BODY_BYTES_PER_SERVER = 256 * 1024 * 1024,
-        // 请求头收全的最长空闲时间(期间一个字节都没收到就关闭会话, 防 slowloris)
-        READ_HEADER_TIMEOUT_MS = 10 * 1000,
-        // 请求 body 收全的最长空闲时间(大文件慢速上传每收到数据会重新计时)
-        READ_BODY_TIMEOUT_MS = 60 * 1000,
-        // keep-alive 连接空闲超时: 必须大于客户端连接池的空闲时间(常见 55~60s), 否则池中连接会被服务端先关
-        IDLE_TIMEOUT_MS = 75 * 1000,
+        // 单个 Session 从启动到关闭的总生命周期: 只调度一次, 收包、请求和 handler 均不续期
+        SESSION_LIFETIME_MS = 30 * 1000,
     };
 };
 

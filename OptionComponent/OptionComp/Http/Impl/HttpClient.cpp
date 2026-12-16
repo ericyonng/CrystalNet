@@ -1331,8 +1331,8 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
             }
         }
 
-        // 发起连接(用剩余预算, 不再固定截断到 1 秒)
-        const Int64 timeoutMs = std::max<Int64>(1, pending->_deadLineMs - LibTime::NowMilliTimestamp());
+        // 发起连接(用剩余预算, 至少30秒, 做超时重试, 因为网络状况可能不是很稳定)
+        const Int64 timeoutMs = std::max<Int64>(30000, pending->_deadLineMs - LibTime::NowMilliTimestamp());
         auto targetAddr = pending->_url.MakeAddrConfig();
         targetAddr._ipPreference = static_cast<AddrIpConfig::IpPreference>(_ipPreference);
         auto connectResult = co_await bridge->AsyncConnect(targetAddr, pending->_url._port

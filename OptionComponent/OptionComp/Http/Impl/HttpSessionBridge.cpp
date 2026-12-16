@@ -118,7 +118,7 @@ Int32 HttpSessionBridge::_OnInit()
     _protocolStack->SetTlsContext(_tlsContext);
     _protocolStack->SetMaxBodyBytes(_maxBodyBytes);
     _protocolStack->SetJsonPreParse(_jsonPreParse, _jsonPreParseMaxBytes);
-    _protocolStack->SetReadTimeout(_readHeaderTimeoutMs, _readBodyTimeoutMs);
+    _protocolStack->SetSessionLifetime(_sessionLifetimeMs);
     _protocolStack->SetPollerMgr(_pollerMgr);
 
     const Int32 stackErr = _protocolStack->Init();
@@ -222,69 +222,11 @@ void HttpSessionBridge::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
         _protocolStack->SetJsonPreParse(enabled, maxJsonBytes);
 }
 
-void HttpSessionBridge::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
+void HttpSessionBridge::SetSessionLifetime(Int64 lifetimeMs)
 {
-    _readHeaderTimeoutMs = headerTimeoutMs;
-    _readBodyTimeoutMs = bodyTimeoutMs;
+    _sessionLifetimeMs = lifetimeMs;
     if(_protocolStack)
-        _protocolStack->SetReadTimeout(headerTimeoutMs, bodyTimeoutMs);
-}
-
-void HttpSessionBridge::SetIdleTimeout(Int64 idleTimeoutMs)
-{
-    _idleTimeoutMs = idleTimeoutMs;
-    if(_protocolStack)
-        _protocolStack->SetIdleTimeout(idleTimeoutMs);
-}
-
-void HttpSessionBridge::PauseSessionReadTimeout(UInt64 sessionId)
-{
-    auto *sessionInfo = GetSessionInfo(sessionId);
-    if(!sessionInfo || !_tcpPollerMgr)
-        return;
-
-    auto *tcpPollerMgr = _tcpPollerMgr;
-    const UInt64 pollerId = sessionInfo->_pollerId;
-    auto action = [tcpPollerMgr, pollerId, sessionId]()
-    {
-        auto *tcpPoller = tcpPollerMgr->GetPoller(pollerId);
-        auto *session = tcpPoller ? tcpPoller->GetSession(sessionId) : NULL;
-        if(!session)
-            return;
-
-        auto *comp = session->GetExtensionComp()->CastTo<HttpSessionStateComp>();
-        auto *state = comp ? comp->GetStateImpl() : NULL;
-        if(state && state->_readTimer)
-            state->_readTimer->Cancel();
-    };
-
-    if(!_PostToIo(pollerId, KERNEL_CREATE_CLOSURE_DELEGATE(action, void)))
-        CLOG_DEBUG("post pause read timeout fail session:%llu", sessionId);
-}
-
-void HttpSessionBridge::ResumeSessionIdleTimeout(UInt64 sessionId)
-{
-    auto *sessionInfo = GetSessionInfo(sessionId);
-    if(!sessionInfo || !_tcpPollerMgr)
-        return;
-
-    auto *tcpPollerMgr = _tcpPollerMgr;
-    const UInt64 pollerId = sessionInfo->_pollerId;
-    auto action = [tcpPollerMgr, pollerId, sessionId]()
-    {
-        auto *tcpPoller = tcpPollerMgr->GetPoller(pollerId);
-        auto *session = tcpPoller ? tcpPoller->GetSession(sessionId) : NULL;
-        if(!session)
-            return;
-
-        auto *comp = session->GetExtensionComp()->CastTo<HttpSessionStateComp>();
-        auto *state = comp ? comp->GetStateImpl() : NULL;
-        if(state && state->_readTimer && (state->_idleTimeoutMs > 0))
-            state->_readTimer->Schedule(TimeSlice::FromMilliSeconds(state->_idleTimeoutMs));
-    };
-
-    if(!_PostToIo(pollerId, KERNEL_CREATE_CLOSURE_DELEGATE(action, void)))
-        CLOG_DEBUG("post resume idle timeout fail session:%llu", sessionId);
+        _protocolStack->SetSessionLifetime(lifetimeMs);
 }
 
 const HttpSessionInfo *HttpSessionBridge::GetSessionInfo(UInt64 sessionId) const

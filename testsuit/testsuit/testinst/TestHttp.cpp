@@ -33,6 +33,8 @@
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 #include <OptionComp/Http/Impl/HttpParser.h>
 #include <OptionComp/Http/Impl/HttpProtocolStack.h>
+#include <OptionComp/Http/Impl/HttpSessionStateComp.h>
+#include <OptionComp/Http/Impl/SessionStateImpl.h>
 #include <kernel/comp/Coroutines/Runner.h>
 #include <kernel/comp/Coroutines/CoDelay.h>
 #include <kernel/comp/thread/LibEventLoopThread.h>
@@ -119,6 +121,52 @@ namespace
 #else
         ::close(sock);
 #endif
+    }
+
+    static void SetTestSocketNonBlock(SOCKET sock)
+    {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+        u_long nonBlock = 1;
+        ioctlsocket(sock, FIONBIO, &nonBlock);
+#else
+        fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK);
+#endif
+    }
+
+    // 非阻塞等待已有 socket: closeOnly=true 只接受对端关闭; 否则读取到 needle 才成功
+    static KERNEL_NS::CoTask<bool> PollTestSocket(SOCKET sock, KERNEL_NS::LibString &response
+        , const char *needle, bool closeOnly, Int32 maxWaitMs)
+    {
+        const Int64 deadlineMs = KERNEL_NS::LibTime::NowMilliTimestamp() + maxWaitMs;
+        while(KERNEL_NS::LibTime::NowMilliTimestamp() < deadlineMs)
+        {
+            char buffer[4096];
+            const Int32 bytes = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+            if(bytes == 0)
+                co_return closeOnly;
+            if(bytes > 0)
+            {
+                if(!closeOnly && needle)
+                {
+                    response.AppendData(buffer, bytes);
+                    if(response.find(needle) != KERNEL_NS::LibString::npos)
+                        co_return true;
+                }
+            }
+            else
+            {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                const Int32 recvErr = ::WSAGetLastError();
+                const bool wouldBlock = (recvErr == WSAEWOULDBLOCK);
+#else
+                const bool wouldBlock = (errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR);
+#endif
+                if(!wouldBlock)
+                    co_return closeOnly;
+            }
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+        }
+        co_return false;
     }
 
     // 解析 application/x-www-form-urlencoded 或 query string: 返回 "k1=v1;k2=v2;"
@@ -515,6 +563,19 @@ namespace
 
     static void RunParserTests()
     {
+        {
+            auto *comp = KERNEL_NS::HttpSessionStateComp::Create(KERNEL_NS::HttpStackMode::Server
+                , false, 0, 0, NULL, 1024, NULL);
+            comp->SetSessionLifetime(60000);
+            const auto *state = comp->GetStateImpl();
+            CheckTrue(state->_sessionLifetimeMs == 30000
+                , "session lifetime is capped at 30 seconds");
+            comp->SetSessionLifetime(-1);
+            CheckTrue(state->_sessionLifetimeMs == 0
+                , "non-positive session lifetime disables expiration");
+            comp->Release();
+        }
+
         const KERNEL_NS::LibString chunked =
             "POST /chunk HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
             "4\r\ntest\r\n3;ext=value\r\n123\r\n0\r\nX-Trailer: yes\r\n\r\n";
@@ -1220,7 +1281,7 @@ namespace
         }
         {
             // 服务端频繁关掉池会话时, 请求仍应成功(池失效自动换新连接)
-            server->SetIdleTimeout(50);
+            server->SetSessionLifetime(50);
             {
                 auto staleClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
                 staleClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
@@ -1240,7 +1301,7 @@ namespace
                 }
                 CheckTrue(allOk, "requests survive server closing pooled session");
             }
-            server->SetIdleTimeout(75000);
+            server->SetSessionLifetime(30000);
         }
         {
             // 307 重定向后自动补 form Content-Type
@@ -1286,22 +1347,22 @@ namespace
             mpReq->Release();
         }
         {
-            // 服务端 keep-alive 空闲回收(100ms): 客户端池里的会话应被服务端关掉
-            server->SetIdleTimeout(100);
+            // Session 总生命周期 100ms: 即使连接空闲且已进入客户端池, 到期仍由服务端关闭
+            server->SetSessionLifetime(100);
             {
                 auto idleClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
                 idleClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
                 idleClient->SetPoolIdleTimeout(60000);
                 idleClient->Init();
                 auto res = co_await idleClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
-                CheckTrue(res._errCode == Status::Success, "server idle timeout request ok");
+                CheckTrue(res._errCode == Status::Success, "server session lifetime request ok");
 
                 for(Int32 idx = 0; idx < 40 && idleClient->GetPooledSessionCountForTest() > 0; ++idx)
                     co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
 
-                CheckTrue(idleClient->GetPooledSessionCountForTest() == 0, "server idle timeout closes keep-alive session");
+                CheckTrue(idleClient->GetPooledSessionCountForTest() == 0, "server session lifetime closes keep-alive session");
             }
-            server->SetIdleTimeout(75000);
+            server->SetSessionLifetime(30000);
         }
         {
             // 会话上限: 独立 server, 上限 1, 第二个连接应被拒
@@ -1529,9 +1590,8 @@ namespace
                 , "shutdown completes reused in-flight request without retry");
         }
         {
-            // 读超时全关后, 新连接不应退化为 idle timeout 关闭半包 header
-            server->SetReadTimeout(0, 0);
-            server->SetIdleTimeout(100);
+            // 显式关闭生命周期限制后, 半包 header 可以超过 30 秒等待, 不会被其他定时器关闭
+            server->SetSessionLifetime(0);
             SOCKET sock = ConnectTestTcp(18080);
             bool completed = false;
             Int32 firstSent = 0;
@@ -1557,12 +1617,11 @@ namespace
                 }
                 CloseTestTcp(sock);
             }
-            // 慢速攻击专项已结束, 后续并发/大响应用例使用正常读超时, 避免把配置导致的拒绝误报为并发回归
-            server->SetReadTimeout(5000, 5000);
-            server->SetIdleTimeout(75000);
+            // 专项结束, 后续连接恢复默认 30 秒总生命周期
+            server->SetSessionLifetime(30000);
             if(!completed)
                 std::printf("[TIMEOUTDIAG] firstSent:%d lastSent:%d lastRecv:%d raw:%s\n", firstSent, lastSent, lastRecv, raw.c_str());
-            CheckTrue(completed, "zero read timeout does not fall back to idle timeout");
+            CheckTrue(completed, "zero session lifetime disables expiration");
         }
         {
             // 确定性场景: 复用连接上的第二个 POST 被服务端接收后关闭, 不允许自动另建连接重发
@@ -2452,7 +2511,7 @@ namespace
         }
         {
             // 池会话频繁被服务端关闭时, 幂等 PUT 的 form body 重试仍应成功
-            server->SetIdleTimeout(20);
+            server->SetSessionLifetime(20);
             {
                 auto retryClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
                 retryClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
@@ -2474,7 +2533,7 @@ namespace
                 }
                 CheckTrue(allOk, "pool retry keeps idempotent form body");
             }
-            server->SetIdleTimeout(75000);
+            server->SetSessionLifetime(30000);
         }
         {
             // https -> http 降级: 默认拦截, 允许后放行
@@ -3070,8 +3129,8 @@ namespace
         server->SetPollerMgr(pollerMgr);
         server->SetPoller(owner);
         server->SetGracefulCloseTimingForTest(20, 100);
-        // 读超时缩短到 100ms 便于回归"半包请求被读超时关闭"
-        server->SetReadTimeout(100, 100);
+        // 主服务使用默认 30 秒生命周期; 短生命周期只在对应专项连接建立前设置
+        server->SetSessionLifetime(30000);
         server->SetTlsCert(certFile, keyFile);
         RegisterHttpTestRoutes(server, &fireCount, &largeStarted);
         // 组件必须先 Init/Start 才能监听, 未初始化直接 AddListen 属于用法错误
@@ -3098,8 +3157,9 @@ namespace
             co_return;
         }
 
-        // 读超时: 只发半包 header 后沉默, 服务端应在读超时(100ms)内关闭连接
+        // Session 生命周期: 只发半包 header 后沉默, 服务端应在 100ms 到期点关闭连接
         {
+            server->SetSessionLifetime(100);
             bool timeoutClosed = false;
             SOCKET partialSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             if(partialSock != INVALID_SOCKET)
@@ -3150,7 +3210,68 @@ namespace
                 ::close(partialSock);
 #endif
             }
-            CheckTrue(timeoutClosed, "server read timeout closes half-received request");
+            CheckTrue(timeoutClosed, "session lifetime closes half-received request");
+            server->SetSessionLifetime(30000);
+        }
+
+        // 固定生命周期: 继续收包不能推迟到期点; 另一个尚未到期的 Session 必须保持可用
+        {
+            server->SetSessionLifetime(400);
+            SOCKET timeoutSock = ConnectTestTcp(18080);
+            SOCKET healthySock = INVALID_SOCKET;
+            bool healthyFirst = false;
+            bool healthySecond = false;
+            bool healthyExpired = false;
+            bool timeoutSent = false;
+            bool lifetimeClosed = false;
+            if(timeoutSock != INVALID_SOCKET)
+            {
+                SetTestSocketNonBlock(timeoutSock);
+                const char firstPart[] = "GET /hello HTTP/1.1\r\nHost:127.0.0.1\r\nX-Slow:";
+                const Int32 firstSent = ::send(timeoutSock, firstPart, static_cast<Int32>(sizeof(firstPart) - 1), 0);
+
+                // 在超时 Session 存活期间再建一个正常 Session, 其到期点比前者晚约 200ms
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(200));
+                healthySock = ConnectTestTcp(18080);
+                KERNEL_NS::LibString healthyResponse;
+                if(healthySock != INVALID_SOCKET)
+                {
+                    SetTestSocketNonBlock(healthySock);
+                    const char request[] = "GET /hello HTTP/1.1\r\nHost:127.0.0.1\r\n\r\n";
+                    const Int32 healthySent = ::send(healthySock, request, static_cast<Int32>(sizeof(request) - 1), 0);
+                    if(healthySent == static_cast<Int32>(sizeof(request) - 1))
+                        healthyFirst = co_await PollTestSocket(healthySock, healthyResponse, "hello", false, 1000);
+                }
+
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(100));
+                const char secondPart[] = "next\r\n";
+                const Int32 secondSent = ::send(timeoutSock, secondPart, static_cast<Int32>(sizeof(secondPart) - 1), 0);
+                timeoutSent = (firstSent == static_cast<Int32>(sizeof(firstPart) - 1))
+                    && (secondSent == static_cast<Int32>(sizeof(secondPart) - 1));
+                KERNEL_NS::LibString ignored;
+                lifetimeClosed = co_await PollTestSocket(timeoutSock, ignored, NULL, true, 350);
+
+                if(healthySock != INVALID_SOCKET)
+                {
+                    healthyResponse.clear();
+                    const char request[] = "GET /hello HTTP/1.1\r\nHost:127.0.0.1\r\n\r\n";
+                    const Int32 secondHealthySent = ::send(healthySock, request, static_cast<Int32>(sizeof(request) - 1), 0);
+                    if(secondHealthySent == static_cast<Int32>(sizeof(request) - 1))
+                        healthySecond = co_await PollTestSocket(healthySock, healthyResponse, "hello", false, 1000);
+
+                    // 完整请求和正常响应也不续期: 正常 Session 仍须在自己的原始到期点关闭
+                    if(healthySecond)
+                        healthyExpired = co_await PollTestSocket(healthySock, ignored, NULL, true, 350);
+                }
+            }
+            if(healthySock != INVALID_SOCKET)
+                CloseTestTcp(healthySock);
+            if(timeoutSock != INVALID_SOCKET)
+                CloseTestTcp(timeoutSock);
+            server->SetSessionLifetime(30000);
+            CheckTrue(timeoutSent && lifetimeClosed, "session lifetime does not renew when receiving data");
+            CheckTrue(healthyFirst && healthySecond, "session lifetime closes only the expired session");
+            CheckTrue(healthyExpired, "completed requests do not renew session lifetime");
         }
 
         // B2: 畸形请求应回 400(重复 Content-Length 是请求走私向量)

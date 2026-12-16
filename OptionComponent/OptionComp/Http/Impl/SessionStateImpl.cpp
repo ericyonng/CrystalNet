@@ -50,10 +50,8 @@ SessionStateImpl::SessionStateImpl(Int32 mode, bool useTls, UInt64 sessionId, UI
 ,_ssl(NULL)
 ,_rbio(NULL)
 ,_wbio(NULL)
-,_readTimer(NULL)
-,_readHeaderTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS))
-,_readBodyTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS))
-,_idleTimeoutMs(static_cast<Int64>(HttpDefaultLimit::IDLE_TIMEOUT_MS))
+,_lifetimeTimer(NULL)
+,_sessionLifetimeMs(static_cast<Int64>(HttpDefaultLimit::SESSION_LIFETIME_MS))
 ,_handshakeStarted(false)
 ,_handshaked(false)
 ,_handshakeNotified(false)
@@ -99,10 +97,10 @@ SessionStateImpl::~SessionStateImpl()
         _inboundBudget = NULL;
     }
 
-    if(_readTimer)
+    if(_lifetimeTimer)
     {
-        LibTimer::DeleteThreadLocal_LibTimer(_readTimer);
-        _readTimer = NULL;
+        LibTimer::DeleteThreadLocal_LibTimer(_lifetimeTimer);
+        _lifetimeTimer = NULL;
     }
 
     if(_ssl)

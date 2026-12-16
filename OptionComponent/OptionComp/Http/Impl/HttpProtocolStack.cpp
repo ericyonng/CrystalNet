@@ -56,9 +56,7 @@ namespace
     :_mode(mode)
     ,_tlsContext(NULL)
     ,_maxBodyBytes(HttpDefaultLimit::MAX_BODY_BYTES)
-    ,_readHeaderTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS))
-    ,_readBodyTimeoutMs(static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS))
-    ,_idleTimeoutMs(static_cast<Int64>(HttpDefaultLimit::IDLE_TIMEOUT_MS))
+    ,_sessionLifetimeMs(static_cast<Int64>(HttpDefaultLimit::SESSION_LIFETIME_MS))
     ,_rawSendHandler(NULL)
     ,_tlsHandshakeHandler(NULL)
     ,_packetHandler(NULL)
@@ -111,8 +109,7 @@ Int32 HttpProtocolStack::InitSession(LibSession *session)
     httpComp->GetStateImpl()->_session = session;
     httpComp->SetSession(session);
     httpComp->SetTcpPollerMgr(_pollerMgr ? _pollerMgr->GetComp<TcpPollerMgr>() : NULL);
-    httpComp->SetReadTimeout(_readHeaderTimeoutMs.load(std::memory_order_acquire), _readBodyTimeoutMs.load(std::memory_order_acquire));
-    httpComp->SetIdleTimeout(_idleTimeoutMs.load(std::memory_order_acquire));
+    httpComp->SetSessionLifetime(_sessionLifetimeMs.load(std::memory_order_acquire));
     
     auto st = httpComp->Init();
     if (st != Status::Success)
@@ -160,15 +157,9 @@ void HttpProtocolStack::SetMaxBodyBytes(UInt64 maxBodyBytes)
     _maxBodyBytes.store(maxBodyBytes ? maxBodyBytes : HttpDefaultLimit::MAX_BODY_BYTES, std::memory_order_release);
 }
 
-void HttpProtocolStack::SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs)
+void HttpProtocolStack::SetSessionLifetime(Int64 lifetimeMs)
 {
-    _readHeaderTimeoutMs.store(headerTimeoutMs, std::memory_order_release);
-    _readBodyTimeoutMs.store(bodyTimeoutMs, std::memory_order_release);
-}
-
-void HttpProtocolStack::SetIdleTimeout(Int64 idleTimeoutMs)
-{
-    _idleTimeoutMs.store(idleTimeoutMs, std::memory_order_release);
+    _sessionLifetimeMs.store(lifetimeMs, std::memory_order_release);
 }
 
 Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL> &stream, UInt64 &handledBytes, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
@@ -731,43 +722,7 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
         _PushMessage(state, message, session, packetCount, recvPacketsBatch);
     }
 
-    // 读超时: 报文还没收全就继续计时, 收全后停止(不打断业务处理);
-    // header 阶段给较短的空闲时间, body 阶段放宽(大文件慢速上传反复重新计时)
-    if(state._readTimer)
-    {
-        if(state._parser->HasPendingData())
-        {
-            const Int64 timeoutMs = state._parser->IsReceivingHeader() ? state._readHeaderTimeoutMs : state._readBodyTimeoutMs;
-            if(timeoutMs > 0)
-            {
-                // 续期节流: 同档位下最多每 timeoutMs/4(且 >=10ms) 重排一次, 避免每包都 Cancel+Schedule
-                const Int64 now = LibTime::NowMilliTimestamp();
-                const Int64 minInterval = std::max<Int64>(10, timeoutMs / 4);
-                if((timeoutMs != state._lastReadTimerTimeoutMs)
-                    || (state._lastReadTimerArmMs == 0)
-                    || ((now - state._lastReadTimerArmMs) >= minInterval))
-                {
-                    state._readTimer->Cancel();
-                    state._readTimer->Schedule(TimeSlice::FromMilliSeconds(timeoutMs));
-                    state._lastReadTimerArmMs = now;
-                    state._lastReadTimerTimeoutMs = timeoutMs;
-                }
-            }
-            else
-            {
-                // 当前阶段明确关闭超时, 取消上一阶段遗留的定时器
-                state._readTimer->Cancel();
-                state._lastReadTimerArmMs = 0;
-                state._lastReadTimerTimeoutMs = -1;
-            }
-        }
-        else
-        {
-            state._readTimer->Cancel();
-            state._lastReadTimerArmMs = 0;
-            state._lastReadTimerTimeoutMs = -1;
-        }
-    }
+    // Session 生命周期定时器与解析进度无关, 收包路径不得 Cancel/Schedule 它
 
     // 只通知 owner 等待 100, 由 owner 按请求序号排在前序最终响应之后发送
     UInt64 expectSequence = 0;

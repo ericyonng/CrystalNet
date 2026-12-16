@@ -60,9 +60,8 @@ public:
     void SetTlsCert(const LibString &certFile, const LibString &keyFile) override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
     void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) override;
-    void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs) override;
+    void SetSessionLifetime(Int64 lifetimeMs) override;
     void SetMaxSessionCount(Int32 maxSessionCount) override;
-    void SetIdleTimeout(Int64 idleTimeoutMs) override;
     void SetHandlerTimeout(Int64 handlerTimeoutMs) override;
     void SetResponseGzipMinBytes(UInt64 minBytes) override;
 
@@ -118,11 +117,8 @@ private:
     UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
     bool _jsonPreParse = true;
     UInt64 _jsonPreParseMaxBytes = 256 * 1024;
-    // 读超时(毫秒), 0 表示对应阶段不限制
-    Int64 _readHeaderTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS);
-    Int64 _readBodyTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS);
-    // keep-alive 空闲超时(毫秒), 0 表示不限
-    Int64 _idleTimeoutMs = HttpDefaultLimit::IDLE_TIMEOUT_MS;
+    // 单个 Session 的总生命周期(毫秒), 0 表示不限
+    Int64 _sessionLifetimeMs = HttpDefaultLimit::SESSION_LIFETIME_MS;
     // 会话数量上限, 0 表示不限
     Int32 _maxSessionCount = 0;
     // 路由 handler 执行超时(毫秒), 0 表示不限

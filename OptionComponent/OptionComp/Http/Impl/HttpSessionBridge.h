@@ -78,13 +78,8 @@ public:
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
     void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes);
-    // 服务端读超时(毫秒), 0 表示对应阶段不限制
-    void SetReadTimeout(Int64 headerTimeoutMs, Int64 bodyTimeoutMs);
-    // keep-alive 空闲超时(毫秒), 0 表示不限; 只影响之后建立的会话
-    void SetIdleTimeout(Int64 idleTimeoutMs);
-    // 请求处理期间暂停读/空闲计时; 响应投递后恢复 keep-alive 空闲计时
-    void PauseSessionReadTimeout(UInt64 sessionId);
-    void ResumeSessionIdleTimeout(UInt64 sessionId);
+    // Session 总生命周期(毫秒), 默认及最大 30 秒, 0=不限; 只影响之后建立的会话
+    void SetSessionLifetime(Int64 lifetimeMs);
     const HttpSessionInfo *GetSessionInfo(UInt64 sessionId) const;
     HttpSessionInfo *GetSessionInfo(UInt64 sessionId);
     // 当前 bridge 里登记的会话数量(含监听会话), 供宿主判断是否可以安全释放
@@ -147,10 +142,8 @@ private:
     // 尚未执行完的优雅关闭 action/timer(owner 与 I/O poller 共同读写)
     std::atomic<Int32> _pendingCloseTasks{0};
     std::atomic<Int32> _pendingOwnerCallbacks{0};
-    // 读超时(毫秒), 0 表示对应阶段不限制
-    Int64 _readHeaderTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_HEADER_TIMEOUT_MS);
-    Int64 _readBodyTimeoutMs = static_cast<Int64>(HttpDefaultLimit::READ_BODY_TIMEOUT_MS);
-    Int64 _idleTimeoutMs = static_cast<Int64>(HttpDefaultLimit::IDLE_TIMEOUT_MS);
+    // 单个 Session 的总生命周期(毫秒), 0 表示不限
+    Int64 _sessionLifetimeMs = static_cast<Int64>(HttpDefaultLimit::SESSION_LIFETIME_MS);
     // owner poller 上的会话事件监听; 释放 bridge 前必须摘除, 否则事件会打到已释放对象
     UInt64 _sessionCreatedListenerStub = 0;
     UInt64 _sessionWillDestroyListenerStub = 0;
