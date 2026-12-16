@@ -71,9 +71,6 @@ private:
     Int32 _DoSend(const Byte8 *buffer, Int64 bufferSize, UInt64 &handledBytes);
     void _SendPackets(UInt64 &handledBytes);
 
-    // 获取socket发送缓冲区待发送字节数
-    Int64 _GetKernelPendingSendBuffBytes() const;
-
     void _OnRecved();
 
     void _Destroy();

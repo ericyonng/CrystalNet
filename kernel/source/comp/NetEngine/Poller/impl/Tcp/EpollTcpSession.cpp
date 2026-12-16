@@ -254,9 +254,6 @@ void EpollTcpSession::OnRecv()
             else
             {// 对端关闭
                 ForbidRecv();
-                // 对端 FIN 已确认收到我方此前的发送数据; epoll 无完成通知, 需显式确认内核待确认字节,
-                // 否则 _sendingBytes 残留在 HasDataToSend() 中会阻塞脏关闭直到 10s 超时
-                ConfirmAllSendingBytes();
                 // g_Log->NetDebug(LOGFMT_OBJ_TAG("socket close by peer session info = %s, and will close after parsing packets"), ToString().c_str());
                 auto param = _dirtyHelper->MaskDirty(this, PollerDirty::CLOSE, true);
                 param->BecomeDict()[1] = CloseSessionInfo::REMOTE_DISONNECT;
@@ -301,26 +298,12 @@ bool EpollTcpSession::_SendStream(LibStream<_Build::TL> *&stream, UInt64 &handle
         _curFrameSendHandleBytes += sendBytes;
         stream->ShiftReadPos(sendBytes);
         _pollerMgr->AddSendBytes(sendBytes);
-
-        // 提交待确认字节数
-        auto pendingBytes = _GetKernelPendingSendBuffBytes();
-        if(LIKELY(pendingBytes >= 0))
-        {
-            SetSendingBytes(pendingBytes);
-        }
     }
 
     if(UNLIKELY(ret != Status::Success))
     {
         if(ret == Status::SockError_EAGAIN_OR_EWOULDBLOCK)
         {
-            // 提交待确认字节数
-            auto pendingBytes = _GetKernelPendingSendBuffBytes();
-            if(LIKELY(pendingBytes >= 0))
-            {
-                SetSendingBytes(pendingBytes);
-            }
-            
             MaskSendEagain();
             // g_Log->NetTrace(LOGFMT_OBJ_TAG("%s EWOULDBLOCK or EAGAIN errno=[%d] kernel sock buffer is full waiting for sending next time last send stream has bytes = [%llu] not send!")
             //                 , ToString().c_str(), errno, stream->GetReadableSize());
@@ -446,19 +429,6 @@ void EpollTcpSession::_SendPackets(UInt64 &handledBytes)
     // g_Log->NetTrace(LOGFMT_OBJ_TAG("old packet amount = [%llu], amount after send = [%llu], last send left bytes = [%llu]")
     //                         , oldAmount, _sendPacketList->GetAmount(), _lastSendLeft?_lastSendLeft->GetReadableSize():0);
 }
-
-Int64 EpollTcpSession::_GetKernelPendingSendBuffBytes() const
-{
-    Int32 pending = 0;
-    if (::ioctl(_sock->GetSock(), SIOCOUTQ, &pending) == -1)
-    {
-        CLOG_NET_ERROR("ioctl SIOCOUTQ fail session:%s, errno:%d,%s", ToString().c_str(), errno, SystemUtil::GetErrString(errno).c_str());
-        return -1;
-    }
-
-    return static_cast<Int64>(pending);
-}
-
 
 void EpollTcpSession::_OnRecved()
 {
