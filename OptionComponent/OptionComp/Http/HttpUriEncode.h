@@ -54,6 +54,10 @@ public:
     {
         static const char s_hex[] = "0123456789ABCDEF";
         LibString out;
+        out.reserve(value.size());
+
+        // 签名规范串常在热路径使用; 连续原样字符一次追加, 避免逐字节扩容和函数调用
+        UInt64 literalBegin = 0;
         for(UInt64 idx = 0; idx < value.size(); ++idx)
         {
             const U8 ch = static_cast<U8>(value[idx]);
@@ -62,14 +66,16 @@ public:
                 || ((ch >= '0') && (ch <= '9'))
                 || (ch == '-') || (ch == '.') || (ch == '_') || (ch == '~');
             if(unreserved || ((ch == '/') && !encodeSlash))
-            {
-                out.AppendData(value.data() + idx, 1);
                 continue;
-            }
 
+            if(idx > literalBegin)
+                out.AppendData(value.data() + literalBegin, idx - literalBegin);
             const char encoded[3] = { '%', s_hex[(ch >> 4) & 0x0F], s_hex[ch & 0x0F] };
             out.AppendData(encoded, 3);
+            literalBegin = idx + 1;
         }
+        if(literalBegin < value.size())
+            out.AppendData(value.data() + literalBegin, value.size() - literalBegin);
         return out;
     }
 

@@ -148,8 +148,9 @@ void HttpSessionStateComp::_OnWillClose()
     const bool cleanRemoteClose = closeReason == (1 << CloseSessionInfo::REMOTE_DISONNECT);
     const bool canCompleteEof = cleanRemoteClose && (_impl->_lastProtocolError == Status::Success)
         && (!_impl->_useTls || (_impl->_handshaked && _impl->_peerCloseNotifyReceived));
+    // CloseSessionInfo 是位图而不是 Status; 干净的远端关闭没有未完成报文时按正常关闭处理
     Int32 err = (_impl->_lastProtocolError != Status::Success) ? _impl->_lastProtocolError
-        : ((closeReason != 0) ? closeReason : Status::Http_SessionClosed);
+        : (cleanRemoteClose ? Status::Success : Status::Http_SessionClosed);
     auto sessionId = _session->GetId();
     auto httpStack = kernel::KernelCastTo<HttpProtocolStack>(stack);
     auto packetHandler = httpStack->GetPacketHandler();
@@ -184,9 +185,6 @@ void HttpSessionStateComp::_OnWillClose()
                 message->Release();
             }
         }
-
-        if((err == Status::Success) && (closeReason != Status::Success))
-            err = closeReason;
     }
 
     _impl->ReleasePendingInbound();

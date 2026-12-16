@@ -268,7 +268,8 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         res._errCode = Status::Http_SessionClosed;
         co_return res;
     }
-    if(static_cast<Int32>(_active.size()) >= _maxInFlightRequests)
+    // 上限覆盖完整 Request 协程(含重定向/重试及完成后的恢复窗口), 不能只统计当前网络 pending
+    if(_inFlightRequests >= _maxInFlightRequests)
     {
         res._errCode = Status::Http_Overload;
         CLOG_WARN("http client in-flight request limit:%d", _maxInFlightRequests);
@@ -303,12 +304,6 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         if(LibTime::NowMilliTimestamp() >= requestDeadlineMs)
         {
             res._errCode = Status::CoTaskTimeout;
-            co_return res;
-        }
-
-        if(static_cast<Int32>(_active.size()) >= _maxInFlightRequests)
-        {
-            res._errCode = Status::Http_Overload;
             co_return res;
         }
 

@@ -813,6 +813,16 @@ namespace
             params.push_back(pair);
             CheckTrue(KERNEL_NS::HttpUriEncode::BuildCanonicalQuery(params) == "q=a%20b%26c", "canonical query encoding");
         }
+        {
+            // 连续 ASCII、高位字节和保留字符混合时, 快速编码仍须逐字节等价
+            const char raw[] = { 'A', 'z', '0', '9', '-', '.', '_', '~', static_cast<char>(0xff), ' ', '&', '/', '+' };
+            const KERNEL_NS::LibString value(raw, sizeof(raw));
+            KERNEL_NS::HttpRequest form(KERNEL_NS::HttpMethodType::Post, "/");
+            form.AddParam("k", value);
+            CheckTrue(form.BuildFormBody() == "k=Az09-._~%FF+%26%2F%2B"
+                && KERNEL_NS::HttpUriEncode::Encode(value) == "Az09-._~%FF%20%26%2F%2B"
+                , "form and rfc3986 encoding preserve exact bytes");
+        }
 
         {
             // origin-form 的 query 可以包含绝对 URL, 不应触发 absolute-form 截断
@@ -964,6 +974,16 @@ namespace
             const auto *formValue = formRequest.GetParam("a");
             CheckTrue(queryValue && (*queryValue == "1") && formValue && (*formValue == "2")
                 , "query first-value and form last-value semantics are stable");
+        }
+        {
+            KERNEL_NS::HttpRequest multipart(KERNEL_NS::HttpMethodType::Post, "/");
+            multipart.SetQuery("a=query&queryOnly=1");
+            multipart.SetHeader("Content-Type", "multipart/form-data; boundary=B");
+            multipart.SetBody("--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nbody\r\n--B--\r\n");
+            const auto *bodyValue = multipart.GetParam("a");
+            const auto *queryValue = multipart.GetParam("queryOnly");
+            CheckTrue(bodyValue && (*bodyValue == "body") && queryValue && (*queryValue == "1")
+                , "multipart body overrides duplicate query param");
         }
         {
             KERNEL_NS::HttpRequest truncated(KERNEL_NS::HttpMethodType::Post, "/");
@@ -1799,6 +1819,16 @@ namespace
                 co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
             CheckTrue((overloaded._errCode == Status::Http_Overload) && done->load(std::memory_order_acquire)
                 , "client max in-flight requests fails fast");
+            co_await limited->Shutdown();
+        }
+        {
+            auto limited = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            limited->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            limited->SetMaxInFlightRequests(1);
+            limited->Init();
+            auto res = co_await limited->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir"));
+            CheckTrue((res._errCode == Status::Success) && (res.GetBody() == "hello")
+                , "single in-flight request retains admission across redirect hops");
             co_await limited->Shutdown();
         }
         {
@@ -2816,6 +2846,13 @@ namespace
             if(!exchanged)
                 std::printf("[HTTP10_ERROR_DIAG] raw:%s\n", response.c_str());
             CheckTrue(exchanged, "http1.0 protocol error uses request version");
+        }
+        {
+            KERNEL_NS::LibString response;
+            const bool exchanged = co_await RawExchangeAsync(18080
+                , "POST /echo HTTP/1.0\r\nHost:x\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbad!"
+                , response, "HTTP/1.0 400");
+            CheckTrue(exchanged, "http1.0 post-process error uses request version");
         }
         {
             server->SetHandlerTimeout(50);

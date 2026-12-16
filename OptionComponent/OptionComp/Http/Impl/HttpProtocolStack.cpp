@@ -699,7 +699,7 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
         {
             state.ReleasePendingInbound();
             if(_mode == HttpStackMode::Server)
-                _SendErrorResponse(state, err);
+                _SendErrorResponse(state, err, &message->GetVersion());
             message->Release();
             return err;
         }
@@ -711,7 +711,7 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
             if(request && !request->AddInboundBudgetBytes(additionalBytes))
             {
                 state.ReleasePendingInbound();
-                _SendErrorResponse(state, Status::Http_BodyTooLarge);
+                _SendErrorResponse(state, Status::Http_BodyTooLarge, &message->GetVersion());
                 message->Release();
                 return Status::Http_BodyTooLarge;
             }
@@ -952,14 +952,14 @@ Int32 HttpProtocolStack::_SendRaw(SessionStateImpl &state, const Byte8 *data, UI
     return Status::Error;
 }
 
-void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCode)
+void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCode, const LibString *completedVersion)
 {
     if((_mode != HttpStackMode::Server) || state._errorResponseQueued)
         return;
     if(state._useTls && !state._handshaked)
         return;
 
-    const LibString version = state._parser->GetCurrentVersion();
+    const LibString version = completedVersion ? *completedVersion : state._parser->GetCurrentVersion();
     LibString data;
     if(errCode == Status::Http_BodyTooLarge)
         data.AppendFormat("%s 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", version.c_str());

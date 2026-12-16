@@ -37,18 +37,35 @@ namespace
 {
     static LibString EncodeHttpFormComponent(const LibString &value)
     {
-        static const Byte8 hex[] = "0123456789ABCDEF";
+        static const char hex[] = "0123456789ABCDEF";
         LibString out;
+        out.reserve(value.size());
+
+        // 连续 unreserved 字符整段追加, 避免每字节两次 vsnprintf; 只处理 ASCII, 不依赖 locale
+        UInt64 literalBegin = 0;
         for(UInt64 idx = 0; idx < value.size(); ++idx)
         {
             const U8 ch = static_cast<U8>(value[idx]);
-            if(std::isalnum(ch) || (ch == '-') || (ch == '_') || (ch == '.') || (ch == '~'))
-                out.AppendFormat("%c", ch);
-            else if(ch == ' ')
+            const bool unreserved = ((ch >= 'A') && (ch <= 'Z')) || ((ch >= 'a') && (ch <= 'z'))
+                || ((ch >= '0') && (ch <= '9')) || (ch == '-') || (ch == '_') || (ch == '.') || (ch == '~');
+            if(unreserved)
+                continue;
+
+            if(idx > literalBegin)
+                out.AppendData(value.data() + literalBegin, idx - literalBegin);
+            if(ch == ' ')
+            {
                 out.AppendData("+");
+            }
             else
-                out.AppendFormat("%%%c%c", hex[ch >> 4], hex[ch & 0x0f]);
+            {
+                const char encoded[3] = { '%', hex[ch >> 4], hex[ch & 0x0f] };
+                out.AppendData(encoded, 3);
+            }
+            literalBegin = idx + 1;
         }
+        if(literalBegin < value.size())
+            out.AppendData(value.data() + literalBegin, value.size() - literalBegin);
         return out;
     }
 
@@ -476,7 +493,9 @@ bool HttpRequest::ExtractMultipartFields(std::map<LibString, LibString> &out) co
 
     if(closed && anyField)
     {
-        out.insert(fields.begin(), fields.end());
+        // 与 urlencoded/JSON 一致: body 中的同名字段覆盖 query 和本地 AddParam
+        for(auto &field : fields)
+            out[field.first] = std::move(field.second);
         return true;
     }
     return false;

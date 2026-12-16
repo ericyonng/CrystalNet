@@ -96,8 +96,8 @@ private:
     void _PushMessage(SessionStateImpl &state, HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
     Int32 _FlushWbio(SessionStateImpl &state, LibStream<_Build::TL> *stream);
     Int32 _SendRaw(SessionStateImpl &state, const Byte8 *data, UInt64 len, Int32 opcode);
-    // 解析失败时尽力回一个错误响应(之后由调用方关闭会话)
-    void _SendErrorResponse(SessionStateImpl &state, Int32 errCode);
+    // 解析失败时尽力回一个错误响应(之后由调用方关闭会话); 完成后的后处理失败显式传 completedVersion
+    void _SendErrorResponse(SessionStateImpl &state, Int32 errCode, const LibString *completedVersion = NULL);
     void _NotifyHandshake(SessionStateImpl &state, Int32 errCode);
     void _NotifyHandshake(UInt64 sessionId, Int32 errCode);
 
