@@ -58,14 +58,14 @@ if(res._errCode == Status::Success)
 }
 // 传输错误: DNS/连接/TLS/超时/Session 关闭等
 
-client->Shutdown();
-// SmartPtr 析构走 Release(); 也可显式 client->Release()
+co_await client->Shutdown();
+// Shutdown 返回后才允许 SmartPtr 析构走 Release(); 也可显式 client->Release()
 ```
 
 - `Request` 调用后立即取得 `req` 所有权，成功/失败/丢弃返回值都不要再用或释放该请求。
 - GET 的 `AddParam` 进入 Query；POST/PUT/PATCH 在未设置原始 Body 时按 `application/x-www-form-urlencoded` 编码。
 - 基础 URL 可带路径：`http://host/api` + `HttpGet("health")` → `/api/health`；`SetPath` 接受完整 `http://`/`https://` URL 覆盖基础 URL，TLS 上下文按首次 https 请求按需创建。完整 URL 自带 query 会与 `SetQuery/AddQueryParamRfc3986` 合并；相对 path 中内嵌的 `?query` 会先拆分再与后续参数合并，避免生成双 `?`。base URL 自带 query 仅在请求 path 为空时沿用，不会自动传播到每个相对请求路径。
-- **keep-alive 连接池（默认开启）**：同一 `scheme://host:port` 复用 TCP/TLS 会话，免重复握手；`SetKeepAlivePool(false)` 关闭（同时清空池），`SetPoolIdleTimeout(ms)`（默认 55s，**运行时修改立即重建清理定时器；0 表示不做空闲回收**），`SetPoolMaxIdlePerHost(n)`（默认 8，只影响后续归还，不裁剪已有连接）；`SetMaxActiveConnectionsPerOrigin(n)` 限制每 origin 活动连接许可（默认 8，0=不限），超额请求按 FIFO 排队并计入 client 总在途上限，许可释放后优先复用刚归还的会话；`Shutdown` 关闭所有池内会话，关闭后不会再重建清理定时器。EOF 定界的响应连接不会回池；重复 `Connection` 中任意 `close` 都禁止复用。
+- **keep-alive 连接池（默认关闭）**：默认一请求一连接，牺牲 TCP/TLS 握手开销换取最强的请求/响应隔离，避免异常对端的晚到响应污染后续请求。明确信任对端且需要复用时调用 `SetKeepAlivePool(true)`；同一 `scheme://host:port` 可复用 TCP/TLS 会话，`SetKeepAlivePool(false)` 关闭并清空池。`SetPoolIdleTimeout(ms)` 默认 55s（运行时修改立即重建清理定时器，0 表示不做空闲回收）；`SetPoolMaxIdlePerHost(n)` 默认 8，只影响后续归还，不裁剪已有连接。`SetMaxActiveConnectionsPerOrigin(n)` 限制每 origin 活动连接许可（默认 8，0=不限），超额请求按 FIFO 排队并计入 client 总在途上限；许可在请求完成且对应网络 driver 退出后才释放，调用方超时不会提前放大实际建连数。`Shutdown` 关闭所有池内会话，关闭后不会再重建清理定时器。EOF 定界的响应连接不会回池；重复 `Connection` 中任意 `close` 都禁止复用。
 - **签名/编码**：`HttpRequest::AddQueryParamRfc3986(k, v)` 追加 RFC3986 编码（空格 `%20`）；需要整串规范 query 用 `HttpUriEncode::BuildCanonicalQuery(params)`；解码用 `HttpUriEncode::Decode`。
 - `SetTimeout` 是**唯一的总超时**：连接、TLS 握手、等待响应以及整个重定向/重试链共享同一份剩余预算。超时只由它负责，**不要对 `Request` 返回的 `CoTask` 再调 `SetTimeout`**：任务级超时用 `ForceAwake` 打断协程，会与 Http 的等待/回收流程冲突（组件检测到会告警并忽略）。底层 `AsyncConnect/AddTcpListen` 尚无独立取消接口，调用方超时/关闭后，后台协程仍可能要等底层返回才能完全释放。
 
@@ -175,9 +175,9 @@ server->Release();                        // 此时才能释放
 - `Request` / `AddListen` 都是惰性协程，必须 `co_await`；丢弃返回值请求不会发出（见 §2.2）。
 - `Route/SetNotFoundHandler` 接管 handler 委托所有权，替换和 server 析构时会 `Release()`；不要把同一个裸委托指针重复注册到多个路由，注册后也不要自行释放。
 - **客户端关闭与释放**：
-  1. `Shutdown()` 将未决请求以 `Http_SessionClosed` 结束并禁止后续重试/重定向，清空 bridge 上的所有回调，再对所有 Session 发起**优雅关闭**（等待可发送数据排空，最长 `_closeMaxWaitMs`）；它不是等待业务 handler 完成。关闭后池清理定时器不会重建。
-  2. `~HttpClient` 不阻塞释放 bridge 与 TLS 上下文：它们在 owner poller 上异步等待，条件是**所有 Session 已销毁、请求 driver 已退出、优雅关闭 action/定时器与协议栈 I/O 任务全部归零**。超过 `_closeMaxWaitMs` 会打 ERROR 并强制关闭残余 Session，但仍会等待这些计数归零后才释放 bridge，避免把泄漏变成 UAF。超时 delegate 不在自身回调内销毁，定时器统一延后到下一次 Poller 循环释放。
-  3. 因此 `~HttpClient` 返回时网络资源可能还在延迟释放中，但不会再回调已释放的 client；`Shutdown()` 仍然是推荐的显式关闭入口。
+  1. `Shutdown()` 是必须 `co_await` 的协程：将未决请求以 `Http_SessionClosed` 结束并禁止后续重试/重定向，清空 bridge 回调，再对所有 Session 发起优雅关闭；超过 `_closeMaxWaitMs` 会强制关闭残余 Session。
+  2. `Shutdown()` 每秒检查一次关闭状态，只有完整 `Request()` 协程、网络 driver、所有 Session、优雅关闭 action/定时器与协议栈 I/O 任务全部归零后才返回。强制关闭不等于提前放行，底层任务未退出时仍会继续等待，保证返回后可以安全释放。
+  3. 调用顺序固定为 `co_await client->Shutdown(); client->Release();`。`Release()` 和析构不再执行隐藏关闭或异步清理；在 `Shutdown()` 完成前调用 `Release()` 会报错并拒绝释放。SmartPtr 析构前同样必须先完成 `Shutdown()`。
 
 ## 5. 工厂与宿主组件
 
@@ -195,7 +195,7 @@ void MyHost::OnRegisterComps()
 
 ## 6. 当前边界
 
-- 客户端内置 keep-alive 连接池（按 `scheme://host:port`，默认空闲 55s、单主机 8 个），支持串行复用；**不支持 HTTP pipelining**（同一连接同时只能有一个在途请求）。
+- 客户端默认关闭 keep-alive 连接池，一请求一连接；显式调用 `SetKeepAlivePool(true)` 后按 `scheme://host:port` 串行复用（默认空闲 55s、单主机 8 个）。即使开启池也**不支持 HTTP pipelining**（同一连接同时只能有一个在途请求）。
 - gzip 由 `HttpGzip` 统一实现：多 member/CRC/ISIZE 已校验，客户端与服务端解压都有 `maxBodyBytes` 上限；空 body 视为空；`br` 不支持；成员间非 0 尾部垃圾会被判为坏包。
 - 不支持即发即弃：`Request`/`AddListen` 必须 `co_await`（惰性协程，丢弃返回值不会执行）。
 - 不支持 HTTP/2、HTTP/3、WebSocket、代理、mTLS、`br` 压缩。
@@ -230,7 +230,7 @@ void MyHost::OnRegisterComps()
 | `SetAllowHttpsToHttpDowngrade(bool)` | 是否允许重定向把 https 降级为 http（默认 false，返回 `Http_BadUrl`） |
 | `GetPooledSessionCountForTest()` / `GetReusedSessionCountForTest()` | 观测：池内空闲会话数、复用次数 |
 | `SetMaxInFlightRequests(n)` | 单 client 在途+origin 排队请求上限（默认 1024；达到后快速返回 `Http_Overload`，n<=0 忽略并保留旧值；重定向/重试 hop 同样检查） |
-| `Init()` / `Shutdown()` / `Release()` | 生命周期；`Init` 幂等（关闭后返回 `Http_SessionClosed`）；`Shutdown` 以 `Http_SessionClosed` 结束未决请求并清回调，不再重试，随后异步优雅关闭 Session |
+| `Init()` / `co_await Shutdown()` / `Release()` | 生命周期；`Init` 幂等（关闭后返回 `Http_SessionClosed`）；`Shutdown` 结束未决请求并等待完整 Request 协程、driver、Session 和协议栈任务全部退出，返回后才能 `Release` |
 | `co_await Request(HttpRequest*)` | 发起并等待；**不要对返回的 CoTask 再 `SetTimeout`** |
 
 ### 7.2 IHttpServer
@@ -383,7 +383,7 @@ testsuit_debug.exe --http-only
 ## 10. 对接外部平台注意
 
 - **签名编码**：`AddParam` 走 form 编码（空格 `+`），腾讯/字节等签名要求 `%20` → 用 `AddQueryParamRfc3986`/`HttpUriEncode`。
-- **性能**：连接池已内置（默认开），高频验票/token 校验会复用 TCP+TLS；如需更高并发再考虑多连接/异步批量。
+- **性能**：连接池默认关闭以隔离响应；高频验票/token 校验可在明确信任平台对端后调用 `SetKeepAlivePool(true)` 复用 TCP+TLS，并结合平台限流调整 origin 并发。
 - **HTTP/2 不支持**：APNs 不能用；Google/字节的 REST 一般可回退 1.1。
 - **大文件**：客户端整包缓冲，默认 16MB；CDN/热更下载请用专用下载器。
 - **mTLS / 代理**：未支持，需网关侧处理。
@@ -412,7 +412,7 @@ co_await server->AddListen("http://0.0.0.0:8080");
 // 客户端
 auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:8080");
 client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
-client->SetKeepAlivePool(true);        // 默认开
+client->SetKeepAlivePool(true);        // 显式开启连接复用, 默认关闭
 client->SetPoolIdleTimeout(55000);
 client->Init();
 auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
@@ -428,6 +428,10 @@ client->SetTlsVerifyPeer(true, "test-ca.pem");   // 空串用内置 Mozilla bund
 req->AddFormFile("file", "a.txt", "text/plain", "file-data");
 res->SetChunked(true);
 res->SetBodyStream(producer);   // IDelegate<Int32, LibString&>, 空块结束（无背压）
+
+// client 退出: 等待全部请求协程和网络资源关闭后再释放
+co_await client->Shutdown();
+client->Release();
 ```
 
 
@@ -451,7 +455,7 @@ res->SetBodyStream(producer);   // IDelegate<Int32, LibString&>, 空块结束（
 |---|---|
 | 客户端流式接收 | `IHttpResponseSink` + `Request(req, sink)`；SSE/大导出/下载前提；需空闲读超时，gzip 第一版可回退整包 |
 | per-request 超时 | 目前只能整 client `SetTimeout` |
-| 收发背压（暂缓） | `SetBodyStream` 无背压，producer 过快会堆发送队列；接收侧高水位暂停与发送 credit 闭环本轮明确不处理，公网需边缘限速/连接控制 |
+| 收发背压（暂缓，本轮不处理） | `SetBodyStream` 无背压，producer 在 owner 线程同步执行，过快或过多 chunk 会阻塞 owner 并堆积发送队列；接收侧高水位暂停与发送 credit 闭环本轮明确不处理，公网需边缘限速/连接控制 |
 | mTLS | 客户端证书 + 服务端要求客户端证书（B2B 网关） |
 | HTTP/2 + ALPN | APNs 前提；需 HPACK/流控，工程量大 |
 | 代理 | HTTP 代理 / CONNECT 隧道 |
@@ -464,8 +468,9 @@ res->SetBodyStream(producer);   // IDelegate<Int32, LibString&>, 空块结束（
 
 - **TLS 关闭完整性**：主动关闭通过有序 `TlsCloseNotify/CloseAfterFlush` 控制包执行 `SSL_shutdown` 并冲刷密文；对端 `close_notify` 禁止连接复用，服务端会保留写侧完成已接收请求的响应。异常断开/无 `close_notify` 的 EOF 定界截断响应仍返回错误。
 - **TCP FIN 半关闭**：本次不修改通用 `OnRecv/_CanClose` 语义；需要“对端 FIN 后继续保留 HTTP 写侧”的场景暂不支持，不以改动所有 TCP 业务为代价单独扩张该能力。
-- **底层等待不可取消**：`AsyncConnect/AddTcpListen` 尚无独立取消接口。请求或监听等待超时后，driver/listen 协程可能要等底层返回，关闭流程会因此延迟；`IsReadyExit` 不会在它们存活时放行。
+- **底层等待不可取消**：`AsyncConnect/AddTcpListen` 尚无独立取消接口。客户端连接按剩余总预算切分每个候选 IP 的尝试时间，但同步 DNS 无法被 deadline 中断；请求或监听等待超时后，driver/listen 协程仍可能要等底层返回。客户端 `Shutdown()` 与服务端 `IsReadyExit` 都不会在这些任务存活时放行，origin 许可也会持有到对应 driver 退出。
 - **读入内存预算**：服务端在字节进入 parser 前按原始 HTTP 明文字节预留单 session 32MB、全 server 256MB 预算，覆盖半包、TLS 解密和流水线；完整请求将预算随 `HttpRequest` 生命周期持有并在释放时归还，超限立即 413/关闭，不等完整报文或参数预解析。socket 内核缓冲、TLS 握手密文和参数节点的实际内存仍可能高于原始字节账面。
+- **公网输入 CPU/内存放大（暂缓，本轮不处理）**：慢速 Header 在完整头到达前会重复扫描已有缓冲；urlencoded/multipart 缺少参数个数、part 个数和展开后内存的独立预算；gzip 在全局预算追加扣减前完成单包解压，多连接下仍可能产生瞬时内存放大。公网部署需由边缘代理限制请求速率、Header/body 大小和并发。
 - **Host/absolute-form 边界**：已校验 absolute-form authority 与 Host 一致性，Host/端口/IPv6 复用 `HttpUrl` 基础语法校验，但不声称覆盖 RFC 的全部 DNS/IDNA/注册名规则；公网入口仍建议在受控反向代理/WAF 后使用。
 - **handler 不可强杀**：handler 超时只回 504 并丢弃结果，业务协程仍可继续执行副作用；永不返回的 handler 会阻止优雅退出，支付/登录业务必须自行实现超时取消与幂等。
 - **流水线协议错误乱序（已知限制，暂不修复）**：同一 TCP 收包批次中，合法请求 A 后面的畸形请求 B 会立即排队 400/413/431 与关闭控制包，而 A 仍需投递 owner 后才执行，因此 B 的错误响应可能先于 A 的正常响应，且 A 的业务副作用仍可能发生。当前没有足够简单且兼容现有生命周期的修复方案，暂不修改；支付/登录调用方必须按“结果未知”处理并使用幂等、对账，不能因收到错误响应或断连就认定前序请求未执行。

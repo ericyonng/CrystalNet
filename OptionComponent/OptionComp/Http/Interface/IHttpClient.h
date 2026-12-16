@@ -47,7 +47,8 @@ class IHttpClient
     
 public:
     // client需要Init后才能使用,Init建议不要在运行时Init, 应该在程序启动时加载, 避免加载ca证书耗时, 并且client可以重复使用
-    // keep-alive 连接池(默认开启): 同一 scheme://host:port 复用会话, 空闲超过 idleTimeoutMs 关闭
+    // keep-alive 连接池(默认关闭): 同一 scheme://host:port 复用会话, 空闲超过 idleTimeoutMs 关闭
+    // 默认一请求一连接, 避免异常对端的晚到响应污染后续请求; 明确信任对端时再开启
     virtual void SetKeepAlivePool(bool enable) = 0;
     virtual void SetPoolIdleTimeout(Int64 idleTimeoutMs) = 0;
     virtual void SetPoolMaxIdlePerHost(Int32 maxIdlePerHost) = 0;
@@ -87,8 +88,10 @@ public:
     // 测试优雅关闭的等待间隔与兜底时间
     virtual void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs) = 0;
 
-    // 关闭未决请求并停止接受新请求; 非阻塞, 必须在 owner poller 调用
-    virtual void Shutdown() = 0;
+    // 关闭未决请求并停止接受新请求, 等待请求协程、driver、Session及协议栈任务全部退出
+    // 必须在 owner poller 调用且必须 co_await; 返回后才允许 Release 或让 SmartPtr 析构
+    virtual CoTask<void> Shutdown() = 0;
+    // 只释放已完成 Shutdown 的对象, 不执行隐藏关闭或等待
     virtual void Release() = 0;
 };
 

@@ -82,8 +82,9 @@ public:
 
     bool IsOwnerThread() const;
 
-    // 关闭client并结束未决请求, 幂等且非阻塞
-    void Shutdown() override;
+    // 关闭client并等待请求协程、driver、Session及协议栈任务全部退出; 必须 co_await
+    // 返回后才允许 Release; 重复调用会等待同一份关闭状态, 不会重复发起清理
+    CoTask<void> Shutdown() override;
 
     Int32 Init() override;
 
@@ -106,7 +107,9 @@ private:
     void _StartPoolSweeper();
     bool _TryAcquireOriginSlot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending);
     void _ReleaseOriginSlot(const LibString &originKey);
+    void _TryReleaseOriginSlot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending);
     void _RemoveOriginWaiter(HttpPendingRequest *pending);
+    bool _IsReadyToRelease() const;
 
 private:
     Poller *_ownerPoller = NULL;
@@ -118,6 +121,9 @@ private:
     UInt64 _sessionDestroyListenerStub = 0;
 
     bool _closing = false;
+    bool _shutdownComplete = false;
+    // 覆盖完整 Request 协程, 而不只是 pending/driver; owner 线程独占, 无需原子
+    Int32 _inFlightRequests = 0;
     UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
     bool _jsonPreParse = true;
     UInt64 _jsonPreParseMaxBytes = 256 * 1024;
@@ -139,8 +145,8 @@ private:
         Int64 _lastUsedMs = 0;
     };
 
-    // keep-alive 连接池: key = scheme://host:port
-    bool _keepAlivePool = true;
+    // keep-alive 连接池: key = scheme://host:port; 默认关闭, 一请求一连接隔离响应
+    bool _keepAlivePool = false;
     // 默认拦截 https -> http 降级重定向
     bool _allowHttpsToHttpDowngrade = false;
     Int64 _poolIdleTimeoutMs = 55000;

@@ -2058,12 +2058,12 @@ void IocpTcpPoller::_OnAccept(IocpTcpSession *session, IoEvent &io)
     newBuildSessionInfo->_sessionOption = session->GetOption();
     newBuildSessionInfo->_sessionOption._forbidRecv = false;
     newBuildSessionInfo->_bridge = session->GetBridge();
-    
-    _tcpPollerMgr->OnAcceptedSuc(newBuildSessionInfo);
 
-    if(g_Log->IsEnable(LogLevel::NetInfo))
-        g_Log->NetInfo(LOGFMT_OBJ_TAG("accepted new session suc newBuildSessionInfo:%s, from accept session:%s.")
-                    , newBuildSessionInfo->ToString().c_str(), session->ToString().c_str());
+    CLOG_NET_INFO("accepted new session suc newBuildSessionInfo:%s, from accept session:%s."
+        ,  newBuildSessionInfo->ToString().c_str(), session->ToString().c_str());
+
+    // 所有权移交后目标 Poller 可立即释放该对象, 此处之后不得再访问 newBuildSessionInfo
+    _tcpPollerMgr->OnAcceptedSuc(newBuildSessionInfo);
 
     // Post new async-accept request.
     err = listenSock->PostAsyncAccept();

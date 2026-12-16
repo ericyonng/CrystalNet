@@ -65,66 +65,34 @@ HttpClient::~HttpClient()
     if(!IsOwnerThread())
     {
         CLOG_ERROR("http client destructor must run on owner poller, skip unsafe release");
-        return; // 非 owner 不得删除池对象或访问 EventManager; 由 owner 接管生命周期
+        return;
+    }
+    if(!_shutdownComplete)
+    {
+        // 支持路径由 Release 拦截; 直接 Delete 属于违反生命周期约定, 不能再启动隐藏清理协程
+        CLOG_ERROR("http client must co_await Shutdown before destruction");
+        return;
     }
 
-    // 先发起关闭: 完成在途请求、摘掉回调、优雅关闭会话
-    Shutdown();
-
-    // 释放后会话仍在 I/O 线程异步关闭, 必须摘掉本对象的会话销毁监听, 否则事件会打到已释放的 client
     if(_ownerPoller && _sessionDestroyListenerStub)
     {
         _ownerPoller->GetEventManager()->RemoveListener(_sessionDestroyListenerStub);
         _sessionDestroyListenerStub = 0;
     }
 
-    if(!_active.empty())
-        CLOG_ERROR("release http client with pendings:%llu, network callback may touch released object", static_cast<UInt64>(_active.size()));
-
     auto *bridge = _sessionBridge;
     auto *tlsContext = _tlsContext;
     _sessionBridge = NULL;
     _tlsContext = NULL;
-    if(!bridge && !tlsContext)
-        return;
-
-    if(!bridge)
+    if(bridge)
     {
-        // 没有 bridge 时 TLS 上下文没有会话在用, 直接释放
-        HttpTlsContext::DeleteThreadLocal_HttpTlsContext(tlsContext);
-        return;
-    }
-
-    // 会话关闭是投递到 I/O poller 异步完成的, 这里 post 一个异步协程轮询等待
-    // "会话清空 + 请求驱动协程退出"后再释放 bridge(内含协议栈)与 TLS 上下文, 不阻塞 owner poller
-    // 截止时间要比优雅关闭的兜底时间更长, 让优雅关闭先走完
-    const Int64 deadLineMs = LibTime::NowMilliTimestamp() + _closeMaxWaitMs + 5000;
-    PostCaller([bridge, tlsContext, deadLineMs]() -> CoTask<void>
-    {
-        bool forcedClose = false;
-        while(((bridge->GetLiveSessionCount() != 0) || (bridge->GetInFlightDriverCount() != 0)
-            || (bridge->GetPendingCloseTaskCount() != 0) || (bridge->GetPendingIoTaskCount() != 0)))
-        {
-            if(!forcedClose && (LibTime::NowMilliTimestamp() >= deadLineMs))
-            {
-                forcedClose = true;
-                CLOG_ERROR_GLOBAL(HttpClient, "http close wait exceeded deadline, force closing sessions:%llu, drivers:%d"
-                    , bridge->GetLiveSessionCount(), bridge->GetInFlightDriverCount());
-                bridge->CloseAllSessions(false);
-            }
-            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
-        }
-
-        // 即使超过 deadline 也不能在 driver/session 存活时释放 bridge, 否则会把泄漏修复变成 UAF
+        // Shutdown 已等待所有 Session、driver 和协议栈任务退出, 此处只做最终释放
         bridge->WillClose();
         bridge->Close();
         bridge->Release();
-
-        if(tlsContext)
-            HttpTlsContext::DeleteThreadLocal_HttpTlsContext(tlsContext);
-
-        co_return;
-    });
+    }
+    if(tlsContext)
+        HttpTlsContext::DeleteThreadLocal_HttpTlsContext(tlsContext);
 }
 
 void HttpClient::Release()
@@ -134,8 +102,11 @@ void HttpClient::Release()
         CLOG_ERROR("http client release must run on owner poller, skip unsafe release");
         return;
     }
-
-    Shutdown();
+    if(!_shutdownComplete)
+    {
+        CLOG_ERROR("http client Release requires co_await Shutdown first");
+        return;
+    }
 
     HttpClient::DeleteThreadLocal_HttpClient(this);
 }
@@ -307,6 +278,14 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
     // 超时统一由 HttpClient::SetTimeout 负责(唯一超时源), 不接受对返回的 CoTask 再 SetTimeout:
     // 两个超时源会互相冲突, 且任务级超时是靠 ForceAwake 打断协程, 会与 Http 的等待/回收流程打架.
     // 检测到误用就摘掉它的定时器并告警, 回退到 client 超时
+    // Shutdown 必须等待完整 Request 协程退出, 防止 pending 完成后、协程恢复前 Release 造成 UAF
+    ++_inFlightRequests;
+    KERNEL_NS::FinalAction requestGuard([this]()
+    {
+        if(_inFlightRequests > 0)
+            --_inFlightRequests;
+    });
+
     if(auto *selfParam = KERNEL_NS::CoTaskParam::GetCurrentCoParam(); (selfParam != NULL) && selfParam->_endTime)
     {
         CLOG_ERROR("do not SetTimeout on http request task, timeout is managed by HttpClient::SetTimeout, ignore it. url:%s"
@@ -373,11 +352,14 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
 
         // 立即启动并用 RAII 管理计数, 消除已投递未开始及协程帧提前销毁的窗口
         auto *driverBridge = _sessionBridge;
+        pending->_driverRunning = true;
         RunRightNow([this, pending, driverBridge]()-> CoTask<void>
         {
             driverBridge->AddDriver();
-            KERNEL_NS::FinalAction driverGuard([driverBridge]()
+            KERNEL_NS::FinalAction driverGuard([this, pending, driverBridge]() mutable
             {
+                pending->_driverRunning = false;
+                _TryReleaseOriginSlot(pending);
                 driverBridge->RemoveDriver();
             });
             if(!pending->IsCompleted())
@@ -400,8 +382,8 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         }
 
         HttpResult result = std::move(pending->_result);
-        if(!pending->_allowFollow)
-            co_return result; // Shutdown/析构已接管关闭, 不得再访问 client 配置或创建新 pending
+        if(_closing || !pending->_allowFollow)
+            co_return result; // Shutdown 会等待本协程退出; 关闭后不得再重试、重定向或创建新 pending
 
         // 池会话失效仅自动重试标准幂等方法; POST/PATCH 即使尚未观察到发送也绝不自动重发
         if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_SessionClosed)
@@ -910,10 +892,8 @@ void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::R
     {
         return;
     }
-    
+
     const bool wasQueued = pending->_originQueued;
-    const bool heldSlot = pending->_originSlotHeld;
-    pending->_originSlotHeld = false;
     if(wasQueued)
     {
         _RemoveOriginWaiter(pending.AsSelf());
@@ -930,7 +910,7 @@ void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::R
             // 可复用: 放回连接池, 省掉下次的 TCP/TLS 握手
             _ReturnIdleSession(pending->_poolKey, pending->_sessionId, pending->_pollerId);
         }
-        // 关闭中走优雅关闭: 请求不一定已经全部发出, 要等可发送数据排空再关
+        // 关闭中走优雅关闭: 请求不一定已经全部发出, 要等可发送数据排空再真正关会话
         else if(_closing)
             _sessionBridge->CloseSessionGracefully(pending->_sessionId, _closeCheckIntervalMs, _closeMaxWaitMs);
         else
@@ -939,55 +919,102 @@ void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::R
     _active.erase(pending);
     if(wasQueued && pending->_originWaitLocker)
         pending->_originWaitLocker->Sinal();
-    if(heldSlot)
-        _ReleaseOriginSlot(pending->_poolKey);
+
+    // 调用方完成不等于底层建连/握手已经退出; slot 由统一入口按 driver 状态释放
+    _TryReleaseOriginSlot(pending);
 }
 
-void HttpClient::Shutdown()
+void HttpClient::_TryReleaseOriginSlot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending)
+{
+    if(!pending || !pending->IsCompleted() || pending->_driverRunning || !pending->_originSlotHeld)
+        return;
+
+    pending->_originSlotHeld = false;
+    _ReleaseOriginSlot(pending->_poolKey);
+}
+
+bool HttpClient::_IsReadyToRelease() const
+{
+    if((_inFlightRequests != 0) || !_active.empty() || !_originStates.empty() || !_sessionRefPending.empty())
+        return false;
+    if(!_sessionBridge)
+        return true;
+
+    return (_sessionBridge->GetLiveSessionCount() == 0)
+        && (_sessionBridge->GetInFlightDriverCount() == 0)
+        && (_sessionBridge->GetPendingCloseTaskCount() == 0)
+        && (_sessionBridge->GetPendingIoTaskCount() == 0);
+}
+
+CoTask<void> HttpClient::Shutdown()
 {
     if(!IsOwnerThread())
     {
         CLOG_ERROR("http shutdown must run on owner poller");
-        return;
+        co_return;
     }
-    
-    if(_closing)
-        return;
-    
-    _closing = true;
+    if(_shutdownComplete)
+        co_return;
 
-    CLOG_INFO("client shutdown");
+    if(!_closing)
+    {
+        _closing = true;
+        CLOG_INFO("client shutdown");
 
-    _CloseAllIdleSessions();
-    if(_poolSweepTimer)
-    {
-        _poolSweepTimer->Cancel();
-        LibTimer::DeleteThreadLocal_LibTimer(_poolSweepTimer);
-        _poolSweepTimer = NULL;
-    }
-    
-    const std::vector<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> pendings(_active.begin(), _active.end());
-    for(auto pending : pendings)
-    {
-        pending->_allowFollow = false;
-        _CompleteRequest(pending, Status::Http_SessionClosed);
+        _CloseAllIdleSessions();
+        if(_poolSweepTimer)
+        {
+            _poolSweepTimer->Cancel();
+            LibTimer::DeleteThreadLocal_LibTimer(_poolSweepTimer);
+            _poolSweepTimer = NULL;
+        }
+
+        const std::vector<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> pendings(_active.begin(), _active.end());
+        for(auto pending : pendings)
+        {
+            pending->_allowFollow = false;
+            _CompleteRequest(pending, Status::Http_SessionClosed);
+        }
+
+        if(_sessionBridge)
+        {
+            _sessionCloseErrors.clear();
+            _sessionBridge->ClearHandlers();
+            _sessionBridge->CloseAllSessions(true, _closeCheckIntervalMs, _closeMaxWaitMs);
+        }
     }
 
-    if(_sessionBridge)
+    // 只有全部协程和网络任务退出后才允许返回; 到期强关也不能提前放行 Release
+    const Int64 forceCloseDeadlineMs = LibTime::NowMilliTimestamp() + _closeMaxWaitMs;
+    bool forcedClose = false;
+    while(!_IsReadyToRelease())
     {
-        _sessionCloseErrors.clear();
-        // 先摘掉所有回调(其中都捕获了 this), 保证释放后网络线程不会再回调本对象
-        _sessionBridge->ClearHandlers();
-        // 客户端必须优雅关闭: 请求不一定已经全部发出, 要等可发送数据排空再真正关会话
-        _sessionBridge->CloseAllSessions(true, _closeCheckIntervalMs, _closeMaxWaitMs);
+        if(!forcedClose && (LibTime::NowMilliTimestamp() >= forceCloseDeadlineMs))
+        {
+            forcedClose = true;
+            CLOG_ERROR("http shutdown wait exceeded deadline, force close sessions, requests:%d, drivers:%d, active:%d, queued:%d, sessionRefs:%llu"
+                , _inFlightRequests, _sessionBridge ? _sessionBridge->GetInFlightDriverCount() : 0
+                , GetActiveOriginConnectionCountForTest(), GetQueuedOriginRequestCountForTest()
+                , static_cast<UInt64>(_sessionRefPending.size()));
+            if(_sessionBridge)
+                _sessionBridge->CloseAllSessions(false);
+        }
+        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));
     }
+
+    _shutdownComplete = true;
+    CLOG_INFO("client shutdown complete");
+    co_return;
 }
 
 Int32 HttpClient::Init()
 {
+    if(_closing)
+        return Status::Http_SessionClosed;
+
     // 重复 Init 会重建 tls 上下文/session bridge 并重复注册监听, 这里保持幂等
     if(_isInited)
-        return _closing ? Status::Http_SessionClosed : Status::Success;
+        return Status::Success;
 
     if(UNLIKELY(!_pollerMgr))
     {
@@ -1331,13 +1358,25 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
             }
         }
 
-        // 发起连接(用剩余预算, 至少30秒, 做超时重试, 因为网络状况可能不是很稳定)
-        const Int64 timeoutMs = std::max<Int64>(30000, pending->_deadLineMs - LibTime::NowMilliTimestamp());
         auto targetAddr = pending->_url.MakeAddrConfig();
         targetAddr._ipPreference = static_cast<AddrIpConfig::IpPreference>(_ipPreference);
+        const Int64 remainingMs = pending->_deadLineMs - LibTime::NowMilliTimestamp();
+        if(remainingMs <= 0)
+        {
+            _CompleteRequest(pending, Status::CoTaskTimeout);
+            break;
+        }
+
+        // 底层对每个候选 IP 都使用同一个 periodMs; 切分总预算, 避免域名多 IP 将连接时间放大数倍
+        const Int64 maxAttempts = std::max<Int64>(1, static_cast<Int64>(targetAddr._mostSwitchIpCount) + 1);
+        const Int64 timeoutMs = std::max<Int64>(1, remainingMs / maxAttempts);
         auto connectResult = co_await bridge->AsyncConnect(targetAddr, pending->_url._port
             , pending->_url._isTls ? HttpProtocolStackType::HTTPS : HttpProtocolStackType::HTTP
             , AddrIpConfig(), 0, PacketOptions(), 0, timeoutMs, NULL);
+
+        // 连接结果晚于总 deadline 时不再进入握手/发送; 晚到成功由下方统一关闭
+        if(!pending->IsCompleted() && (LibTime::NowMilliTimestamp() >= pending->_deadLineMs))
+            _CompleteRequest(pending, Status::CoTaskTimeout);
 
         // 请求完成
         if(pending->IsCompleted())

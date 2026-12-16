@@ -59,10 +59,12 @@ HttpMessage &HttpMessage::operator=(HttpMessage &&other) noexcept
     _additionalHeaders = std::move(other._additionalHeaders);
     _body = std::move(other._body);
     _chunked = other._chunked;
+    _keepAliveState = other._keepAliveState;
     _parsedParams = std::move(other._parsedParams);
     _paramsParsed = other._paramsParsed;
 
     other._chunked = false;
+    other._keepAliveState = KeepAliveState::Unknown;
     other._paramsParsed = false;
     other._parsedParams.clear();
     return *this;

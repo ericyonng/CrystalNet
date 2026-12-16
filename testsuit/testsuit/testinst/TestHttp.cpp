@@ -1128,6 +1128,27 @@ namespace
             CheckTrue(initiallyAlive && closeWins && default11Alive && default10Closed && response.IsKeepAlive()
                 , "keep alive cache invalidates on version and header mutations");
         }
+        {
+            // 目标与源先缓存相反的 keep-alive 状态, 移动后目标必须采用源的语义
+            KERNEL_NS::HttpResponse moveTarget;
+            moveTarget.SetVersion("HTTP/1.0");
+            const bool moveTargetWasClosed = !moveTarget.IsKeepAlive();
+            KERNEL_NS::HttpResponse moveSource;
+            moveSource.SetHeader("Connection", "keep-alive");
+            const bool moveSourceWasAlive = moveSource.IsKeepAlive();
+            moveTarget = std::move(moveSource);
+            CheckTrue(moveTargetWasClosed && moveSourceWasAlive && moveTarget.IsKeepAlive()
+                , "response move assignment transfers keep alive cache state");
+
+            KERNEL_NS::HttpResponse takeTarget;
+            const bool takeTargetWasAlive = takeTarget.IsKeepAlive();
+            KERNEL_NS::HttpResponse takeSource;
+            takeSource.SetVersion("HTTP/1.0");
+            const bool takeSourceWasClosed = !takeSource.IsKeepAlive();
+            takeTarget.TakeFrom(takeSource);
+            CheckTrue(takeTargetWasAlive && takeSourceWasClosed && !takeTarget.IsKeepAlive()
+                , "response take from transfers keep alive cache state");
+        }
     }
 
     static bool TestKeepAlivePipeline()
@@ -1286,6 +1307,7 @@ namespace
                 auto staleClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
                 staleClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
                 staleClient->SetPoolIdleTimeout(60000);
+                staleClient->SetKeepAlivePool(true);
                 staleClient->Init();
 
                 bool allOk = true;
@@ -1294,12 +1316,16 @@ namespace
                     auto res = co_await staleClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
                     if((res._errCode != Status::Success) || (res.GetBody() != "hello"))
                     {
+                        std::printf("[FAIL] stale pooled request idx:%d, err:%d, status:%d, active:%d, queued:%d\n"
+                            , idx, res._errCode, res.GetStatusCode(), staleClient->GetActiveOriginConnectionCountForTest()
+                            , staleClient->GetQueuedOriginRequestCountForTest());
                         allOk = false;
                         break;
                     }
                     co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(70));
                 }
                 CheckTrue(allOk, "requests survive server closing pooled session");
+                co_await staleClient->Shutdown();
             }
             server->SetSessionLifetime(30000);
         }
@@ -1353,6 +1379,7 @@ namespace
                 auto idleClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
                 idleClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
                 idleClient->SetPoolIdleTimeout(60000);
+                idleClient->SetKeepAlivePool(true);
                 idleClient->Init();
                 auto res = co_await idleClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
                 CheckTrue(res._errCode == Status::Success, "server session lifetime request ok");
@@ -1361,6 +1388,7 @@ namespace
                     co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
 
                 CheckTrue(idleClient->GetPooledSessionCountForTest() == 0, "server session lifetime closes keep-alive session");
+                co_await idleClient->Shutdown();
             }
             server->SetSessionLifetime(30000);
         }
@@ -1486,6 +1514,7 @@ namespace
                 inflight->Init();
                 auto res = co_await inflight->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
                 CheckTrue(res._errCode != Status::Success, "inflight request times out before destroy");
+                co_await inflight->Shutdown();
             }
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(300));
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
@@ -1539,6 +1568,7 @@ namespace
 
             auto unsupportedRes = co_await redirectClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-unsupported"));
             CheckTrue(unsupportedRes._errCode == Status::Http_BadUrl, "redirect rejects unsupported absolute scheme");
+            co_await redirectClient->Shutdown();
         }
         {
             auto *rawJson = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo-content-type");
@@ -1568,6 +1598,7 @@ namespace
         {
             auto closingClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             closingClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            closingClient->SetKeepAlivePool(true);
             closingClient->Init();
             auto first = co_await closingClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             auto done = std::make_shared<std::atomic_bool>(false);
@@ -1581,7 +1612,7 @@ namespace
                 co_return;
             };
             KERNEL_NS::RunRightNow(inFlight);
-            closingClient->Shutdown();
+            co_await closingClient->Shutdown();
             closingClient->SetPoolIdleTimeout(50); // 关闭后不得重建 sweep timer
             for(Int32 idx = 0; idx < 200 && !done->load(std::memory_order_acquire); ++idx)
                 co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
@@ -1711,12 +1742,14 @@ namespace
             auto postClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18086");
             postClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
             postClient->SetPoolIdleTimeout(60000);
+            postClient->SetKeepAlivePool(true);
             postClient->Init();
             auto first = co_await postClient->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/fire"));
             auto second = co_await postClient->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/fire"));
             rawServer.join();
             CheckTrue((first._errCode == Status::Success) && (second._errCode == Status::Http_SessionClosed)
                 && (connectionCount.load(std::memory_order_acquire) == 1), "pooled connection failure never retries post");
+            co_await postClient->Shutdown();
         }
         {
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/stream-error"));
@@ -1745,6 +1778,7 @@ namespace
             auto res = co_await slowRedirect->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-slow"));
             const Int64 elapsedMs = KERNEL_NS::LibTime::NowMilliTimestamp() - beginMs;
             CheckTrue((res._errCode != Status::Success) && (elapsedMs < 550), "redirect chain shares total deadline");
+            co_await slowRedirect->Shutdown();
         }
         {
             auto limited = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
@@ -1765,11 +1799,13 @@ namespace
                 co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
             CheckTrue((overloaded._errCode == Status::Http_Overload) && done->load(std::memory_order_acquire)
                 , "client max in-flight requests fails fast");
+            co_await limited->Shutdown();
         }
         {
             auto capped = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             capped->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
             capped->SetMaxActiveConnectionsPerOrigin(1);
+            capped->SetKeepAlivePool(true);
             capped->Init();
             auto done = std::make_shared<std::atomic<Int32>>(0);
             auto succeeded = std::make_shared<std::atomic<Int32>>(0);
@@ -1800,6 +1836,7 @@ namespace
                 && (succeeded->load(std::memory_order_acquire) == 2)
                 && (capped->GetReusedSessionCountForTest() > 0)
                 , "origin active connection limit queues and reuses session");
+            co_await capped->Shutdown();
         }
         co_return;
     }
@@ -2516,6 +2553,7 @@ namespace
                 auto retryClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
                 retryClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
                 retryClient->SetPoolIdleTimeout(60000);
+                retryClient->SetKeepAlivePool(true);
                 retryClient->Init();
 
                 bool allOk = true;
@@ -2532,6 +2570,7 @@ namespace
                     co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(40));
                 }
                 CheckTrue(allOk, "pool retry keeps idempotent form body");
+                co_await retryClient->Shutdown();
             }
             server->SetSessionLifetime(30000);
         }
@@ -2563,6 +2602,7 @@ namespace
                     , static_cast<UInt64>(largeTlsRes.GetBody().size()));
             CheckTrue((largeTlsRes._errCode == Status::Success) && (largeTlsRes.GetBody() == largePlain)
                 , "https plaintext larger than tls read buffer round trips");
+            co_await secureClient->Shutdown();
         }
         {
             std::atomic_bool ready{false};
@@ -2581,6 +2621,7 @@ namespace
             worker.join();
             CheckTrue((res._errCode != Status::Success) && !res._hasResponse
                 , "tls eof without close_notify is not a successful truncated response");
+            co_await client->Shutdown();
         }
         {
             std::atomic_bool ready{false};
@@ -2594,6 +2635,7 @@ namespace
             auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18088");
             client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
             client->SetTlsVerifyPeer(false);
+            client->SetKeepAlivePool(true);
             client->Init();
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
             worker.join();
@@ -2601,6 +2643,7 @@ namespace
                 std::printf("[TLSEOF_DIAG] err:%d body:%s pool:%d\n", res._errCode, res.GetBody().c_str(), client->GetPooledSessionCountForTest());
             CheckTrue((res._errCode == Status::Success) && (res.GetBody() == "complete")
                 && (client->GetPooledSessionCountForTest() == 0), "tls close_notify completes eof response without pool reuse");
+            co_await client->Shutdown();
         }
         {
             std::atomic_bool ready{false};
@@ -2617,12 +2660,14 @@ namespace
             worker.join();
             CheckTrue((res._errCode == Status::Success) && (res.GetBody() == "hello")
                 , "eof-delimited gzip response is decompressed");
+            co_await client->Shutdown();
         }
         {
             // 运行时修改池空闲超时: sweep 间隔应随之重建
             auto runtimePool = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             runtimePool->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
             runtimePool->SetPoolIdleTimeout(60000);
+            runtimePool->SetKeepAlivePool(true);
             runtimePool->Init();
 
             auto res = co_await runtimePool->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
@@ -2632,6 +2677,7 @@ namespace
             for(Int32 idx = 0; idx < 60 && runtimePool->GetPooledSessionCountForTest() > 0; ++idx)
                 co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
             CheckTrue(runtimePool->GetPooledSessionCountForTest() == 0, "runtime pool idle timeout takes effect");
+            co_await runtimePool->Shutdown();
         }
         co_return;
     }
@@ -2666,10 +2712,21 @@ namespace
             auto noIdle = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             noIdle->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
             noIdle->SetPoolMaxIdlePerHost(0);
+            noIdle->SetKeepAlivePool(true);
             noIdle->Init();
             auto res = co_await noIdle->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue(res._errCode == Status::Success && (noIdle->GetPooledSessionCountForTest() == 0)
                 , "pool max idle 0 closes session after response");
+            co_await noIdle->Shutdown();
+        }
+        {
+            auto defaultShort = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            defaultShort->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            defaultShort->Init();
+            auto res = co_await defaultShort->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue((res._errCode == Status::Success) && (defaultShort->GetPooledSessionCountForTest() == 0)
+                , "client keep alive pool is disabled by default");
+            co_await defaultShort->Shutdown();
         }
         {
             // 同一 client 两个在途请求(共享状态用 shared_ptr, 避免超时后协程写栈内存)
@@ -2702,6 +2759,7 @@ namespace
             KERNEL_NS::LibString oversizedMsg;
             oversizedMsg.AppendFormat("oversized response rejected err:%d", res._errCode);
             CheckTrue(res._errCode == Status::Http_BodyTooLarge, oversizedMsg.c_str());
+            co_await limited->Shutdown();
         }
         {
             auto dnsClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://no-such-host-crystal.invalid:80");
@@ -2710,6 +2768,7 @@ namespace
             dnsClient->Init();
             auto res = co_await dnsClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
             CheckTrue(res._errCode != Status::Success, "dns failure reports error");
+            co_await dnsClient->Shutdown();
         }
         {
             auto handshake = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18080");
@@ -2719,6 +2778,7 @@ namespace
             handshake->Init();
             auto res = co_await handshake->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue(res._errCode != Status::Success, "tls handshake against plain http fails");
+            co_await handshake->Shutdown();
         }
         co_return;
     }
@@ -2877,6 +2937,7 @@ namespace
             const Int64 rstElapsedMs = KERNEL_NS::LibTime::NowMilliTimestamp() - rstStarted;
             CheckTrue((res._errCode != Status::Success) && (rstElapsedMs < 1500)
                 , "partial response and rst reports error promptly");
+            co_await rstClient->Shutdown();
         }
         {
             // 过期证书: 第二个 https server(18085), 客户端校验证书应失败
@@ -2905,6 +2966,7 @@ namespace
                     expiredClient->Init();
                     auto res = co_await expiredClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
                     expiredRejected = (res._errCode != Status::Success);
+                    co_await expiredClient->Shutdown();
                 }
             }
 
@@ -2925,6 +2987,7 @@ namespace
             versionMsg.AppendFormat("tls negotiated version observable:0x%x", tlsVersion);
             CheckTrue((res._errCode == Status::Success)
                 && ((tlsVersion == 0x0303) || (tlsVersion == 0x0304)), versionMsg.c_str());
+            co_await tlsClient->Shutdown();
         }
         co_return;
     }
@@ -3089,6 +3152,7 @@ namespace
             auto *code = res.GetParam("code");
             CheckTrue(res._errCode == Status::Success && (code != NULL) && (*code == "0")
                 , "json preparse disabled still parses lazily");
+            co_await noPre->Shutdown();
         }
         {
             // JSON 预解析体积阈值: 超过阈值跳过预解析, GetParam 惰性解析结果一致
@@ -3100,6 +3164,7 @@ namespace
             auto *msg = res.GetParam("msg");
             CheckTrue(res._errCode == Status::Success && (msg != NULL) && (*msg == "ok")
                 , "json preparse threshold falls back to lazy");
+            co_await smallPre->Shutdown();
         }
         co_return;
     }
@@ -3112,11 +3177,13 @@ namespace
             noEnv->Init();
             auto res = co_await noEnv->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue(res._errCode == Status::ConfigError, "request without injected network env fails without creating threads");
+            co_await noEnv->Shutdown();
         }
 
         {
             auto invalidUrl = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "ftp://example.com");
             CheckTrue(invalidUrl->Init() == Status::Http_BadUrl, "client init rejects invalid base url consistently");
+            co_await invalidUrl->Shutdown();
         }
 
         std::atomic<Int32> fireCount{0};
@@ -3364,6 +3431,7 @@ namespace
 
         auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
         client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+        client->SetKeepAlivePool(true);
         client->Init();
         
         {
@@ -3397,7 +3465,7 @@ namespace
             second->Init();
             auto res = co_await second->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "server multiple http listeners");
-            // second->Shutdown();
+            co_await second->Shutdown();
         }
 
         // IPv6 回环: [::1] 监听与请求, 本机无 IPv6 时跳过
@@ -3414,6 +3482,7 @@ namespace
                 v6Client->Init();
                 auto res = co_await v6Client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
                 CheckTrue(res._errCode == Status::Success && res.GetStatusCode() == 200 && res.GetBody() == "hello", "ipv6 loopback http get");
+                co_await v6Client->Shutdown();
             }
         }
 
@@ -3426,6 +3495,7 @@ namespace
             if(res._errCode != Status::Success || res.GetBody() != "hello")
                 std::printf("[FAIL] domain dual stack fallback err:%d, status:%d, body:%s\n", res._errCode, res.GetStatusCode(), res.GetBody().c_str());
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "domain dual stack fallback to ipv4");
+            co_await hostClient->Shutdown();
         }
 
         // 惰性协程: 必须 co_await 才会真正发起请求
@@ -3521,12 +3591,16 @@ namespace
         {
             auto bad = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:65534");
             bad->SetTimeout(KERNEL_NS::TimeSlice::FromMilliSeconds(300));
+            bad->SetMaxActiveConnectionsPerOrigin(1);
             bad->Init();
             const Int64 beginMs = KERNEL_NS::LibTime::NowMilliTimestamp();
             auto res = co_await bad->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
             const Int64 elapsedMs = KERNEL_NS::LibTime::NowMilliTimestamp() - beginMs;
             CheckTrue((res._errCode != Status::Success) && (elapsedMs < 1200)
                 , "client connection failure stays within total deadline");
+            co_await bad->Shutdown();
+            CheckTrue(bad->GetActiveOriginConnectionCountForTest() == 0
+                , "client connection cleanup releases origin slot");
         }
         {
             auto res = co_await client->Request(KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/hello"));
@@ -3551,6 +3625,7 @@ namespace
             lazyTls->Init();
             auto res = co_await lazyTls->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("https://127.0.0.1:18443/hello"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "https url on http base creates tls context on demand");
+            co_await lazyTls->Shutdown();
         }
         {
             // A4: redirect
@@ -3601,12 +3676,14 @@ namespace
             auto poolClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             poolClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
             poolClient->SetPoolIdleTimeout(100);
+            poolClient->SetKeepAlivePool(true);
             poolClient->Init();
             auto res = co_await poolClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue(res._errCode == Status::Success, "pooled client request");
             for(Int32 idx = 0; idx < 40 && poolClient->GetPooledSessionCountForTest() > 0; ++idx)
                 co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
             CheckTrue(poolClient->GetPooledSessionCountForTest() == 0, "pool idle timeout closes session");
+            co_await poolClient->Shutdown();
         }
         {
             auto first = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
@@ -3614,12 +3691,14 @@ namespace
             first->SetGracefulCloseTimingForTest(5, 30);
             first->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
             second->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            first->SetKeepAlivePool(true);
+            second->SetKeepAlivePool(true);
             first->Init();
             second->Init();
             const auto firstRes = co_await first->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             const auto secondRes = co_await second->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             const Int32 reusedBefore = second->GetReusedSessionCountForTest();
-            first->Shutdown();
+            co_await first->Shutdown();
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(100));
             const bool isolated = (firstRes._errCode == Status::Success) && (secondRes._errCode == Status::Success)
                 && (second->GetPooledSessionCountForTest() == 1);
@@ -3627,11 +3706,13 @@ namespace
             CheckTrue(isolated && (secondAgain._errCode == Status::Success)
                 && (second->GetReusedSessionCountForTest() > reusedBefore)
                 , "session destroy events are isolated by owner bridge");
+            co_await second->Shutdown();
         }
         {
             auto pools = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             pools->SetPoolMaxIdlePerHost(1);
             pools->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            pools->SetKeepAlivePool(true);
             pools->Init();
             const auto first = co_await pools->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("http://127.0.0.1:18080/hello"));
             const auto second = co_await pools->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("http://127.0.0.1:18081/hello"));
@@ -3643,6 +3724,7 @@ namespace
                 && (pools->GetPooledSessionCountForTest() == 2)
                 && (pools->GetReusedSessionCountForTest() >= reusedBefore + 2)
                 , "pool keys isolate ports and max idle applies per origin");
+            co_await pools->Shutdown();
         }
         {
             {
@@ -3652,6 +3734,7 @@ namespace
                 closing->Init();
                 const auto closingRes = co_await closing->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
                 CheckTrue(closingRes._errCode == Status::Success, "deferred teardown request succeeds");
+                co_await closing->Shutdown();
             }
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(100));
             const auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
@@ -3675,12 +3758,14 @@ namespace
                 if(tempClient->Init() != Status::Success)
                 {
                     allOk = false;
+                    co_await tempClient->Shutdown();
                     break;
                 }
 
                 auto res = co_await tempClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
                 if(res._errCode != Status::Success)
                     allOk = false;
+                co_await tempClient->Shutdown();
             }
             CheckTrue(allOk, "client create/destroy stress keeps requests working");
         }
@@ -3695,6 +3780,7 @@ namespace
             untrusted->Init();
             auto res = co_await untrusted->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue(res._errCode != Status::Success, "https untrusted certificate wakes handshake waiter");
+            co_await untrusted->Shutdown();
         }
         {
             auto https = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18443");
@@ -3711,6 +3797,7 @@ namespace
             CheckTrue(httpsMixedRes._errCode == Status::Success && httpsMixedRes.GetBody() == "hello"
                 && httpMixedRes._errCode == Status::Success && httpMixedRes.GetBody() == "slow"
                 , "shared stack isolates concurrent http and https sessions");
+            co_await https->Shutdown();
         }
         {
             // 客户端析构会释放 bridge 与 tls 上下文, 这里只验证"请求完成后析构"不会崩
@@ -3718,6 +3805,7 @@ namespace
             closing->Init();
             auto closingRes = co_await closing->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/slow"));
             CheckTrue(closingRes._errCode == Status::Success, "client release after awaited request");
+            co_await closing->Shutdown();
         }
 
         // 慢请求保持连接, 后面的 /large 用例依赖服务端还有活跃会话
@@ -3753,6 +3841,7 @@ namespace
 #else
         (void)forceBefore;
 #endif
+        co_await client->Shutdown();
         co_await ShutdownAndReleaseHttpServer(server, "server ready exit after all sessions closed");
         if(largeSock != INVALID_SOCKET)
         {

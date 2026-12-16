@@ -43,6 +43,7 @@ class HttpClientFactory
 {
 public:
     // 创建后需要先Init, Init之前可以通过接口配置参数
+    // SmartPtr 析构或显式 Release 前, 必须在 owner poller 上 co_await Shutdown 并等待其完成
     static SmartPtr<IHttpClient, AutoDelMethods::Release> Create(IPollerMgr *pollerMgr, const LibString &url);
 };
 
