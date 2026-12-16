@@ -403,9 +403,9 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         if(!pending->_allowFollow)
             co_return result; // Shutdown/析构已接管关闭, 不得再访问 client 配置或创建新 pending
 
-        // 尚未发出的请求可安全重试; 已发出时仅标准幂等方法允许自动重试, POST/PATCH 绝不自动重发
+        // 池会话失效仅自动重试标准幂等方法; POST/PATCH 即使尚未观察到发送也绝不自动重发
         if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_SessionClosed)
-            && (!pending->_requestSent || IsRetryableMethod(curMethod)))
+            && IsRetryableMethod(curMethod))
         {
             retriedAfterPoolFailure = true;
             CLOG_DEBUG("retry request after pooled session closed path:%s", url._path.c_str());

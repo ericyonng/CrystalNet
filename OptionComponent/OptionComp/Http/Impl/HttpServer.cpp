@@ -50,18 +50,7 @@ KERNEL_BEGIN
 
 HttpServer::~HttpServer()
 {
-    // 契约要求先 Shutdown 再 Release; 漏调时这里兜底发起关闭(不等会话结束)
-    if(!_closing)
-    {
-        CLOG_WARN("http server release without shutdown, will shutdown now");
-        Shutdown();
-    }
-    if(!IsReadyExit())
-    {
-        CLOG_ERROR("http server release before all sessions and io tasks exit, skip unsafe cleanup");
-        return; // 未满足退出契约时不得删除 TLS/路由/会话状态
-    }
-
+    // 调用方保证所有 Session 和 I/O 任务均已退出, 析构只负责清理资源
     // 释放后事件管理器仍会把其它会话的事件派发过来, 先摘监听
     if(_ownerPoller && (_sessionCreatedListenerStub || _sessionWillDestroyListenerStub))
     {
@@ -493,9 +482,9 @@ Int32 HttpServer::_OnCompsCreated()
         bridge->SetTlsContext(_tlsContext);
     }
     
-    // 会话创建
+    // 会话销毁监听可以先注册; 会话创建监听延迟到 _OnHostStart,
+    // 保证 bridge 先登记 HttpSessionInfo, server 再判断是否接受会话
     auto eventMgr = _ownerPoller->GetEventManager();
-    _sessionCreatedListenerStub = eventMgr->AddListener(EventEnums::SESSION_CREATED, this, &HttpServer::_OnSessionCreatedEv);
     _sessionWillDestroyListenerStub = eventMgr->AddListener(EventEnums::SESSION_WILL_DESTROY, this, &HttpServer::_OnSessionDestroyEv);
 
     // 处理请求
@@ -643,6 +632,7 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
                     context->_handlerTimer = NULL;
 
                 auto *ownerPoller = _ownerPoller;
+                timer->Cancel();
                 if(context->_timedOut || context->_closed || !context->_handling)
                 {
                     ownerPoller->Push([timer]()
@@ -653,6 +643,12 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
                 }
 
                 context->_timedOut = true;
+                // 超时是会话终止状态: 504 之后不得再接收或启动后续 pipelined 请求
+                context->_closed = true;
+                for(auto *queuedRequest : context->_requests)
+                    queuedRequest->Release();
+                context->_requests.clear();
+                context->_pendingContinues.clear();
                 CLOG_WARN("http handler timeout session:%llu", context->_sessionId);
 
                 auto *timeoutRes = HttpResponse::NewThreadLocal_HttpResponse();
@@ -1000,6 +996,10 @@ Int32 HttpServer::_OnHostWillStart()
 
 Int32 HttpServer::_OnHostStart()
 {
+    // Host 启动时 bridge 已完成 Init 并注册 SESSION_CREATED; EventManager 按注册顺序派发,
+    // 因而 server 拒绝超限会话时 CloseSession 一定能查到 bridge 的 HttpSessionInfo
+    auto eventMgr = _ownerPoller->GetEventManager();
+    _sessionCreatedListenerStub = eventMgr->AddListener(EventEnums::SESSION_CREATED, this, &HttpServer::_OnSessionCreatedEv);
     return Status::Success;
 }
 

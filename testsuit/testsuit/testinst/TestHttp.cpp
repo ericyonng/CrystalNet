@@ -194,7 +194,7 @@ namespace
     }
 
     static KERNEL_NS::CoTask<bool> RawExchangeAsync(UInt16 port, const KERNEL_NS::LibString &request
-        , KERNEL_NS::LibString &response, const char *needle)
+        , KERNEL_NS::LibString &response, const char *needle, bool waitForClose = false)
     {
         SOCKET sock = ConnectTestTcp(port);
         if(sock == INVALID_SOCKET)
@@ -215,7 +215,8 @@ namespace
         }
 
         bool found = false;
-        for(Int32 idx = 0; idx < 100 && !found; ++idx)
+        bool peerClosed = false;
+        for(Int32 idx = 0; idx < 100 && (!found || (waitForClose && !peerClosed)); ++idx)
         {
             char buffer[4096];
             const Int32 bytes = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
@@ -223,13 +224,31 @@ namespace
             {
                 response.AppendData(buffer, bytes);
                 found = response.find(needle) != KERNEL_NS::LibString::npos;
-                if(found)
+                if(found && !waitForClose)
                     break;
+            }
+            else if(bytes == 0)
+            {
+                peerClosed = true;
+                break;
+            }
+            else
+            {
+                // 非阻塞模式下 EAGAIN 才是继续等待; FIN/RST 等其他结果都说明连接已结束
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                if(::WSAGetLastError() != WSAEWOULDBLOCK)
+#else
+                if((errno != EAGAIN) && (errno != EWOULDBLOCK))
+#endif
+                {
+                    peerClosed = true;
+                    break;
+                }
             }
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
         }
         CloseTestTcp(sock);
-        co_return found;
+        co_return found && (!waitForClose || peerClosed);
     }
 
     // 裸 TLS 握手后发畸形请求, 验证服务端能回 400
@@ -1317,19 +1336,32 @@ namespace
                         if(::connect(secondSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0)
                         {
 #if CRYSTAL_TARGET_PLATFORM_WINDOWS
-                            const DWORD recvTimeoutMs = 300;
-                            setsockopt(secondSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+                            u_long nonBlock = 1;
+                            ioctlsocket(secondSock, FIONBIO, &nonBlock);
 #else
-                            timeval recvTimeout = {};
-                            recvTimeout.tv_usec = 300 * 1000;
-                            setsockopt(secondSock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+                            fcntl(secondSock, F_SETFL, fcntl(secondSock, F_GETFL, 0) | O_NONBLOCK);
 #endif
-                            for(Int32 idx = 0; idx < 10 && !secondRejected; ++idx)
+                            // 不能在 owner 协程中阻塞 recv, 否则会把处理 SESSION_CREATED/CloseSession 的 Poller 一起堵住
+                            for(Int32 idx = 0; idx < 100 && !secondRejected; ++idx)
                             {
                                 char buffer[64];
                                 const Int32 bytes = ::recv(secondSock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
-                                if(bytes <= 0)
+                                // FIN/RST 都证明对端已关闭; EAGAIN 只表示尚未收到关闭事件, 不能误判为拒绝成功
+                                if(bytes == 0)
+                                {
                                     secondRejected = true;
+                                }
+                                else
+                                {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                                    if(::WSAGetLastError() != WSAEWOULDBLOCK)
+#else
+                                    if((errno != EAGAIN) && (errno != EWOULDBLOCK))
+#endif
+                                        secondRejected = true;
+                                }
+                                if(!secondRejected)
+                                    co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
                             }
                         }
                         else
@@ -1952,6 +1984,13 @@ namespace
         {
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(500));
             res->SetBody("hang-done");
+            co_return;
+        });
+        server->Get("/hang-short", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            // 50ms handler 超时后、100ms 延迟关闭前返回, 用于验证超时后不会启动排队请求
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(75));
+            res->SetBody("hang-short-done");
             co_return;
         });
 
@@ -3280,6 +3319,21 @@ namespace
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(50));
             CheckTrue(exchanged && (fireCount.load(std::memory_order_acquire) == before + 1)
                 , "connection close stops later pipelined requests");
+        }
+        {
+            // 第一个 handler 超时但会在延迟关闭前返回, 第二个排队请求必须直接丢弃
+            server->SetHandlerTimeout(50);
+            const Int32 before = fireCount.load(std::memory_order_acquire);
+            KERNEL_NS::LibString raw;
+            const bool exchanged = co_await RawExchangeAsync(18080
+                , "GET /hang-short HTTP/1.1\r\nHost:x\r\n\r\nPOST /fire HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\n"
+                , raw, "504 Gateway Timeout", true);
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(50));
+            CheckTrue(exchanged && (raw.find("accepted") == KERNEL_NS::LibString::npos)
+                && (raw.find("hang-short-done") == KERNEL_NS::LibString::npos)
+                && (fireCount.load(std::memory_order_acquire) == before)
+                , "handler timeout terminates session and drops queued requests");
+            server->SetHandlerTimeout(0);
         }
         {
             const Int32 before = fireCount.load(std::memory_order_acquire);
