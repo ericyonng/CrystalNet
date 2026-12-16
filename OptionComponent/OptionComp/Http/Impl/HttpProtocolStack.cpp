@@ -44,6 +44,8 @@
 #include "HttpParser.h"
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/IocpTcpPoller.h"
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/IocpTcpSession.h"
+#include <kernel/comp/NetEngine/Poller/impl/Tcp/EpollTcpPoller.h>
+#include <kernel/comp/NetEngine/Poller/impl/Tcp/EpollTcpSession.h>
 #include <OptionComp/Http/Impl/HttpGzip.h>
 
 KERNEL_BEGIN

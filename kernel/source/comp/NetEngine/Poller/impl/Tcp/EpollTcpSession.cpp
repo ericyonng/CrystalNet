@@ -254,6 +254,9 @@ void EpollTcpSession::OnRecv()
             else
             {// 对端关闭
                 ForbidRecv();
+                // 对端 FIN 已确认收到我方此前的发送数据; epoll 无完成通知, 需显式确认内核待确认字节,
+                // 否则 _sendingBytes 残留在 HasDataToSend() 中会阻塞脏关闭直到 10s 超时
+                ConfirmAllSendingBytes();
                 // g_Log->NetDebug(LOGFMT_OBJ_TAG("socket close by peer session info = %s, and will close after parsing packets"), ToString().c_str());
                 auto param = _dirtyHelper->MaskDirty(this, PollerDirty::CLOSE, true);
                 param->BecomeDict()[1] = CloseSessionInfo::REMOTE_DISONNECT;
@@ -355,9 +358,8 @@ bool EpollTcpSession::_SendStream(LibStream<_Build::TL> *&stream, UInt64 &handle
     // g_Log->NetTrace(LOGFMT_OBJ_TAG("%s send bytes = [%llu], left bytes:%lld")
     //             , ToString().c_str(), sendBytes, stream->GetReadableSize());
 
-    if(UNLIKELY(WillSessionClose()))
-        ForbidSend();
-
+    // 注意: 延迟关闭/优雅关闭会提前 MaskClose(), 但尚未发送完的排队数据仍需继续冲刷;
+    // 是否停止发送由 ForbidSend() 控制(硬关闭)或脏关闭在数据清空后关闭, 不能仅因 WillSessionClose 截断当前流
     if(stream->IsReadFull())
     {
         LibStream<_Build::TL>::DeleteThreadLocal_LibStream(stream);

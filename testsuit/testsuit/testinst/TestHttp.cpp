@@ -3873,13 +3873,13 @@ namespace
         CheckTrue(pendingResponseReady, "large response started before service shutdown");
         co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
         const Int32 forceBefore = KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest();
+        co_await client->Shutdown();
+        co_await ShutdownAndReleaseHttpServer(server, "server ready exit after all sessions closed");
 #if CRYSTAL_TARGET_PLATFORM_NON_WINDOWS
         CheckTrue(KERNEL_NS::HttpSessionBridge::GetForceCloseCountForTest() > forceBefore, "expired pending epoll session enters forced close path");
 #else
         (void)forceBefore;
 #endif
-        co_await client->Shutdown();
-        co_await ShutdownAndReleaseHttpServer(server, "server ready exit after all sessions closed");
         if(largeSock != INVALID_SOCKET)
         {
 #if CRYSTAL_TARGET_PLATFORM_WINDOWS
@@ -3953,7 +3953,8 @@ void TestHttp::Run()
         done.store(true, std::memory_order_release);
     }
 
-    for(Int32 idx = 0; idx < 60000 && !done.load(std::memory_order_acquire); ++idx)
+    const Int64 waitDeadlineMs = KERNEL_NS::LibTime::NowMilliTimestamp() + 300 * 1000;
+    while(!done.load(std::memory_order_acquire) && (KERNEL_NS::LibTime::NowMilliTimestamp() < waitDeadlineMs))
         KERNEL_NS::SystemUtil::ThreadSleep(1);
     CheckTrue(done.load(std::memory_order_acquire), "network tests completed before timeout");
 

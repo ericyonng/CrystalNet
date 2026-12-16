@@ -112,6 +112,12 @@ public:
         auto iter = _sessionIdRefSession.find(sessionId);
         return iter == _sessionIdRefSession.end() ? NULL : iter->second;
     }
+
+    EpollTcpSession *GetSession(UInt64 sessionId)
+    {
+        auto iter = _sessionIdRefSession.find(sessionId);
+        return iter == _sessionIdRefSession.end() ? NULL : iter->second;
+    }
     
 private:
     EpollTcpSession *_GetSession(UInt64 sessionId);

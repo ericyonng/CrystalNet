@@ -1074,7 +1074,11 @@ void EpollTcpPoller::_OnMonitor(PollerEvent *ev)
 
                 session->ClearSendEagain();
                 if(LIKELY(session->CanSend()))
+                {
                     session->ContinueSend();
+                    // 每个发送帧都要重置单帧发送预算, 否则达到 MaxSendBytesPerFrame 后继续发送会陷入 0 字节死循环
+                    session->ResetFrameSendHandleBytes();
+                }
                 else
                     g_Log->NetWarn(LOGFMT_OBJ_TAG("session cant send now %s"), session->ToString().c_str());
             }
@@ -1677,6 +1681,8 @@ void EpollTcpPoller::_OnDirtySessionWrite(LibDirtyHelper<void *, UInt32> *dirtyH
     auto epollTcpSession = KernelCastTo<EpollTcpSession>(session);
     // g_Log->NetDebug(LOGFMT_OBJ_TAG("dirty write session:%s"), epollTcpSession->ToString().c_str());
     epollTcpSession->ContinueSend();
+    // 与 IOCP 的 OnSend 后重置一致: 单帧发送预算用完必须清零, 下一帧才能继续推进剩余数据
+    epollTcpSession->ResetFrameSendHandleBytes();
 }
 
 void EpollTcpPoller::_OnDirtySessionRead(LibDirtyHelper<void *, UInt32> *dirtyHelper, void *&session, Variant *params)
