@@ -1519,16 +1519,6 @@ void EpollTcpPoller::_OnAccept(EpollTcpSession *session)
         SOCKET newSock = INVALID_SOCKET;
         newSock = ::accept(sockHandle, reinterpret_cast<struct sockaddr *>(&addrIn._data), &len);
 
-        // 单帧accpet循环次数限制,避免其他session饥饿
-        if(++curFrameAcceptCount >= frameCountLimit)
-        {
-            if(g_Log->IsEnable(LogLevel::NetDebug))
-                g_Log->NetDebug(LOGFMT_OBJ_TAG("accept count over limit will continue in future accept session:%s."), session->ToString().c_str());
-            session->ResetFrameAcceptHandleCount();
-            dirtyHelper->MaskDirty(session, PollerDirty::ACCEPT);
-            break;
-        }
-
         if(LIKELY(newSock > 0))
         {
             // todo 新的连接
@@ -1537,7 +1527,16 @@ void EpollTcpPoller::_OnAccept(EpollTcpSession *session)
             {
                 g_Log->NetWarn(LOGFMT_OBJ_TAG("_OnAcceptedNew new sock fail err:%d, newSock:%d, accept session:%s"), err, newSock, session->ToString().c_str());
                 SocketUtil::DestroySocket(newSock);
-                continue;
+            }
+
+            // 只统计成功 accept; 0 表示不限制, 达到上限前当前 socket 已完成注册或关闭
+            if((frameCountLimit > 0) && (++curFrameAcceptCount >= frameCountLimit))
+            {
+                if(g_Log->IsEnable(LogLevel::NetDebug))
+                    g_Log->NetDebug(LOGFMT_OBJ_TAG("accept count over limit will continue in future accept session:%s."), session->ToString().c_str());
+                session->ResetFrameAcceptHandleCount();
+                dirtyHelper->MaskDirty(session, PollerDirty::ACCEPT);
+                break;
             }
         }
         else
@@ -2322,9 +2321,13 @@ void EpollTcpPoller::_CloseSession(EpollTcpSession *session, Int32 closeReasonEn
             auto addr = sock->GetAddr();
             if(LIKELY(addr))
             {
-                auto sessions = _GetSessionsByIp(addr->GetRemoteIpStr());
-                if(sessions)
-                    sessions->erase(session);
+                auto iterIp = _ipRefSessions.find(addr->GetRemoteIpStr());
+                if(iterIp != _ipRefSessions.end())
+                {
+                    iterIp->second.erase(session);
+                    if(iterIp->second.empty())
+                        _ipRefSessions.erase(iterIp);
+                }
             }
         }
     }

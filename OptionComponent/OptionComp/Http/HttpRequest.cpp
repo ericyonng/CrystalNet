@@ -81,6 +81,32 @@ namespace
         return false;
     }
 
+    // Content-Type 的媒体类型按 ASCII 不区分大小写比较, 忽略首尾 OWS 与分号后的参数
+    static bool MatchMediaType(const LibString &contentType, const char *expected)
+    {
+        UInt64 begin = 0;
+        UInt64 end = contentType.find(';');
+        if(end == LibString::npos)
+            end = contentType.size();
+        while((begin < end) && ((contentType[begin] == ' ') || (contentType[begin] == '\t')))
+            ++begin;
+        while((end > begin) && ((contentType[end - 1] == ' ') || (contentType[end - 1] == '\t')))
+            --end;
+
+        const UInt64 expectedLen = ::strlen(expected);
+        if((end - begin) != expectedLen)
+            return false;
+        for(UInt64 idx = 0; idx < expectedLen; ++idx)
+        {
+            unsigned char ch = static_cast<unsigned char>(contentType[begin + idx]);
+            if((ch >= 'A') && (ch <= 'Z'))
+                ch = static_cast<unsigned char>(ch + ('a' - 'A'));
+            if(ch != static_cast<unsigned char>(expected[idx]))
+                return false;
+        }
+        return true;
+    }
+
     static LibString EncodeMultipartQuoted(const LibString &value, bool escapeQuotedPair = true)
     {
         LibString out;
@@ -611,6 +637,31 @@ void HttpRequest::AddFormFile(const LibString &field, const LibString &fileName,
     _files.push_back(file);
     _InvalidateParams();
     _InvalidateTarget();
+}
+
+Int32 HttpRequest::ValidatePendingFormPayload() const
+{
+    const bool formMethod = (_method == HttpMethodType::Post) || (_method == HttpMethodType::Put) || (_method == HttpMethodType::Patch);
+    if(!formMethod || !HasPendingFormPayload())
+        return Status::Success;
+
+    if(!_body.empty())
+    {
+        CLOG_ERROR("http raw body and form params/files are mutually exclusive method:%d path:%s", _method, _path.c_str());
+        return Status::ParamError;
+    }
+
+    const auto *contentType = GetHeader("content-type");
+    if(!contentType)
+        return Status::Success;
+
+    const char *expected = _files.empty() ? "application/x-www-form-urlencoded" : "multipart/form-data";
+    if(MatchMediaType(*contentType, expected))
+        return Status::Success;
+
+    CLOG_ERROR("http form payload content-type mismatch method:%d path:%s expected:%s actual:%s"
+        , _method, _path.c_str(), expected, contentType->c_str());
+    return Status::ParamError;
 }
 
 LibString HttpRequest::BuildMultipartBody() const

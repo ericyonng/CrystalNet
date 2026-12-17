@@ -85,7 +85,7 @@ public:
     bool IsOwnerThread() const;
 
     // 关闭client并等待请求协程、driver、Session及协议栈任务全部退出; 必须 co_await
-    // 返回后才允许 Release; 重复调用会等待同一份关闭状态, 不会重复发起清理
+    // 只有首次 Shutdown 返回才代表关闭完成并允许 Release; 关闭中的重复调用立即返回且不代表完成
     CoTask<void> Shutdown() override;
 
     Int32 Init() override;

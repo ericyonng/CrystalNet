@@ -89,6 +89,10 @@ public:
     const LibString &GetRequestTarget() const;
     // 是否存在尚未物化到 _body 的自动表单/文件内容
     bool HasPendingFormPayload() const { return !_params.empty() || !_files.empty(); }
+    // 发送前校验自动表单: POST/PUT/PATCH 的原始 body 与 AddParam/AddFormFile 互斥,
+    // 且已有 Content-Type 的媒体类型必须与实际生成的 urlencoded/multipart body 一致
+    // 返回: Status::Success成功, Status::ParamError表示表单参数冲突或Content-Type不匹配
+    Int32 ValidatePendingFormPayload() const;
     LibString BuildFormBody() const;
     LibString Serialize() const override;
     // 只序列化 head(含 Content-Length/Transfer-Encoding); body 可由调用方分片写出

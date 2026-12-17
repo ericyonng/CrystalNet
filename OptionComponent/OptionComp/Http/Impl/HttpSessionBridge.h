@@ -60,8 +60,6 @@ class HttpSessionBridge : public ISessionBridge
     POOL_CREATE_OBJ_DEFAULT_P1(ISessionBridge, HttpSessionBridge);
     
 public:
-    using SessionCreatedHandler = IDelegate<void, SessionCreatedEvent *>;
-    using SessionDestroyHandler = IDelegate<void, UInt64, Int32>;
     using RequestHandler = IDelegate<void, UInt64, HttpRequest *>;
     using ExpectContinueHandler = IDelegate<void, UInt64, UInt64>;
     using ResponseHandler = IDelegate<void, UInt64, HttpResponse *>;
@@ -105,8 +103,6 @@ public:
     void CloseProtocolStack();
     void ClearHandlers();
 
-    void SetSessionCreatedHandler(SessionCreatedHandler *handler);
-    void SetSessionDestroyHandler(SessionDestroyHandler *handler);
     void SetRequestHandler(RequestHandler *handler);
     void SetExpectContinueHandler(ExpectContinueHandler *handler);
     void SetResponseHandler(ResponseHandler *handler);
@@ -151,8 +147,6 @@ private:
     UInt64 _sessionCreatedListenerStub = 0;
     UInt64 _sessionWillDestroyListenerStub = 0;
 
-    SessionCreatedHandler *_sessionCreatedHandler;
-    SessionDestroyHandler *_sessionDestroyHandler;
     RequestHandler *_requestHandler;
     ExpectContinueHandler *_expectContinueHandler = NULL;
     ResponseHandler *_responseHandler;

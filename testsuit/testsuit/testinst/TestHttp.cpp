@@ -621,6 +621,33 @@ namespace
                 expectReq->Release();
         }
         {
+            // Content-Length 只按已收到的 body 做初始预留, 不能在半包 header 后按声明值分配完整容量
+            constexpr UInt64 contentLength = 256 * 1024;
+            KERNEL_NS::LibString payload;
+            payload.assign(contentLength, 'x');
+            KERNEL_NS::LibString head;
+            head.AppendFormat("POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: %llu\r\n\r\n", contentLength);
+
+            KERNEL_NS::HttpParser fixedBodyParser(KERNEL_NS::HttpStackMode::Server);
+            fixedBodyParser.Append(head.data(), head.size());
+            fixedBodyParser.Append(payload.data(), 3);
+            KERNEL_NS::HttpMessage *partial = NULL;
+            const Int32 headErr = fixedBodyParser.ParseNext(partial);
+            CheckTrue((headErr == Status::Success) && (partial == NULL)
+                && (fixedBodyParser.GetCurrentBodyCapacityForTest() < contentLength)
+                , "parser content-length reserves received bytes only");
+            if(partial)
+                partial->Release();
+
+            fixedBodyParser.Append(payload.data() + 3, contentLength - 3);
+            KERNEL_NS::HttpMessage *completedBody = NULL;
+            const Int32 bodyErr = fixedBodyParser.ParseNext(completedBody);
+            CheckTrue((bodyErr == Status::Success) && completedBody && (completedBody->GetBody() == payload)
+                , "parser incremental content-length body completes");
+            if(completedBody)
+                completedBody->Release();
+        }
+        {
             // chunk 扩展(5;foo=bar)是合法语法, 扩展部分应被忽略
             KERNEL_NS::HttpParser chunkExtParser(KERNEL_NS::HttpStackMode::Server);
             const KERNEL_NS::LibString chunkExt = "POST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n5;foo=bar\r\nhello\r\n0\r\n\r\n";
@@ -1647,7 +1674,22 @@ namespace
                 co_return;
             };
             KERNEL_NS::RunRightNow(inFlight);
+            auto shutdownDone = std::make_shared<std::atomic_bool>(false);
+            auto firstShutdown = [closingRaw, shutdownDone]() -> KERNEL_NS::CoTask<void>
+            {
+                co_await closingRaw->Shutdown();
+                shutdownDone->store(true, std::memory_order_release);
+            };
+            KERNEL_NS::RunRightNow(firstShutdown);
+
+            // 重入调用必须立即返回; 当前协程不能据此提前 Release, 仍等待首次 Shutdown 完成
             co_await closingClient->Shutdown();
+            const bool duplicateReturnedBeforeCompletion = !shutdownDone->load(std::memory_order_acquire);
+            for(Int32 idx = 0; idx < 400 && !shutdownDone->load(std::memory_order_acquire); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
+            CheckTrue(duplicateReturnedBeforeCompletion && shutdownDone->load(std::memory_order_acquire)
+                , "duplicate shutdown returns without adding another waiter");
+
             closingClient->SetPoolIdleTimeout(50); // 关闭后不得重建 sweep timer
             for(Int32 idx = 0; idx < 200 && !done->load(std::memory_order_acquire); ++idx)
                 co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
@@ -3500,6 +3542,35 @@ namespace
             req->AddParam("value", "a&b=1");
             auto res = co_await client->Request(req);
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "name=crystal+net&value=a%26b%3D1", "coroutine http post form encoding");
+        }
+        {
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            req->AddParam("a", "1");
+            req->SetHeader("Content-Type", "Application/X-Www-Form-Urlencoded ; charset=UTF-8");
+            auto res = co_await client->Request(req);
+            CheckTrue((res._errCode == Status::Success) && (res.GetBody() == "a=1")
+                , "explicit matching form content type is accepted");
+        }
+        {
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            req->AddParam("a", "1");
+            req->SetHeader("Content-Type", "application/json");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::ParamError, "json content type rejects auto form params");
+        }
+        {
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            req->SetBody("raw-body");
+            req->AddParam("a", "1");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::ParamError, "set body then add param returns param error");
+        }
+        {
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            req->AddParam("a", "1");
+            req->SetBody("raw-body");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::ParamError, "add param then set body returns param error");
         }
         {
             auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");

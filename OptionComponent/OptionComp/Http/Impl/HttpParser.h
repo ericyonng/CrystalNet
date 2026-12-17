@@ -62,6 +62,8 @@ public:
     bool IsEofBody() const;
     LibString GetCurrentVersion() const { return _current ? _current->GetVersion() : LibString("HTTP/1.1"); }
     UInt64 GetLastCompletedWireBytes() const { return _lastCompletedWireBytes; }
+    // 测试当前半包 body 的已预留容量, 验证 Content-Length 不会预留尚未收到的字节
+    UInt64 GetCurrentBodyCapacityForTest() const { return _current ? _current->GetBody().capacity() : 0; }
     // 是否还有没解析完的报文(半包 header/body), 用于会话读超时判断
     bool HasPendingData() const;
     // 当前是否停在收 header 阶段(Start 表示还没收全起始行+header)

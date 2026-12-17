@@ -82,7 +82,7 @@ public:
     void SetBody(LibString &&body);
     void SetBody(const Byte8 *data, UInt64 len);
     void AppendBody(const Byte8 *data, UInt64 len);
-    // 已知 Content-Length 时预留 body 容量, 避免大 body 多次扩容拷贝
+    // 按已经收到的 body 字节预留容量, 调用方不得依据尚未到达的 Content-Length 一次性预留完整 body
     void ReserveBody(UInt64 bytes) { if(bytes > _body.capacity()) _body.reserve(static_cast<size_t>(bytes)); }
     const LibString &GetBody() const;
     void SetChunked(bool chunked);

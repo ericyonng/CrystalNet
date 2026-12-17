@@ -63,7 +63,7 @@ co_await client->Shutdown();
 ```
 
 - `Request` 调用后立即取得 `req` 所有权，成功/失败/丢弃返回值都不要再用或释放该请求。
-- GET 的 `AddParam` 进入 Query；POST/PUT/PATCH 在未设置原始 Body 时按 `application/x-www-form-urlencoded` 编码。
+- GET 的 `AddParam` 进入 Query；POST/PUT/PATCH 在未设置原始 Body 时按 `application/x-www-form-urlencoded` 编码。原始 Body 与 `AddParam/AddFormFile` 互斥，已有 `Content-Type` 的媒体类型必须与自动生成的 urlencoded/multipart body 一致，冲突时 `Request` 返回 `Status::ParamError`，不会静默丢参数或发送头体不匹配的请求。
 - 基础 URL 可带路径：`http://host/api` + `HttpGet("health")` → `/api/health`；`SetPath` 接受完整 `http://`/`https://` URL 覆盖基础 URL，TLS 上下文按首次 https 请求按需创建。完整 URL 自带 query 会与 `SetQuery/AddQueryParamRfc3986` 合并；相对 path 中内嵌的 `?query` 会先拆分再与后续参数合并，避免生成双 `?`。base URL 自带 query 仅在请求 path 为空时沿用，不会自动传播到每个相对请求路径。
 - **keep-alive 连接池（默认关闭）**：默认一请求一连接，牺牲 TCP/TLS 握手开销换取最强的请求/响应隔离，避免异常对端的晚到响应污染后续请求。明确信任对端且需要复用时调用 `SetKeepAlivePool(true)`；同一 `scheme://host:port` 可复用 TCP/TLS 会话，`SetKeepAlivePool(false)` 关闭并清空池。`SetPoolIdleTimeout(ms)` 默认 55s（运行时修改立即重建清理定时器，0 表示不做空闲回收）；`SetPoolMaxIdlePerHost(n)` 默认 8，只影响后续归还，不裁剪已有连接。`SetMaxActiveConnectionsPerOrigin(n)` 限制每 origin 活动连接许可（默认 8，0=不限），超额请求按 FIFO 排队并计入 client 总在途上限；许可在请求完成且对应网络 driver 退出后才释放，调用方超时不会提前放大实际建连数。`Shutdown` 关闭所有池内会话，关闭后不会再重建清理定时器。EOF 定界的响应连接不会回池；重复 `Connection` 中任意 `close` 都禁止复用。
 - **签名/编码**：`HttpRequest::AddQueryParamRfc3986(k, v)` 追加 RFC3986 编码（空格 `%20`）；需要整串规范 query 用 `HttpUriEncode::BuildCanonicalQuery(params)`；解码用 `HttpUriEncode::Decode`。
@@ -176,7 +176,7 @@ server->Release();                        // 此时才能释放
 - `Route/SetNotFoundHandler` 接管 handler 委托所有权，替换和 server 析构时会 `Release()`；不要把同一个裸委托指针重复注册到多个路由，注册后也不要自行释放。
 - **客户端关闭与释放**：
   1. `Shutdown()` 是必须 `co_await` 的协程：将未决请求以 `Http_SessionClosed` 结束并禁止后续重试/重定向，清空 bridge 回调，再对所有 Session 发起优雅关闭；超过 `_closeMaxWaitMs` 会强制关闭残余 Session。
-  2. `Shutdown()` 每秒检查一次关闭状态，只有完整 `Request()` 协程、网络 driver、所有 Session、优雅关闭 action/定时器与协议栈 I/O 任务全部归零后才返回。强制关闭不等于提前放行，底层任务未退出时仍会继续等待，保证返回后可以安全释放。
+  2. 首次 `Shutdown()` 每秒检查一次关闭状态，只有完整 `Request()` 协程、网络 driver、所有 Session、优雅关闭 action/定时器与协议栈 I/O 任务全部归零后才返回。关闭中的重复调用立即返回且不代表完成；只有首次调用返回后可以安全释放。强制关闭不等于提前放行，底层任务未退出时仍会继续等待。
   3. 调用顺序固定为 `co_await client->Shutdown(); client->Release();`。`Release()` 和析构不再执行隐藏关闭或异步清理；在 `Shutdown()` 完成前调用 `Release()` 会报错并拒绝释放。SmartPtr 析构前同样必须先完成 `Shutdown()`。
 
 ## 5. 工厂与宿主组件

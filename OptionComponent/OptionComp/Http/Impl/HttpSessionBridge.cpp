@@ -62,8 +62,6 @@ HttpSessionBridge::HttpSessionBridge()
       _tlsContext(nullptr),
       _maxBodyBytes(0),
       _protocolStack(nullptr),
-      _sessionCreatedHandler(nullptr),
-      _sessionDestroyHandler(nullptr),
       _requestHandler(nullptr),
       _responseHandler(nullptr),
       _tlsResultHandler(nullptr),
@@ -78,8 +76,6 @@ HttpSessionBridge::HttpSessionBridge(Int32 mode)
     ,_tlsContext(NULL)
     ,_maxBodyBytes(HttpDefaultLimit::MAX_BODY_BYTES)
     ,_protocolStack(NULL)
-    ,_sessionCreatedHandler(NULL)
-    ,_sessionDestroyHandler(NULL)
     ,_requestHandler(NULL)
     ,_responseHandler(NULL)
     ,_tlsResultHandler(NULL)
@@ -545,8 +541,6 @@ void HttpSessionBridge::CloseProtocolStack()
 
 void HttpSessionBridge::ClearHandlers()
 {
-    CRYSTAL_RELEASE_SAFE(_sessionCreatedHandler);
-    CRYSTAL_RELEASE_SAFE(_sessionDestroyHandler);
     CRYSTAL_RELEASE_SAFE(_requestHandler);
     CRYSTAL_RELEASE_SAFE(_expectContinueHandler);
     CRYSTAL_RELEASE_SAFE(_responseHandler);
@@ -554,18 +548,6 @@ void HttpSessionBridge::ClearHandlers()
     auto *stackCloseHandler = _stackCloseHandler.exchange(NULL, std::memory_order_acq_rel);
     CRYSTAL_RELEASE_SAFE(tlsResultHandler);
     CRYSTAL_RELEASE_SAFE(stackCloseHandler);
-}
-
-void HttpSessionBridge::SetSessionCreatedHandler(SessionCreatedHandler *handler)
-{
-    CRYSTAL_RELEASE_SAFE(_sessionCreatedHandler);
-    _sessionCreatedHandler = handler;
-}
-
-void HttpSessionBridge::SetSessionDestroyHandler(SessionDestroyHandler *handler)
-{
-    CRYSTAL_RELEASE_SAFE(_sessionDestroyHandler);
-    _sessionDestroyHandler = handler;
 }
 
 void HttpSessionBridge::SetRequestHandler(RequestHandler *handler)

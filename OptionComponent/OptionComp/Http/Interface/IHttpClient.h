@@ -95,7 +95,8 @@ public:
     virtual void SetGracefulCloseTimingForTest(Int64 checkIntervalMs, Int64 maxWaitMs) = 0;
 
     // 关闭未决请求并停止接受新请求, 等待请求协程、driver、Session及协议栈任务全部退出
-    // 必须在 owner poller 调用且必须 co_await; 返回后才允许 Release 或让 SmartPtr 析构
+    // 必须在 owner poller 调用且必须 co_await; 关闭中的重复调用立即返回且不代表完成,
+    // 只有首次 Shutdown 返回后才允许 Release 或让 SmartPtr 析构
     virtual CoTask<void> Shutdown() = 0;
     // 只释放已完成 Shutdown 的对象, 不执行隐藏关闭或等待
     virtual void Release() = 0;

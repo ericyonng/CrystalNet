@@ -619,7 +619,13 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         return _Fail(Status::Http_BodyTooLarge);
 
     if(!responseWithoutBody && hasContentLength && (contentLength > 0))
-        _current->ReserveBody(contentLength);
+    {
+        // 入站预算只覆盖实收字节, 初始预留也不得超过已进入 parser 的数据;
+        // 后续由 AppendBody 随实收 body 增长, 避免仅凭 Content-Length 声明就预留完整大 body
+        const UInt64 receivedBodyBytes = std::min(contentLength, _Remaining());
+        if(receivedBodyBytes > 0)
+            _current->ReserveBody(receivedBodyBytes);
+    }
 
     if(auto expect = _current->GetHeader("expect"))
     {

@@ -299,6 +299,14 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         res._errCode = Status::Http_SessionClosed;
         co_return res;
     }
+
+    const Int32 formErr = req->ValidatePendingFormPayload();
+    if(formErr != Status::Success)
+    {
+        res._errCode = formErr;
+        co_return res;
+    }
+
     // 上限覆盖完整 Request 协程(含重定向/重试及完成后的恢复窗口), 不能只统计当前网络 pending
     if(_inFlightRequests >= _maxInFlightRequests)
     {
@@ -1000,33 +1008,36 @@ CoTask<void> HttpClient::Shutdown()
     }
     if(_shutdownComplete)
         co_return;
-
-    if(!_closing)
+    if(_closing)
     {
-        _closing = true;
-        CLOG_INFO("client shutdown");
+        // 重入调用不再挂起第二个协程, 避免首次调用返回并 Release 后其他关闭协程访问已释放对象
+        CLOG_WARN("http client shutdown is already in progress, duplicate call returns before completion");
+        co_return;
+    }
 
-        _CloseAllIdleSessions();
-        if(_poolSweepTimer)
-        {
-            _poolSweepTimer->Cancel();
-            LibTimer::DeleteThreadLocal_LibTimer(_poolSweepTimer);
-            _poolSweepTimer = NULL;
-        }
+    _closing = true;
+    CLOG_INFO("client shutdown");
 
-        const std::vector<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> pendings(_active.begin(), _active.end());
-        for(auto pending : pendings)
-        {
-            pending->_allowFollow = false;
-            _CompleteRequest(pending, Status::Http_SessionClosed);
-        }
+    _CloseAllIdleSessions();
+    if(_poolSweepTimer)
+    {
+        _poolSweepTimer->Cancel();
+        LibTimer::DeleteThreadLocal_LibTimer(_poolSweepTimer);
+        _poolSweepTimer = NULL;
+    }
 
-        if(_sessionBridge)
-        {
-            _sessionCloseErrors.clear();
-            _sessionBridge->ClearHandlers();
-            _sessionBridge->CloseAllSessions(true, _closeCheckIntervalMs, _closeMaxWaitMs);
-        }
+    const std::vector<SmartPtr<HttpPendingRequest, AutoDelMethods::Release>> pendings(_active.begin(), _active.end());
+    for(auto pending : pendings)
+    {
+        pending->_allowFollow = false;
+        _CompleteRequest(pending, Status::Http_SessionClosed);
+    }
+
+    if(_sessionBridge)
+    {
+        _sessionCloseErrors.clear();
+        _sessionBridge->ClearHandlers();
+        _sessionBridge->CloseAllSessions(true, _closeCheckIntervalMs, _closeMaxWaitMs);
     }
 
     // 只有全部协程和网络任务退出后才允许返回; 到期强关也不能提前放行 Release

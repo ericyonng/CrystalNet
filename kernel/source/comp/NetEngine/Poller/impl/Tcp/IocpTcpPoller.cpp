@@ -739,9 +739,13 @@ void IocpTcpPoller::_CloseSession(IocpTcpSession *session, Int32 closeReasonEnum
             auto addr = sock->GetAddr();
             if(LIKELY(addr))
             {
-                auto sessions = _GetSessionsByIp(addr->GetRemoteIpStr());
-                if(sessions)
-                    sessions->erase(session);
+                auto iterIp = _ipRefSessions.find(addr->GetRemoteIpStr());
+                if(iterIp != _ipRefSessions.end())
+                {
+                    iterIp->second.erase(session);
+                    if(iterIp->second.empty())
+                        _ipRefSessions.erase(iterIp);
+                }
             }
         }
     }
