@@ -35,6 +35,7 @@
 #include <OptionComp/Http/Impl/HttpInboundBudget.h>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 #include <OptionComp/Http/HttpRawCoder.h>
+#include <kernel/comp/memory/ObjPoolMacro.h>
 #include <kernel/comp/NetEngine/Protocol/IProtocolStack.h>
 #include <kernel/comp/NetEngine/LibPacket.h>
 #include <kernel/comp/Delegate/IDelegate.h>
@@ -49,6 +50,8 @@ struct SessionStateImpl;
 
 class HttpProtocolStack : public IProtocolStack
 {
+    POOL_CREATE_OBJ_DEFAULT(HttpProtocolStack);
+
 public:
     using RawSendHandler = IDelegate<Int32, UInt64, UInt64, LibPacket *>;
     using TlsHandshakeHandler = IDelegate<void, UInt64, Int32>;
@@ -70,7 +73,9 @@ public:
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
     // JSON 参数预解析开关与体积阈值(超过阈值跳过预解析, 业务 GetParam 惰性解析)
     void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes);
-    // Session 总生命周期(毫秒), 启动时只调度一次, 收包和 handler 不续期, 默认及最大 30 秒; 0=不限
+    // 是否自动解压 gzip 请求体(仅服务端请求; 关闭后保留原始压缩 body 与编码头)
+    void SetRequestGzipDecompress(bool enabled);
+    // Session 总生命周期(毫秒), 启动时只调度一次, 收包和 handler 不续期, 默认 30 秒; 0=不限
     void SetSessionLifetime(Int64 lifetimeMs);
     
     Int32 StartTlsClient(UInt64 pollerId, UInt64 sessionId, const LibString &host);
@@ -107,6 +112,7 @@ private:
     std::atomic<UInt64> _maxBodyBytes;
     std::atomic<bool> _jsonPreParse{true};
     std::atomic<UInt64> _jsonPreParseMaxBytes{256 * 1024};
+    std::atomic<bool> _requestGzipDecompress{true};
     bool _ShouldPreParse(HttpMessage *message) const;
     // 单个 Session 的总生命周期(毫秒), 0 表示不限
     std::atomic<Int64> _sessionLifetimeMs;

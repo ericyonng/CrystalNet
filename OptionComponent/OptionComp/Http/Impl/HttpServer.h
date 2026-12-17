@@ -60,6 +60,7 @@ public:
     void SetTlsCert(const LibString &certFile, const LibString &keyFile) override;
     void SetMaxBodyBytes(UInt64 maxBodyBytes) override;
     void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) override;
+    void SetRequestGzipDecompress(bool enabled) override;
     void SetSessionLifetime(Int64 lifetimeMs) override;
     void SetMaxSessionCount(Int32 maxSessionCount) override;
     void SetHandlerTimeout(Int64 handlerTimeoutMs) override;
@@ -99,7 +100,7 @@ private:
     void _FlushPendingContinues(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context);
     void _StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context);
     CoTask<void> _HandleRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request, HttpResponse *response);
-    LibString _MakeRouteKey(Int32 method, const LibString &path) const;
+    IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *_FindRoute(Int32 method, const LibString &path) const;
     void _FinishRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context);
     void _ReleaseRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Release> context, HttpRequest *request);
     CoTask<void> _DriveListen(SmartPtr<HttpPendingListen, AutoDelMethods::Release> pending);
@@ -117,7 +118,8 @@ private:
     UInt64 _maxBodyBytes = HttpDefaultLimit::MAX_BODY_BYTES;
     bool _jsonPreParse = true;
     UInt64 _jsonPreParseMaxBytes = 256 * 1024;
-    // 单个 Session 的总生命周期(毫秒), 0 表示不限
+    bool _requestGzipDecompress = true;
+    // 单个 Session 的总生命周期(毫秒), 0 表示不限; 默认 30 秒, 业务可按需显式调大
     Int64 _sessionLifetimeMs = HttpDefaultLimit::SESSION_LIFETIME_MS;
     // 会话数量上限, 0 表示不限
     Int32 _maxSessionCount = 0;
@@ -149,7 +151,8 @@ private:
         IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *_handler = NULL;
     };
 
-    std::unordered_map<LibString, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *> _routes;
+    // method -> path -> handler, 避免每请求拼接 "method path" 路由 key
+    std::unordered_map<Int32, std::unordered_map<LibString, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *>> _routes;
     // 以 '*' 结尾的路由(前缀匹配, 取最长命中)
     std::vector<HttpWildcardRoute> _wildcardRoutes;
     IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *_notFoundHandler = NULL;

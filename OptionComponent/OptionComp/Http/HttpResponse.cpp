@@ -196,10 +196,11 @@ void HttpResponse::ApplyAutoGzip()
     SetHeader("Content-Encoding", "gzip");
     RemoveHeader("content-length");
 
-    const auto values = GetHeaderAll("vary");
+    const LibString *primaryVary = GetHeader("vary");
+    const auto *additionalVary = GetAdditionalHeaderValues("vary");
     LibString combined;
     bool hasAcceptEncoding = false;
-    for(const auto &value : values)
+    const auto combineValue = [&combined, &hasAcceptEncoding](const LibString &value)
     {
         UInt64 pos = 0;
         while(pos <= value.size())
@@ -218,6 +219,13 @@ void HttpResponse::ApplyAutoGzip()
         if(!combined.empty())
             combined.AppendData(", ");
         combined.AppendData(value);
+    };
+    if(primaryVary)
+        combineValue(*primaryVary);
+    if(additionalVary)
+    {
+        for(const auto &value : *additionalVary)
+            combineValue(value);
     }
     if(hasAcceptEncoding)
         return;

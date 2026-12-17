@@ -33,7 +33,7 @@
 ### 0.2 高性能与实现质量（硬性约束）
 
 - 写代码时必须反复审查性能影响，尤其是 kernel、网络收发、解析/序列化、内存和协程调度等底层热路径；不能等出现明显性能事故后才考虑。提交前主动检查分配/释放、内存复制、容器扩容、算法复杂度、锁与原子竞争、系统调用、线程切换和缓存热点。
-- Lambda 必须按实际使用项显式捕获，禁止在性能敏感或生命周期敏感路径使用笼统的 `[&]` / `[=]`。逐项判断按值/引用/移动捕获的成本与生命周期，禁止因捕获便利而引入隐性复制、额外引用计数或悬垂引用。
+- **Lambda 捕获（硬性约束）**：禁止使用 `[&]`、`[=]` 以及任何隐式默认捕获形式（如 `[&, x]`、`[=, &x]`）；必须根据实际使用到的变量逐项显式列出捕获列表（如 `[this, &state, value]`）。逐项判断按值/引用/移动捕获的成本、生命周期与线程归属，禁止因捕获便利而引入隐性复制、额外引用计数或悬垂引用。写代码必须考虑高质量、高性能，禁止写出笼统捕获、垃圾代码。
 - 修改后先自行推演高频路径和极端输入，再通过编译、回归及必要的 profile/基准验证。性能优化必须有可读性和实证依据，禁止无意义分层、多余对象和无意识的重复工作。
 
 ---
@@ -251,6 +251,7 @@ throw std::runtime_error("not init");
 | 分支预测 | `LIKELY(x)` / `UNLIKELY(x)` | `__builtin_expect` 直写 |
 | 强制/禁用内联 | `ALWAYS_INLINE` / `FORBID_INLINE` | 平台相关 attribute 直写 |
 | 对象实例与内存分配 | 新增类型一律对象池（见第 3.1 节）；原始内存用 `KERNEL_ALLOC_MEMORY_TL/MT` | 直接 `new/delete`、`CRYSTAL_NEW/CRYSTAL_DELETE` 创建新增类型实例 |
+| 临时/收发/编解码缓冲区 | 优先用池化对象 `LibStream<_Build::TL/MT>`（`NewThreadLocal_LibStream()` + `Init()`，用完 `Release()` 回池）；或用 `KERNEL_ALLOC_MEMORY_TL/MT` 分配后由 `SmartPtr<..., AutoDelMethods::CustomDelete>` 自动回收 | 用 `LibString` / `std::string` / `std::vector` / `new[]` 承载固定大小或高频二进制缓冲区 |
 
 ---
 
@@ -271,6 +272,7 @@ throw std::runtime_error("not init");
 - **新增动态创建的 C++ 类型实例一律池化（硬性约束）**：组件、内部实现类、请求/Session 状态、辅助 `class/struct`、引用计数控制块、跨线程共享控制块均不例外。类声明必须挂 `POOL_CREATE_OBJ_DEFAULT*` / `POOL_CREATE_OBJ_P1~P4*`，创建与销毁必须使用对象池生成的配对方法（如 `NewThreadLocal_MyType()` / `DeleteThreadLocal_MyType(ptr)`）。
 - 禁止以“内部类型”“不导出”“低频分配”“只是控制块”“工厂内部使用”为理由直接 `new/delete`、`CRYSTAL_NEW/CRYSTAL_DELETE`、`malloc/free` 或改用 `std::shared_ptr/std::make_shared` 绕开对象池。确需例外必须先获得用户明确批准。
 - 带自定义引用计数的池化对象，最后一个引用释放时同样调用对应 `DeleteThreadLocal_类型` / `Delete_类型`，不得在 `Release()` 内退化为 `CRYSTAL_DELETE(this)`。
+- **缓冲区优先池化（硬性约束）**：固定大小或高频使用的收发、TLS、压缩、编解码等二进制缓冲区，**优先使用池化对象 `LibStream<_Build::TL/MT>`**（内部 buffer 由内存池分配，`Release()` 回池，下次复用从池中取，成本远低于堆分配）；确实无法使用 `LibStream` 时，使用 `KERNEL_ALLOC_MEMORY_TL/MT` 创建池化缓冲区，并配合 `SmartPtr<..., AutoDelMethods::CustomDelete>`（或 `AutoDel`）在闭包中调用配套 `KERNEL_FREE_MEMORY_TL/MT` 自动回收。禁止用 `LibString`（字符串语义，底层为堆分配的 `std::string`）、`std::string`、`std::vector` 或 `new[]` 充当这类缓冲区，即使作为成员缓存复用也不允许。`LibString` 仅用于字符串/文本/协议字段语义，不得拿来替代池化二进制缓冲。
 
 ```cpp
 // ✅ 类声明池化（参考 kernel/comp/Timer/LibTimer.h）
@@ -279,16 +281,25 @@ class KERNEL_EXPORT LibTimer
     POOL_CREATE_OBJ_DEFAULT(LibTimer);
 };
 
-// ✅ 线程本地内存，分配/释放宏必须配套
-auto *buf = reinterpret_cast<char *>(KERNEL_ALLOC_MEMORY_TL(1024));
-KERNEL_FREE_MEMORY_TL(buf);
+// ✅ 池化 Stream 缓冲区(内部 buffer 走内存池, 用完 Release 回池)
+KERNEL_NS::SmartPtr<KERNEL_NS::LibStream<KERNEL_NS::_Build::TL>, KERNEL_NS::AutoDelMethods::Release> buf =
+    KERNEL_NS::LibStream<KERNEL_NS::_Build::TL>::NewThreadLocal_LibStream();
+buf->Init(16 * 1024);
 
-// ✅ 池化组件工厂方法，创建/销毁配对同一线程语义版本
-KERNEL_NS::LibTimer *timer = KERNEL_NS::LibTimer::NewThreadLocal_LibTimer();
-KERNEL_NS::LibTimer::DeleteThreadLocal_LibTimer(timer);
+// ✅ 无法用 LibStream 时: TL 池化缓冲 + SmartPtr 自动回收
+KERNEL_NS::SmartPtr<Byte8, KERNEL_NS::AutoDelMethods::CustomDelete> raw(
+    reinterpret_cast<Byte8 *>(KERNEL_ALLOC_MEMORY_TL(1024)));
+raw.SetClosureDelegate([](void *p)
+{
+    KERNEL_FREE_MEMORY_TL(p);
+});
 
 // ❌ 高频路径裸分配
 char *buf = new char[1024];
+
+// ❌ 用 LibString/std::vector 充当固定大小二进制缓冲
+LibString tlsScratch;
+tlsScratch.resize(16 * 1024);
 ```
 
 ### 3.2 SmartPtr 使用限制（重要陷阱）
@@ -517,9 +528,10 @@ auto *log = GetComp<LibLog>();
 4. 日志只用 `CLOG_XXX`，无 printf/std::cout
 5. 错误返回 `Status::` 码，不抛异常
 6. include 用 `<kernel/...>` 尖括号全路径，大小写与磁盘一致
-7. 所有新增动态类型实例均挂对象池宏并使用配对 New/Delete（内部控制块也不例外），原始内存走内存池宏，SmartPtr 不跨线程
+7. 所有新增动态类型实例均挂对象池宏并使用配对 New/Delete（内部控制块也不例外），原始内存走内存池宏，SmartPtr 不跨线程；固定大小/高频二进制缓冲区优先 `LibStream` 或 `KERNEL_ALLOC_MEMORY_TL/MT` + `SmartPtr` 自动回收，禁止用 `LibString`/`std::vector` 充当
 8. 新组件实现 `Release()`，宿主重写 `OnRegisterComps()`/`_OnHostInit()`
 9. 功能实现前查第 5 节索引，优先复用既有组件
 10. 代码保持 Windows + Linux 双平台可编译
 11. Windows 测试构建先使用 `scripts/builds/winsolution_build.bat` 生成/更新工程，不直接沿用过期工程或临时构建脚本
 12. 公共接口、核心类型、关键算法具有充足注释；线程归属、所有权、生命周期、失败回滚与边界条件不得靠读者猜
+13. Lambda 一律逐项显式捕获，禁止 `[&]`、`[=]`、`[&, x]`、`[=, &x]` 等隐式默认捕获；逐项评估捕获方式、成本与生命周期，禁止垃圾代码

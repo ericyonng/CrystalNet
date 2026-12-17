@@ -111,6 +111,9 @@ private:
     UInt64 _messageWireBytes = 0;
     UInt64 _lastCompletedWireBytes = 0;
     UInt64 _nextRequestSequence = 0;
+    // 增量扫描位置, 避免分片慢速 header 每次从头重复 find 退化 O(n^2)
+    UInt64 _headerSearchPos = 0;
+    UInt64 _startLineSearchPos = 0;
     bool _headResponse;
     bool _expect100Continue;
 };

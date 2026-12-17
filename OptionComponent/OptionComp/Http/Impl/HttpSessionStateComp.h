@@ -58,7 +58,7 @@ public:
     void SetSession(LibSession *session);
     // 读超时需要把超时会话投递关闭到所属 I/O poller
     void SetTcpPollerMgr(TcpPollerMgr *tcpPollerMgr);
-    // Session 总生命周期(毫秒), 启动时只调度一次, 默认及最大 30 秒, 0=不限; 必须在 Start 之前设置
+    // Session 总生命周期(毫秒), 启动时只调度一次, 默认 30 秒, 0=不限; 必须在 Start 之前设置
     void SetSessionLifetime(Int64 lifetimeMs);
     
 private:

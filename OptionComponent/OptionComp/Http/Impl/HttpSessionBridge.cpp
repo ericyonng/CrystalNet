@@ -44,9 +44,8 @@
 #include <OptionComp/Http/HttpRawCoder.h>
 #include <OptionComp/Http/HttpResponse.h>
 #include <OptionComp/Http/Impl/SessionStateImpl.h>
+#include <kernel/comp/CommonEventParams.h>
 #include <algorithm>
-
-#include "service/common/EventParams.h"
 
 KERNEL_BEGIN
     namespace
@@ -111,13 +110,14 @@ Int32 HttpSessionBridge::_OnInit()
     if(err != Status::Success)
         return err;
 
-    _protocolStack = new HttpProtocolStack(_mode);
+    _protocolStack = HttpProtocolStack::NewThreadLocal_HttpProtocolStack(_mode);
     if(!_protocolStack)
         return Status::Error;
 
     _protocolStack->SetTlsContext(_tlsContext);
     _protocolStack->SetMaxBodyBytes(_maxBodyBytes);
     _protocolStack->SetJsonPreParse(_jsonPreParse, _jsonPreParseMaxBytes);
+    _protocolStack->SetRequestGzipDecompress(_requestGzipDecompress);
     _protocolStack->SetSessionLifetime(_sessionLifetimeMs);
     _protocolStack->SetPollerMgr(_pollerMgr);
 
@@ -220,6 +220,13 @@ void HttpSessionBridge::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
     _jsonPreParseMaxBytes = maxJsonBytes;
     if(_protocolStack)
         _protocolStack->SetJsonPreParse(enabled, maxJsonBytes);
+}
+
+void HttpSessionBridge::SetRequestGzipDecompress(bool enabled)
+{
+    _requestGzipDecompress = enabled;
+    if(_protocolStack)
+        _protocolStack->SetRequestGzipDecompress(enabled);
 }
 
 void HttpSessionBridge::SetSessionLifetime(Int64 lifetimeMs)

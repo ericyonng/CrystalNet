@@ -47,7 +47,9 @@ public:
     HttpTlsContext();
     ~HttpTlsContext();
 
-    Int32 InitClient(bool verifyPeer, const LibString &caFile);
+    // 客户端 TLS 上下文: 每个 context 独占一个 SSL_CTX, 创建/销毁/配置均由所属 owner 线程无锁执行
+    Int32 InitClient(bool verifyPeer, const LibString &caFile
+        , const LibString &clientCertFile = "", const LibString &clientKeyFile = "");
     Int32 InitServer(const LibString &certFile, const LibString &keyFile);
     SSL *CreateSsl() const;
     Int32 ConfigureClient(SSL *ssl, const LibString &host) const;

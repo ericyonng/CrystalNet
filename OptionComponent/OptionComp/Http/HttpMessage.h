@@ -36,6 +36,7 @@
 #include <kernel/comp/LibString.h>
 #include <map>
 #include <vector>
+#include <string_view>
 
 KERNEL_BEGIN
 
@@ -63,8 +64,17 @@ public:
     void SetHeader(const LibString &name, const LibString &value);
     // 追加同名 header(如 Set-Cookie); SetHeader 则替换同名 header 的全部值
     void AddHeader(const LibString &name, const LibString &value);
+    // 解析器热路径: 直接接收 string_view, 仅构造一次规范化名字与值
+    void AddHeaderView(std::string_view name, std::string_view value);
     const LibString *GetHeader(const LibString &name) const;
+    // 常用字面量/const char* 查询, 已规范化的短名走无额外拷贝路径
+    const LibString *GetHeader(const char *name) const;
     std::vector<LibString> GetHeaderAll(const LibString &name) const;
+    // 主值之后追加的同名 header 值(如多条 Set-Cookie), 无附加值返回 NULL, 避免 GetHeaderAll 拷贝
+    const std::vector<LibString> *GetAdditionalHeaderValues(const LibString &name) const;
+    const std::vector<LibString> *GetAdditionalHeaderValues(const char *name) const;
+    // 按“主值, 附加值...”顺序拷出全部 header 键值对, 供请求重定向快照一次性遍历
+    void GetAllHeaderPairs(std::vector<std::pair<LibString, LibString>> &out) const;
     bool RemoveHeader(const LibString &name);
     // 仅返回每个 header 名的主值 map, 不含 AddHeader 附加值; 完整多值场景用 GetHeaderAll
     const std::map<LibString, LibString> &GetHeaders() const;
@@ -72,6 +82,8 @@ public:
     void SetBody(LibString &&body);
     void SetBody(const Byte8 *data, UInt64 len);
     void AppendBody(const Byte8 *data, UInt64 len);
+    // 已知 Content-Length 时预留 body 容量, 避免大 body 多次扩容拷贝
+    void ReserveBody(UInt64 bytes) { if(bytes > _body.capacity()) _body.reserve(static_cast<size_t>(bytes)); }
     const LibString &GetBody() const;
     void SetChunked(bool chunked);
     bool IsChunked() const;
@@ -93,6 +105,7 @@ protected:
     LibString _BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength = true, bool includeBody = true
         , const LibString *bodyOverride = NULL, const LibString *contentTypeOverride = NULL) const;
     static LibString _NormalizeHeaderName(const LibString &name);
+    static LibString _NormalizeHeaderNameView(std::string_view name);
     // 剥离 CR/LF, 防止 header 名/值/状态短语造成报文拆分注入
     static LibString _StripCrlf(const LibString &value);
     // header/body 被修改时清理派生缓存(如参数解析缓存)

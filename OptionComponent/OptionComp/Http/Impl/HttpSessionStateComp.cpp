@@ -69,8 +69,7 @@ void HttpSessionStateComp::SetSessionLifetime(Int64 lifetimeMs)
     if(UNLIKELY(!_impl))
         return;
 
-    const Int64 maxLifetimeMs = static_cast<Int64>(HttpDefaultLimit::SESSION_LIFETIME_MS);
-    _impl->_sessionLifetimeMs = lifetimeMs <= 0 ? 0 : std::min(lifetimeMs, maxLifetimeMs);
+    _impl->_sessionLifetimeMs = lifetimeMs <= 0 ? 0 : lifetimeMs;
 }
 
 Int32 HttpSessionStateComp::_OnInit()

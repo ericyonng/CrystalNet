@@ -32,26 +32,24 @@
 #include <kernel/comp/LibTime.h>
 #include <kernel/comp/Coroutines/CoDelay.h>
 #include <kernel/comp/KernelFinally.h>
+#include <kernel/comp/CommonEventParams.h>
 #include <cstdlib>
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 
 #include "HttpPendingRequest.h"
 #include "OptionComp/Http/Impl/HttpSessionBridge.h"
-#include "service/common/EventParams.h"
 
 KERNEL_BEGIN
 
 namespace
 {
+    using HttpHeaderSnapshot = std::vector<std::pair<LibString, LibString>>;
+
     // 定义在下方匿名命名空间, 这里前置声明供 Request 使用
     HttpRequest *BuildFollowRequest(Int32 method, const HttpUrl &url
-        , const LibString &body, const std::map<LibString, std::vector<LibString>> &headers, bool keepBody, bool sameOrigin);
+        , const LibString &body, const HttpHeaderSnapshot &headers, bool keepBody, bool sameOrigin);
     Int32 ResolveRedirectUrl(const HttpUrl &current, const LibString &location, HttpUrl &out);
     bool IsRetryableMethod(Int32 method);
-}
-
-namespace
-{
 }
 
 HttpClient::HttpClient(IPollerMgr *pollerMgr, const LibString &url)
@@ -67,7 +65,7 @@ HttpClient::~HttpClient()
         CLOG_ERROR("http client destructor must run on owner poller, skip unsafe release");
         return;
     }
-    if(!_shutdownComplete)
+    if(!_shutdownComplete && (_isInited || _sessionBridge || _tlsContext))
     {
         // 支持路径由 Release 拦截; 直接 Delete 属于违反生命周期约定, 不能再启动隐藏清理协程
         CLOG_ERROR("http client must co_await Shutdown before destruction");
@@ -102,7 +100,7 @@ void HttpClient::Release()
         CLOG_ERROR("http client release must run on owner poller, skip unsafe release");
         return;
     }
-    if(!_shutdownComplete)
+    if(!_shutdownComplete && (_isInited || _sessionBridge || _tlsContext))
     {
         CLOG_ERROR("http client Release requires co_await Shutdown first");
         return;
@@ -135,7 +133,16 @@ void HttpClient::SetMaxInFlightRequests(Int32 maxInFlightRequests)
 
 void HttpClient::SetMaxActiveConnectionsPerOrigin(Int32 maxActiveConnections)
 {
-    if(!_originStates.empty() || !_active.empty())
+    bool hasOriginTraffic = false;
+    for(const auto &iter : _originStates)
+    {
+        if((iter.second._activeConnections != 0) || !iter.second._waiters.empty())
+        {
+            hasOriginTraffic = true;
+            break;
+        }
+    }
+    if(hasOriginTraffic || !_active.empty())
     {
         CLOG_WARN("active origin connection limit only changes before requests start");
         return;
@@ -178,18 +185,40 @@ void HttpClient::SetIpv4Only(bool enable)
 
 Int32 HttpClient::SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile)
 {
+    return _RebuildTlsContext(verifyPeer, caFile, _clientCertFile, _clientKeyFile);
+}
+
+Int32 HttpClient::SetTlsClientCert(const LibString &certFile, const LibString &keyFile)
+{
+    return _RebuildTlsContext(_verifyPeer, _caFile, certFile, keyFile);
+}
+
+void HttpClient::SetFollowRedirects(bool enable)
+{
+    _followRedirects = enable;
+}
+
+Int32 HttpClient::_RebuildTlsContext(bool verifyPeer, const LibString &caFile
+    , const LibString &clientCertFile, const LibString &clientKeyFile)
+{
     if(!IsOwnerThread())
     {
-        CLOG_ERROR("SetTlsVerifyPeer must run on owner poller");
+        CLOG_ERROR("SetTls config must run on owner poller");
         return Status::PollerFail;
     }
-    if((_verifyPeer == verifyPeer) && (_caFile == caFile))
+    if(clientCertFile.empty() != clientKeyFile.empty())
+    {
+        CLOG_ERROR("tls client cert/key must be configured together");
+        return Status::ParamError;
+    }
+    if((_verifyPeer == verifyPeer) && (_caFile == caFile)
+        && (_clientCertFile == clientCertFile) && (_clientKeyFile == clientKeyFile))
         return Status::Success;
 
     if(_tlsContext && (!_active.empty() || (_sessionBridge && ((_sessionBridge->GetLiveSessionCount() != 0)
         || (_sessionBridge->GetInFlightDriverCount() != 0) || (_sessionBridge->GetPendingIoTaskCount() != 0)))))
     {
-        CLOG_ERROR("cannot update tls verify config with active requests or sessions");
+        CLOG_ERROR("cannot update tls config with active requests or sessions");
         return Status::Error;
     }
 
@@ -198,7 +227,7 @@ Int32 HttpClient::SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile)
         auto *newContext = HttpTlsContext::NewThreadLocal_HttpTlsContext();
         if(!newContext)
             return Status::Error;
-        const Int32 err = newContext->InitClient(verifyPeer, caFile);
+        const Int32 err = newContext->InitClient(verifyPeer, caFile, clientCertFile, clientKeyFile);
         if(err != Status::Success)
         {
             HttpTlsContext::DeleteThreadLocal_HttpTlsContext(newContext);
@@ -212,6 +241,8 @@ Int32 HttpClient::SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile)
 
     _verifyPeer = verifyPeer;
     _caFile = caFile;
+    _clientCertFile = clientCertFile;
+    _clientKeyFile = clientKeyFile;
     return Status::Success;
 }
 
@@ -298,7 +329,8 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
     // 未决请求: 最多跟随 5 次重定向; 池会话失效时换新连接重试一次
     Int32 redirectCount = 0;
     bool retriedAfterPoolFailure = false;
-    const Int64 requestDeadlineMs = LibTime::NowMilliTimestamp() + _timeout.GetTotalMilliSeconds();
+    const Int64 requestTimeoutMs = (req->GetTimeoutMs() > 0) ? req->GetTimeoutMs() : _timeout.GetTotalMilliSeconds();
+    const Int64 requestDeadlineMs = LibTime::NowMilliTimestamp() + requestTimeoutMs;
     for(;;)
     {
         if(LibTime::NowMilliTimestamp() >= requestDeadlineMs)
@@ -308,21 +340,24 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         }
 
         const Int32 curMethod = req->GetMethod();
-        // 网络包独占原请求, 重定向/重试使用本 hop 独立快照, 避免跨线程共享 SmartPtr
-        LibString formBody;
+        // 网络包独占原请求, 仅在需要重定向/池失效重试时才保留快照
+        const bool needFollowSnapshot = _followRedirects || _keepAlivePool;
+        LibString curBody;
         const bool buildFormBody = req->GetBody().empty()
             && ((curMethod == HttpMethodType::Post) || (curMethod == HttpMethodType::Put) || (curMethod == HttpMethodType::Patch));
         if(buildFormBody)
-            formBody = req->BuildFormBody();
-        LibString curBody;
-        if(buildFormBody)
-            curBody = std::move(formBody);
-        else
+        {
+            LibString generatedBody = req->BuildFormBody();
+            if(needFollowSnapshot && !generatedBody.empty())
+                curBody = generatedBody;
+            if(!generatedBody.empty() && (req->GetHeader("content-type") == NULL))
+                req->SetHeader("Content-Type", "application/x-www-form-urlencoded");
+            req->SetBody(std::move(generatedBody));
+        }
+        else if(needFollowSnapshot && !req->GetBody().empty())
+        {
             curBody = req->GetBody();
-
-        // 只为组件生成的表单补 Content-Type, 不篡改调用方提供的 JSON/二进制 raw body
-        if(buildFormBody && !curBody.empty() && (req->GetHeader("content-type") == NULL))
-            req->SetHeader("Content-Type", "application/x-www-form-urlencoded");
+        }
 
         HttpUrl url;
         const Int32 resolveErr = _ResolveRequestUrl(req.AsSelf(), url);
@@ -333,9 +368,9 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
             co_return res;
         }
 
-        std::map<LibString, std::vector<LibString>> curHeaders;
-        for(const auto &header : req->GetHeaders())
-            curHeaders[header.first] = req->GetHeaderAll(header.first);
+        HttpHeaderSnapshot curHeaders;
+        if(needFollowSnapshot)
+            req->GetAllHeaderPairs(curHeaders);
 
         SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending = HttpPendingRequest::NewThreadLocal_HttpPendingRequest();
         pending->_request = req.pop();
@@ -380,18 +415,20 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         if(_closing || !pending->_allowFollow)
             co_return result; // Shutdown 会等待本协程退出; 关闭后不得再重试、重定向或创建新 pending
 
-        // 池会话失效仅自动重试标准幂等方法; POST/PATCH 即使尚未观察到发送也绝不自动重发
+        // 池会话失效仅自动重试可安全重放的方法; 尚未发送的请求(SendHttpMsg 失败)可重试任意方法,
+        // 已发送的 POST/PATCH 绝不自动重发
         if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_SessionClosed)
-            && IsRetryableMethod(curMethod))
+            && (!pending->_requestSent || IsRetryableMethod(curMethod)))
         {
             retriedAfterPoolFailure = true;
-            CLOG_DEBUG("retry request after pooled session closed path:%s", url._path.c_str());
+            CLOG_DEBUG("retry request after pooled session closed path:%s, sent:%d"
+                , url._path.c_str(), pending->_requestSent ? 1 : 0);
             req = BuildFollowRequest(curMethod, url, curBody, curHeaders, true, true);
             continue;
         }
 
         // 重定向: 303 改 GET(HEAD 保持), 301/302 非 GET/HEAD 改 GET, 307/308 保留方法与 body
-        if((redirectCount < 5) && result._hasResponse)
+        if(_followRedirects && (redirectCount < 5) && result._hasResponse)
         {
             const Int32 status = result.GetStatusCode();
             const bool isRedirect = (status == 301) || (status == 302) || (status == 303) || (status == 307) || (status == 308);
@@ -446,8 +483,9 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
                 }
 
                     req = BuildFollowRequest(nextMethod, nextUrl, curBody, curHeaders, keepBody, sameOrigin);
-                CLOG_DEBUG("http redirect %d -> path:%s", status, nextUrl._path.c_str());
-                continue;
+                    req->SetTimeoutMs(requestTimeoutMs);
+                    CLOG_DEBUG("http redirect %d -> path:%s", status, nextUrl._path.c_str());
+                    continue;
             }
         }
 
@@ -543,7 +581,7 @@ namespace
 
     // 跟随重定向/池失效重试时重建请求
     HttpRequest *BuildFollowRequest(Int32 method, const HttpUrl &url
-        , const LibString &body, const std::map<LibString, std::vector<LibString>> &headers, bool keepBody, bool sameOrigin)
+        , const LibString &body, const HttpHeaderSnapshot &headers, bool keepBody, bool sameOrigin)
     {
         auto *nextReq = HttpRequest::NewThreadLocal_HttpRequest(method, MakeAbsoluteUrl(url));
 
@@ -570,8 +608,7 @@ namespace
             if(skip || (!hasBody && (name == "content-type")) || (!sameOrigin && !IsCrossOriginHeaderAllowed(name)))
                 continue;
 
-            for(const auto &value : header.second)
-                nextReq->AddHeader(name, value);
+            nextReq->AddHeader(name, header.second);
         }
 
         if(hasBody)
@@ -659,8 +696,18 @@ Int32 HttpClient::GetReusedSessionCountForTest() const
 
 LibString HttpClient::_MakePoolKey(const HttpUrl &url) const
 {
-    return LibString().AppendFormat("%s://%s:%hu", url._isTls ? "https" : "http"
-        , url._host.tolower().c_str(), url._port);
+    LibString key;
+    key.reserve(8 + url._host.size() + 8);
+    key.AppendData(url._isTls ? "https://" : "http://");
+    const UInt64 hostBegin = key.size();
+    key.AppendData(url._host);
+    for(UInt64 idx = hostBegin; idx < key.size(); ++idx)
+    {
+        if((key[idx] >= 'A') && (key[idx] <= 'Z'))
+            key[idx] = static_cast<Byte8>(key[idx] + 0x20);
+    }
+    key.AppendFormat(":%hu", url._port);
+    return key;
 }
 
 bool HttpClient::_TakeIdleSession(const LibString &key, UInt64 &sessionId, UInt64 &pollerId)
@@ -845,8 +892,7 @@ void HttpClient::_RemoveOriginWaiter(HttpPendingRequest *pending)
             break;
         }
     }
-    if((iter->second._activeConnections == 0) && waiters.empty())
-        _originStates.erase(iter);
+    // 保留空的 origin 条目, 避免每请求重建 map 节点; 容量受 origin 数量约束
 }
 
 void HttpClient::_ReleaseOriginSlot(const LibString &originKey)
@@ -877,8 +923,7 @@ void HttpClient::_ReleaseOriginSlot(const LibString &originKey)
         }
     }
 
-    if((state._activeConnections == 0) && state._waiters.empty())
-        _originStates.erase(iter);
+    // 保留空 origin 条目供后续请求复用, 是否可退出由 active/waiters 判断
 }
 
 void HttpClient::_CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, HttpResponse *response)
@@ -930,8 +975,13 @@ void HttpClient::_TryReleaseOriginSlot(SmartPtr<HttpPendingRequest, AutoDelMetho
 
 bool HttpClient::_IsReadyToRelease() const
 {
-    if((_inFlightRequests != 0) || !_active.empty() || !_originStates.empty() || !_sessionRefPending.empty())
+    if((_inFlightRequests != 0) || !_active.empty() || !_sessionRefPending.empty())
         return false;
+    for(const auto &iter : _originStates)
+    {
+        if((iter.second._activeConnections != 0) || !iter.second._waiters.empty())
+            return false;
+    }
     if(!_sessionBridge)
         return true;
 
@@ -1002,6 +1052,39 @@ CoTask<void> HttpClient::Shutdown()
     co_return;
 }
 
+void HttpClient::_CleanupFailedInit(bool bridgeInited)
+{
+    if(_ownerPoller && _sessionDestroyListenerStub)
+    {
+        _ownerPoller->GetEventManager()->RemoveListener(_sessionDestroyListenerStub);
+        _sessionDestroyListenerStub = 0;
+    }
+    if(_poolSweepTimer)
+    {
+        _poolSweepTimer->Cancel();
+        LibTimer::DeleteThreadLocal_LibTimer(_poolSweepTimer);
+        _poolSweepTimer = NULL;
+    }
+    if(_sessionBridge)
+    {
+        auto *bridge = _sessionBridge;
+        _sessionBridge = NULL;
+        if(bridgeInited)
+        {
+            bridge->WillClose();
+            bridge->Close();
+        }
+        bridge->Release();
+    }
+    if(_tlsContext)
+    {
+        HttpTlsContext::DeleteThreadLocal_HttpTlsContext(_tlsContext);
+        _tlsContext = NULL;
+    }
+    _ownerPoller = NULL;
+    _isInited = false;
+}
+
 Int32 HttpClient::Init()
 {
     if(_closing)
@@ -1043,7 +1126,12 @@ Int32 HttpClient::Init()
     _ownerPoller = TlsUtil::GetPoller();
 
     // 初始化session bridge
+    _sessionRefPending.reserve(64);
+    _originStates.reserve(16);
+    _idleSessionKeys.reserve(64);
     _sessionBridge = HttpSessionBridge::NewThreadLocal_HttpSessionBridge(HttpStackMode::Client);
+    if(!_sessionBridge)
+        return Status::Error;
     _sessionBridge->SetInterfaceTypeId(KERNEL_NS::RttiUtil::GetTypeId<KERNEL_NS::ISessionBridge>());
     auto *config = _pollerMgr->GetConfig();
     auto tcpPollerMgr = _pollerMgr->GetComp<TcpPollerMgr>();
@@ -1082,12 +1170,14 @@ Int32 HttpClient::Init()
     if(err != Status::Success)
     {
         CLOG_ERROR("init session bridge fail err:%d, url:%s", err, _baseUrl.ToString().c_str());
+        _CleanupFailedInit(false);
         return err;
     }
     err = _sessionBridge->Start();
     if(err != Status::Success)
     {
         CLOG_ERROR("start session bridge fail err:%d, url:%s", err, _baseUrl.ToString().c_str());
+        _CleanupFailedInit(true);
         return err;
     }
     
@@ -1183,7 +1273,9 @@ Int32 HttpClient::_EnsureTlsContext()
         return Status::Success;
 
     _tlsContext = HttpTlsContext::NewThreadLocal_HttpTlsContext();
-    const Int32 err = _tlsContext->InitClient(_verifyPeer, _caFile);
+    if(!_tlsContext)
+        return Status::Error;
+    const Int32 err = _tlsContext->InitClient(_verifyPeer, _caFile, _clientCertFile, _clientKeyFile);
     if(err != Status::Success)
     {
         HttpTlsContext::DeleteThreadLocal_HttpTlsContext(_tlsContext);
@@ -1257,7 +1349,7 @@ Int32 HttpClient::_ResolveRequestUrl(HttpRequest *request, HttpUrl &out)
         }
     }
     // out 必须表示实际 request-target(含 GET AddParam 编码), 后续重定向/重试都以此为当前 hop
-    const LibString actualTarget = request->BuildRequestTarget();
+    const LibString &actualTarget = request->GetRequestTarget();
     const auto actualQueryPos = actualTarget.find('?');
     out._path = actualTarget;
     out._query.clear();

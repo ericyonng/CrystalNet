@@ -30,6 +30,7 @@
 #include <OptionComp/Http/HttpRequest.h>
 #include <OptionComp/Http/Impl/HttpInboundBudget.h>
 #include <cctype>
+#include <cstring>
 
 KERNEL_BEGIN
 
@@ -157,18 +158,19 @@ void HttpRequest::Release()
     HttpRequest::DeleteThreadLocal_HttpRequest(this);
 }
 
-void HttpRequest::SetMethod(Int32 method) { _method = method; }
+void HttpRequest::SetMethod(Int32 method) { _method = method; _InvalidateTarget(); }
 Int32 HttpRequest::GetMethod() const { return _method; }
 const Byte8 *HttpRequest::GetRawMethod() const { return HttpMethodType::ToString(_method); }
-void HttpRequest::SetPath(const LibString &path) { _path = path; _InvalidateParams(); }
+void HttpRequest::SetPath(const LibString &path) { _path = path; _InvalidateParams(); _InvalidateTarget(); }
 const LibString &HttpRequest::GetPath() const { return _path; }
-void HttpRequest::SetQuery(const LibString &query) { _query = query; _InvalidateParams(); }
+void HttpRequest::SetQuery(const LibString &query) { _query = query; _InvalidateParams(); _InvalidateTarget(); }
 const LibString &HttpRequest::GetQuery() const { return _query; }
 
 void HttpRequest::AddParam(const LibString &name, const LibString &value)
 {
     _params.push_back(std::make_pair(name, value));
     _InvalidateParams();
+    _InvalidateTarget();
 }
 
 namespace
@@ -295,6 +297,7 @@ bool HttpRequest::ParseMultipart(std::vector<FormPart> &parts) const
         return false;
 
     const LibString delimiter = LibString("--") + boundary;
+    const LibString nextDelimiter = LibString("\r\n") + delimiter;
     const LibString &body = _body;
     UInt64 pos = body.find(delimiter);
     if(pos == LibString::npos)
@@ -314,20 +317,20 @@ bool HttpRequest::ParseMultipart(std::vector<FormPart> &parts) const
         if(((pos + 1) < body.size()) && (body[pos] == '\r') && (body[pos + 1] == '\n'))
             pos += 2;
 
-        const LibString nextDelimiter = LibString("\r\n") + delimiter;
         const auto nextPos = body.find(nextDelimiter, pos);
         if(nextPos == LibString::npos)
             return false;
 
-        const LibString block = body.substr(pos, nextPos - pos);
-        const auto headEnd = block.find("\r\n\r\n");
-        if(headEnd == LibString::npos)
+        const auto headEnd = body.find("\r\n\r\n", pos);
+        if((headEnd == LibString::npos) || (headEnd > nextPos))
             return false;
 
         FormPart part;
-        part._data = block.substr(headEnd + 4);
+        const UInt64 dataStart = headEnd + 4;
+        if(dataStart <= nextPos)
+            part._data = body.substr(dataStart, nextPos - dataStart);
 
-        const LibString headBlock = block.substr(0, headEnd);
+        const LibString headBlock = body.substr(pos, headEnd - pos);
         UInt64 linePos = 0;
         while(linePos < headBlock.size())
         {
@@ -367,7 +370,7 @@ bool HttpRequest::ParseMultipart(std::vector<FormPart> &parts) const
             }
         }
 
-        parsedParts.push_back(part);
+        parsedParts.push_back(std::move(part));
         pos = nextPos + 2;
     }
 
@@ -386,12 +389,14 @@ void HttpRequest::AddQueryParamRfc3986(const LibString &name, const LibString &v
 
     _query.AppendData(HttpUriEncode::Encode(name)).AppendData("=").AppendData(HttpUriEncode::Encode(value));
     _InvalidateParams();
+    _InvalidateTarget();
 }
 
 void HttpRequest::ClearParams()
 {
     _params.clear();
     _InvalidateParams();
+    _InvalidateTarget();
 }
 
 bool HttpRequest::ExtractMultipartFields(std::map<LibString, LibString> &out) const
@@ -419,6 +424,7 @@ bool HttpRequest::ExtractMultipartFields(std::map<LibString, LibString> &out) co
         return false;
 
     const LibString delimiter = LibString("--") + boundary;
+    const LibString nextDelimiter = LibString("\r\n") + delimiter;
     const LibString &body = _body;
     UInt64 pos = body.find(delimiter);
     if(pos == LibString::npos)
@@ -439,7 +445,6 @@ bool HttpRequest::ExtractMultipartFields(std::map<LibString, LibString> &out) co
         if(((pos + 1) < body.size()) && (body[pos] == '\r') && (body[pos + 1] == '\n'))
             pos += 2;
 
-        const LibString nextDelimiter = LibString("\r\n") + delimiter;
         const auto nextPos = body.find(nextDelimiter, pos);
         if(nextPos == LibString::npos)
             return false;
@@ -542,6 +547,15 @@ void HttpRequest::_CollectParams(std::map<LibString, LibString> &out) const
 
 LibString HttpRequest::BuildRequestTarget() const
 {
+    return GetRequestTarget();
+}
+
+const LibString &HttpRequest::GetRequestTarget() const
+{
+    if(_targetCached)
+        return _cachedTarget;
+
+    _cachedTarget.clear();
     LibString target = _path.empty() ? LibString("/") : _path;
     LibString query = _query;
     const auto pathQueryPos = target.find('?');
@@ -576,7 +590,9 @@ LibString HttpRequest::BuildRequestTarget() const
 
     if(!query.empty())
         target.AppendData("?").AppendData(query);
-    return target;
+    _cachedTarget = std::move(target);
+    _targetCached = true;
+    return _cachedTarget;
 }
 
 void HttpRequest::AddFormFile(const LibString &field, const LibString &fileName, const LibString &contentType, const LibString &data)
@@ -594,6 +610,7 @@ void HttpRequest::AddFormFile(const LibString &field, const LibString &fileName,
     file._data = data;
     _files.push_back(file);
     _InvalidateParams();
+    _InvalidateTarget();
 }
 
 LibString HttpRequest::BuildMultipartBody() const
@@ -657,8 +674,34 @@ LibString HttpRequest::Serialize() const
     }
 
     LibString startLine;
-    startLine.AppendFormat("%s %s %s", GetRawMethod(), BuildRequestTarget().c_str(), _version.c_str());
+    startLine.reserve(GetRawMethod() ? ::strlen(GetRawMethod()) + 16 + GetRequestTarget().size() + _version.size() : 64);
+    startLine.AppendFormat("%s %s %s", GetRawMethod(), GetRequestTarget().c_str(), _version.c_str());
     return _BuildHead(startLine, true, true, true, bodyOverride, contentTypeOverride);
+}
+
+LibString HttpRequest::SerializeHead() const
+{
+    if(ContainsRequestControl(_path) || ContainsRequestControl(_query) || ContainsRequestControl(_version))
+        return LibString();
+
+    const bool formMethod = (_method == HttpMethodType::Post) || (_method == HttpMethodType::Put) || (_method == HttpMethodType::Patch);
+    const bool generateFormBody = formMethod && _body.empty() && (!_params.empty() || !_files.empty());
+    LibString generatedBody;
+    const LibString *bodyOverride = NULL;
+    const LibString *contentTypeOverride = NULL;
+    static const LibString formContentType("application/x-www-form-urlencoded");
+    if(generateFormBody)
+    {
+        generatedBody = BuildFormBody();
+        bodyOverride = &generatedBody;
+        if(!GetHeader("content-type"))
+            contentTypeOverride = &formContentType;
+    }
+
+    LibString startLine;
+    startLine.reserve(GetRawMethod() ? ::strlen(GetRawMethod()) + 16 + GetRequestTarget().size() + _version.size() : 64);
+    startLine.AppendFormat("%s %s %s", GetRawMethod(), GetRequestTarget().c_str(), _version.c_str());
+    return _BuildHead(startLine, true, true, false, bodyOverride, contentTypeOverride);
 }
 
 HttpGet::HttpGet(const LibString &path)

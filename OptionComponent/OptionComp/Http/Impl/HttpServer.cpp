@@ -33,12 +33,11 @@
 #include "OptionComp/Http/Impl/HttpUrl.h"
 #include <OptionComp/Http/Impl/HttpSessionContext.h>
 #include <OptionComp/Http/HttpDefs.h>
+#include <kernel/comp/CommonEventParams.h>
 #include <kernel/comp/Timer/LibTimer.h>
 #include <kernel/comp/Coroutines/CoDelay.h>
 #include <kernel/comp/KernelFinally.h>
 #include <OptionComp/Http/Impl/HttpGzip.h>
-
-#include "service/common/EventParams.h"
 
 KERNEL_BEGIN
     HttpServer::HttpServer()
@@ -73,7 +72,13 @@ HttpServer::~HttpServer()
         _tlsContext = NULL;
     }
     
-    ContainerUtil::DelContainer2(_routes);
+    for(auto &methodRoutes : _routes)
+    {
+        for(auto &route : methodRoutes.second)
+            CRYSTAL_RELEASE_SAFE(route.second);
+        methodRoutes.second.clear();
+    }
+    _routes.clear();
     for(auto &route : _wildcardRoutes)
         CRYSTAL_RELEASE_SAFE(route._handler);
     _wildcardRoutes.clear();
@@ -298,16 +303,17 @@ void HttpServer::Route(Int32 method, const LibString& path,
         return;
     }
 
-    const LibString key = _MakeRouteKey(method, path);
-    auto iter = _routes.find(key);
-    if(iter != _routes.end())
+    auto &methodRoutes = _routes[method];
+    auto iter = methodRoutes.find(path);
+    if(iter != methodRoutes.end())
     {
-        CLOG_WARN("route key:%s remove old handler:%s to new handler:%s", key.c_str(), iter->second->GetCallbackRtti().c_str(), handler->GetCallbackRtti().c_str());
+        CLOG_WARN("route method:%d path:%s remove old handler:%s to new handler:%s", method, path.c_str()
+            , iter->second->GetCallbackRtti().c_str(), handler->GetCallbackRtti().c_str());
         iter->second->Release();
         iter->second = handler;
     }
     else
-        _routes[key] = handler;
+        methodRoutes[path] = handler;
 }
 
 void HttpServer::SetNotFoundHandler(IDelegate<CoTask<void>, HttpRequest*, HttpResponse*>* handler)
@@ -344,10 +350,17 @@ void HttpServer::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
         bridge->SetJsonPreParse(enabled, maxJsonBytes);
 }
 
+void HttpServer::SetRequestGzipDecompress(bool enabled)
+{
+    _requestGzipDecompress = enabled;
+    auto bridge = GetComp<HttpSessionBridge>();
+    if(LIKELY(bridge))
+        bridge->SetRequestGzipDecompress(enabled);
+}
+
 void HttpServer::SetSessionLifetime(Int64 lifetimeMs)
 {
-    const Int64 maxLifetimeMs = static_cast<Int64>(HttpDefaultLimit::SESSION_LIFETIME_MS);
-    _sessionLifetimeMs = lifetimeMs <= 0 ? 0 : std::min(lifetimeMs, maxLifetimeMs);
+    _sessionLifetimeMs = lifetimeMs <= 0 ? 0 : lifetimeMs;
     auto bridge = GetComp<HttpSessionBridge>();
     if(LIKELY(bridge))
         bridge->SetSessionLifetime(_sessionLifetimeMs);
@@ -465,6 +478,7 @@ Int32 HttpServer::_OnCompsCreated()
     bridge->SetPoller(_ownerPoller);
     bridge->SetMaxBodyBytes(_maxBodyBytes);
     bridge->SetJsonPreParse(_jsonPreParse, _jsonPreParseMaxBytes);
+    bridge->SetRequestGzipDecompress(_requestGzipDecompress);
     bridge->SetSessionLifetime(_sessionLifetimeMs);
     bridge->SetMode(HttpStackMode::Server);
     
@@ -755,25 +769,34 @@ namespace
 
     bool AcceptsGzip(const HttpRequest *request)
     {
-        const auto values = request->GetHeaderAll("accept-encoding");
-        if(values.empty())
+        const LibString *primary = request->GetHeader("accept-encoding");
+        const auto *additional = request->GetAdditionalHeaderValues("accept-encoding");
+        if(!primary && !additional)
             return false;
 
         // 多个同名头与逗号合并语义相同, 显式 gzip;q=0 必须覆盖其它头里的通配符
         LibString combined;
-        for(const auto &value : values)
+        const auto appendValue = [&combined](const LibString &value)
         {
             if(!combined.empty())
                 combined.AppendData(",");
             combined.AppendData(value);
+        };
+        if(primary)
+            appendValue(*primary);
+        if(additional)
+        {
+            for(const auto &value : *additional)
+                appendValue(value);
         }
         return AcceptsGzip(&combined);
     }
 
     void AddVaryAcceptEncoding(HttpResponse *response)
     {
-        const auto values = response->GetHeaderAll("vary");
-        if(values.empty())
+        const LibString *primaryVary = response->GetHeader("vary");
+        const auto *additionalVary = response->GetAdditionalHeaderValues("vary");
+        if(!primaryVary && !additionalVary)
         {
             response->SetHeader("Vary", "Accept-Encoding");
             return;
@@ -781,7 +804,7 @@ namespace
 
         LibString combined;
         bool hasAcceptEncoding = false;
-        for(const auto &value : values)
+        const auto appendVaryValue = [&combined, &hasAcceptEncoding](const LibString &value)
         {
             UInt64 pos = 0;
             while(pos <= value.size())
@@ -798,6 +821,13 @@ namespace
             if(!combined.empty())
                 combined.AppendData(", ");
             combined.AppendData(value);
+        };
+        if(primaryVary)
+            appendVaryValue(*primaryVary);
+        if(additionalVary)
+        {
+            for(const auto &value : *additionalVary)
+                appendVaryValue(value);
         }
         if(hasAcceptEncoding)
             return;
@@ -811,28 +841,7 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
 {
     const Int32 method = request->GetMethod();
     const LibString &path = request->GetPath();
-    IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler = NULL;
-
-    auto iter = _routes.find(_MakeRouteKey(method, path));
-    if(iter != _routes.end())
-    {
-        handler = iter->second;
-    }
-    else
-    {
-        // 前缀路由: 取最长命中
-        UInt64 bestPrefixLen = 0;
-        for(const auto &route : _wildcardRoutes)
-        {
-            if((route._method != method) || (route._prefix.size() < bestPrefixLen))
-                continue;
-            if(path.compare(0, route._prefix.size(), route._prefix) != 0)
-                continue;
-
-            handler = route._handler;
-            bestPrefixLen = route._prefix.size();
-        }
-    }
+    IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler = _FindRoute(method, path);
 
     if(!handler)
     {
@@ -846,19 +855,7 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
         LibString allow;
         for(Int32 knownMethod : knownMethods)
         {
-            bool exists = _routes.find(_MakeRouteKey(knownMethod, path)) != _routes.end();
-            if(!exists)
-            {
-                for(const auto &route : _wildcardRoutes)
-                {
-                    if((route._method == knownMethod) && (path.compare(0, route._prefix.size(), route._prefix) == 0))
-                    {
-                        exists = true;
-                        break;
-                    }
-                }
-            }
-            if(!exists)
+            if(_FindRoute(knownMethod, path) == NULL)
                 continue;
 
             if(!allow.empty())
@@ -963,9 +960,29 @@ void HttpServer::_FinishRequest(SmartPtr<HttpSessionContext, AutoDelMethods::Rel
     _StartNext(context);
 }
 
-LibString HttpServer::_MakeRouteKey(Int32 method, const LibString &path) const
+IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *HttpServer::_FindRoute(Int32 method, const LibString &path) const
 {
-    return LibString().AppendFormat("%d %s", method, path.c_str());
+    auto methodIter = _routes.find(method);
+    if(methodIter != _routes.end())
+    {
+        auto iter = methodIter->second.find(path);
+        if(iter != methodIter->second.end())
+            return iter->second;
+    }
+
+    // 前缀路由: 取最长命中
+    IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler = NULL;
+    UInt64 bestPrefixLen = 0;
+    for(const auto &route : _wildcardRoutes)
+    {
+        if((route._method != method) || (route._prefix.size() < bestPrefixLen))
+            continue;
+        if(path.compare(0, route._prefix.size(), route._prefix) != 0)
+            continue;
+        handler = route._handler;
+        bestPrefixLen = route._prefix.size();
+    }
+    return handler;
 }
 
 Int32 HttpServer::_OnHostWillStart()

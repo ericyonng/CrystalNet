@@ -33,6 +33,7 @@
 #include <kernel/comp/LibStream.h>
 #include <kernel/common/macro.h>
 #include <cstdlib>
+#include <cstring>
 
 KERNEL_BEGIN
 
@@ -256,34 +257,149 @@ const LibString &HttpMessage::GetVersion() const { return _version; }
 
 void HttpMessage::SetHeader(const LibString &name, const LibString &value)
 {
-    const LibString normalizedName = _NormalizeHeaderName(_StripCrlf(name));
-    _headers[normalizedName] = _StripCrlf(value);
+    LibString normalizedName = _NormalizeHeaderName(name);
+    LibString normalizedValue = _StripCrlf(value);
     _additionalHeaders.erase(normalizedName);
+    _headers[std::move(normalizedName)] = std::move(normalizedValue);
     _OnMessageChanged();
 }
 
 void HttpMessage::AddHeader(const LibString &name, const LibString &value)
 {
-    const LibString normalizedName = _NormalizeHeaderName(_StripCrlf(name));
-    const LibString normalizedValue = _StripCrlf(value);
+    LibString normalizedName = _NormalizeHeaderName(name);
+    LibString normalizedValue = _StripCrlf(value);
     auto iter = _headers.find(normalizedName);
     if(iter == _headers.end())
-        _headers[normalizedName] = normalizedValue;
+        _headers.emplace(std::move(normalizedName), std::move(normalizedValue));
     else
-        _additionalHeaders[normalizedName].push_back(normalizedValue);
+        _additionalHeaders[normalizedName].push_back(std::move(normalizedValue));
+    _OnMessageChanged();
+}
+
+void HttpMessage::AddHeaderView(std::string_view name, std::string_view value)
+{
+    LibString normalizedName = _NormalizeHeaderNameView(name);
+    LibString normalizedValue;
+    if(!value.empty())
+    {
+        normalizedValue.assign(value.data(), static_cast<UInt64>(value.size()));
+        bool hasCrlf = false;
+        for(UInt64 idx = 0; idx < normalizedValue.size(); ++idx)
+        {
+            if((normalizedValue[idx] == '\r') || (normalizedValue[idx] == '\n'))
+            {
+                hasCrlf = true;
+                break;
+            }
+        }
+        if(hasCrlf)
+        {
+            UInt64 writePos = 0;
+            for(UInt64 idx = 0; idx < normalizedValue.size(); ++idx)
+            {
+                const Byte8 ch = normalizedValue[idx];
+                if((ch == '\r') || (ch == '\n'))
+                    continue;
+                normalizedValue[writePos++] = ch;
+            }
+            normalizedValue.resize(writePos);
+        }
+    }
+    auto iter = _headers.find(normalizedName);
+    if(iter == _headers.end())
+        _headers.emplace(std::move(normalizedName), std::move(normalizedValue));
+    else
+        _additionalHeaders[std::move(normalizedName)].push_back(std::move(normalizedValue));
     _OnMessageChanged();
 }
 
 const LibString *HttpMessage::GetHeader(const LibString &name) const
 {
-    auto iter = _headers.find(_NormalizeHeaderName(_StripCrlf(name)));
+    const LibString normalizedName = _NormalizeHeaderName(name);
+    auto iter = _headers.find(normalizedName);
     return iter == _headers.end() ? NULL : &iter->second;
+}
+
+const LibString *HttpMessage::GetHeader(const char *name) const
+{
+    if(!name)
+        return NULL;
+    const UInt64 len = static_cast<UInt64>(::strlen(name));
+    bool needNormalize = false;
+    for(UInt64 idx = 0; idx < len; ++idx)
+    {
+        const unsigned char ch = static_cast<unsigned char>(name[idx]);
+        if((ch >= 'A' && ch <= 'Z') || (ch == '\r') || (ch == '\n'))
+        {
+            needNormalize = true;
+            break;
+        }
+    }
+    LibString key;
+    if(needNormalize)
+        key = _NormalizeHeaderNameView(std::string_view(name, static_cast<size_t>(len)));
+    else if(len)
+        key.assign(name, static_cast<size_t>(len));
+    auto iter = _headers.find(key);
+    return iter == _headers.end() ? NULL : &iter->second;
+}
+
+const std::vector<LibString> *HttpMessage::GetAdditionalHeaderValues(const LibString &name) const
+{
+    if(_additionalHeaders.empty())
+        return NULL;
+    const LibString normalizedName = _NormalizeHeaderName(name);
+    auto iter = _additionalHeaders.find(normalizedName);
+    return iter == _additionalHeaders.end() ? NULL : &iter->second;
+}
+
+const std::vector<LibString> *HttpMessage::GetAdditionalHeaderValues(const char *name) const
+{
+    if(_additionalHeaders.empty() || !name)
+        return NULL;
+    const UInt64 len = static_cast<UInt64>(::strlen(name));
+    bool needNormalize = false;
+    for(UInt64 idx = 0; idx < len; ++idx)
+    {
+        const unsigned char ch = static_cast<unsigned char>(name[idx]);
+        if((ch >= 'A' && ch <= 'Z') || (ch == '\r') || (ch == '\n'))
+        {
+            needNormalize = true;
+            break;
+        }
+    }
+    LibString key;
+    if(needNormalize)
+        key = _NormalizeHeaderNameView(std::string_view(name, static_cast<size_t>(len)));
+    else if(len)
+        key.assign(name, static_cast<size_t>(len));
+    auto iter = _additionalHeaders.find(key);
+    return iter == _additionalHeaders.end() ? NULL : &iter->second;
+}
+
+void HttpMessage::GetAllHeaderPairs(std::vector<std::pair<LibString, LibString>> &out) const
+{
+    out.clear();
+    out.reserve(_headers.size() + _additionalHeaders.size());
+    for(const auto &iter : _headers)
+    {
+        out.emplace_back(iter.first, iter.second);
+        if(!_additionalHeaders.empty())
+        {
+            auto additional = _additionalHeaders.find(iter.first);
+            if(additional != _additionalHeaders.end())
+            {
+                for(const auto &value : additional->second)
+                    out.emplace_back(iter.first, value);
+            }
+        }
+    }
 }
 
 std::vector<LibString> HttpMessage::GetHeaderAll(const LibString &name) const
 {
     std::vector<LibString> values;
-    const LibString normalizedName = _NormalizeHeaderName(_StripCrlf(name));
+    const LibString normalizedName = _NormalizeHeaderName(name);
     auto iter = _headers.find(normalizedName);
     if(iter == _headers.end())
         return values;
@@ -350,8 +466,7 @@ bool HttpMessage::IsKeepAlive() const
         return _keepAliveState == KeepAliveState::Yes;
 
     bool hasKeepAliveToken = false;
-    const auto connectionValues = GetHeaderAll("connection");
-    for(const auto &rawValue : connectionValues)
+    const auto processValues = [&hasKeepAliveToken](const LibString &rawValue) -> bool
     {
         const LibString value = rawValue.tolower();
         UInt64 pos = 0;
@@ -368,6 +483,20 @@ bool HttpMessage::IsKeepAlive() const
                 break;
             pos = comma + 1;
         }
+        return true;
+    };
+    if(auto *primary = GetHeader("connection"))
+    {
+        if(!processValues(*primary))
+            return false;
+    }
+    if(auto *additional = GetAdditionalHeaderValues("connection"))
+    {
+        for(const auto &rawValue : *additional)
+        {
+            if(!processValues(rawValue))
+                return false;
+        }
     }
 
     _keepAliveState = (hasKeepAliveToken || (_version == "HTTP/1.1")) ? KeepAliveState::Yes : KeepAliveState::No;
@@ -377,10 +506,26 @@ bool HttpMessage::IsKeepAlive() const
 LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, bool emitContentLength, bool includeBody
     , const LibString *bodyOverride, const LibString *contentTypeOverride) const
 {
-    LibString out(startLine);
-    out.AppendData("\r\n");
-
     const LibString &body = bodyOverride ? *bodyOverride : _body;
+    UInt64 estimatedSize = startLine.size() + 2 + 32 + (contentTypeOverride ? contentTypeOverride->size() + 16 : 0);
+    for(const auto &iter : _headers)
+    {
+        estimatedSize += iter.first.size() + iter.second.size() + 4;
+        if(!_additionalHeaders.empty())
+        {
+            auto additional = _additionalHeaders.find(iter.first);
+            if(additional != _additionalHeaders.end())
+            {
+                for(const auto &value : additional->second)
+                    estimatedSize += iter.first.size() + value.size() + 4;
+            }
+        }
+    }
+    if(includeBody && bodyAllowed)
+        estimatedSize += body.size() + 32;
+    LibString out(startLine);
+    out.reserve(static_cast<size_t>(estimatedSize));
+    out.AppendData("\r\n");
 
     // 分帧归一化: Content-Length 与 Transfer-Encoding 只能二选一(RFC 7230 3.3.3),
     // TE 只允许 chunked; 两者同时出现是请求/响应走私向量, 这里强制纠正为 chunked
@@ -411,11 +556,14 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, 
         }
 
         out.AppendData(iter.first).AppendData(": ").AppendData(iter.second).AppendData("\r\n");
-        auto additional = _additionalHeaders.find(iter.first);
-        if(additional != _additionalHeaders.end())
+        if(!_additionalHeaders.empty())
         {
-            for(const auto &value : additional->second)
-                out.AppendData(iter.first).AppendData(": ").AppendData(value).AppendData("\r\n");
+            auto additional = _additionalHeaders.find(iter.first);
+            if(additional != _additionalHeaders.end())
+            {
+                for(const auto &value : additional->second)
+                    out.AppendData(iter.first).AppendData(": ").AppendData(value).AppendData("\r\n");
+            }
         }
     }
 
@@ -473,7 +621,28 @@ LibString HttpMessage::_BuildHead(const LibString &startLine, bool bodyAllowed, 
 
 LibString HttpMessage::_NormalizeHeaderName(const LibString &name)
 {
-    return name.tolower();
+    return _NormalizeHeaderNameView(std::string_view(name.data(), name.size()));
+}
+
+LibString HttpMessage::_NormalizeHeaderNameView(std::string_view name)
+{
+    if(name.empty())
+        return LibString();
+    LibString out;
+    out.assign(name.data(), static_cast<UInt64>(name.size()));
+    UInt64 writePos = 0;
+    for(UInt64 idx = 0; idx < name.size(); ++idx)
+    {
+        char ch = name[idx];
+        if((ch == '\r') || (ch == '\n'))
+            continue;
+        if((ch >= 'A') && (ch <= 'Z'))
+            ch = static_cast<char>(ch + 0x20);
+        out[writePos++] = ch;
+    }
+    if(writePos != name.size())
+        out.resize(writePos);
+    return out;
 }
 
 // header 名/值/状态短语里出现 CR/LF 会造成报文拆分注入, 统一剥离
@@ -483,14 +652,20 @@ LibString HttpMessage::_StripCrlf(const LibString &value)
         return value;
 
     LibString out;
+    out.reserve(value.size());
+    UInt64 literalBegin = 0;
     for(UInt64 idx = 0; idx < value.size(); ++idx)
     {
         const Byte8 ch = value[idx];
         if((ch == '\r') || (ch == '\n'))
-            continue;
-
-        out.AppendData(&ch, 1);
+        {
+            if(idx > literalBegin)
+                out.AppendData(value.data() + literalBegin, static_cast<Int64>(idx - literalBegin));
+            literalBegin = idx + 1;
+        }
     }
+    if(literalBegin < value.size())
+        out.AppendData(value.data() + literalBegin, static_cast<Int64>(value.size() - literalBegin));
     return out;
 }
 

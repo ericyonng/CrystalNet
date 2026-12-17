@@ -74,6 +74,12 @@ public:
     virtual void SetIpv4Only(bool enable) = 0;
     // 设置 CA 与证书校验; 已创建上下文时仅允许在无活动请求/会话的安全窗口重建
     virtual Int32 SetTlsVerifyPeer(bool verifyPeer, const LibString &caFile = "") = 0;
+    // 客户端证书(mTLS): 例如 Apple Pay 商户验证等要求双向认证的平台接口.
+    // 仅在无活动请求/会话的安全窗口重建 TLS 上下文; 传空串表示清除客户端证书
+    virtual Int32 SetTlsClientCert(const LibString &certFile, const LibString &keyFile) = 0;
+    // 是否自动跟随 3xx 重定向, 默认 false(直接返回 3xx 响应); 签名类支付/登录接口必须保持关闭,
+    // 普通网页/CDN 跳转场景按需显式开启
+    virtual void SetFollowRedirects(bool enable) = 0;
     // 设置body数据量上限
     virtual void SetMaxBodyBytes(UInt64 maxBodyBytes) = 0;
     // JSON 参数预解析(I/O 线程收包完成时): 关闭或 body 超过 maxJsonBytes 则跳过预解析,

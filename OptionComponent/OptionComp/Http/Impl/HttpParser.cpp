@@ -95,6 +95,22 @@ namespace
         out = result;
         return true;
     }
+
+    static bool AsciiEqualsIgnoreCase(std::string_view value, const char *lowerLiteral)
+    {
+        const size_t literalLen = ::strlen(lowerLiteral);
+        if(value.size() != literalLen)
+            return false;
+        for(size_t idx = 0; idx < literalLen; ++idx)
+        {
+            unsigned char ch = static_cast<unsigned char>(value[idx]);
+            if((ch >= 'A') && (ch <= 'Z'))
+                ch = static_cast<unsigned char>(ch + 0x20);
+            if(ch != static_cast<unsigned char>(lowerLiteral[idx]))
+                return false;
+        }
+        return true;
+    }
 }
 
 HttpParser::HttpParser(Int32 mode, UInt64 maxHeaderBytes, UInt64 maxBodyBytes)
@@ -285,112 +301,109 @@ bool HttpParser::IsReceivingHeader() const
 
 bool HttpParser::NormalizePath(std::string_view path, LibString &out)
 {
-    std::string decoded;
-    decoded.reserve(path.size());
+    const auto hexValue = [](char value) -> Int32
+    {
+        if((value >= '0') && (value <= '9')) return value - '0';
+        if((value >= 'a') && (value <= 'f')) return value - 'a' + 10;
+        if((value >= 'A') && (value <= 'F')) return value - 'A' + 10;
+        return -1;
+    };
+
+    LibString normalized;
+    std::string segment;
+    bool trailingSlash = false;
+    const auto flushSegment = [&normalized, &segment]() -> bool
+    {
+        if(segment.empty() || (segment == "."))
+        {
+            segment.clear();
+            return true;
+        }
+        if(segment == "..")
+        {
+            segment.clear();
+            if(normalized.empty())
+                return false;
+            const auto slashPos = normalized.rfind('/');
+            if(slashPos == LibString::npos)
+                return false;
+            normalized.erase(slashPos);
+            return true;
+        }
+        normalized.AppendData("/");
+        normalized.AppendData(segment.data(), static_cast<Int64>(segment.size()));
+        segment.clear();
+        return true;
+    };
+
     for(UInt64 idx = 0; idx < path.size(); ++idx)
     {
         const char ch = path[idx];
         if((static_cast<U8>(ch) < 0x20) || (static_cast<U8>(ch) == 0x7f))
             return false;
-        if((ch != '%') || (idx + 2 >= path.size()))
+        if(ch == '/')
         {
-            decoded.push_back(ch);
+            if(!flushSegment())
+                return false;
+            trailingSlash = (idx + 1 == path.size());
             continue;
         }
-
-        const auto hexValue = [](char value) -> Int32
+        if(ch != '%')
         {
-            if((value >= '0') && (value <= '9')) return value - '0';
-            if((value >= 'a') && (value <= 'f')) return value - 'a' + 10;
-            if((value >= 'A') && (value <= 'F')) return value - 'A' + 10;
-            return -1;
-        };
-
+            segment.push_back(ch);
+            continue;
+        }
+        if(idx + 2 >= path.size())
+            return false;
         const Int32 hi = hexValue(path[idx + 1]);
         const Int32 lo = hexValue(path[idx + 2]);
         if((hi < 0) || (lo < 0))
             return false;
-
         const char code = static_cast<char>((hi << 4) | lo);
-        // 拒绝 %00/控制字符(日志截断、业务比较异常)
         if((static_cast<U8>(code) < 0x20) || (static_cast<U8>(code) == 0x7f))
             return false;
         // 不把编码后的分隔符解码成分隔符, 避免 /a%2F..%2Fb 绕过路由
         if((code == '/') || (code == '\\'))
-        {
-            decoded.append(path.substr(idx, 3));
-        }
+            segment.append(path.data() + idx, 3);
         else
-        {
-            decoded.push_back(code);
-        }
+            segment.push_back(code);
         idx += 2;
     }
 
-    std::vector<std::string> segments;
-    std::string segment;
-    const bool trailingSlash = (!decoded.empty() && (decoded.back() == '/'));
-    for(char ch : decoded)
+    if(!flushSegment())
+        return false;
+
+    if(normalized.empty())
     {
-        if(ch == '/')
-        {
-            if(segment.empty())
-                continue;
-            if(segment == "..")
-            {
-                if(segments.empty())
-                    return false;
-                segments.pop_back();
-            }
-            else if(segment != ".")
-            {
-                segments.push_back(segment);
-            }
-            segment.clear();
-            continue;
-        }
-
-        segment.push_back(ch);
+        out = "/";
+        return true;
     }
-
-    if(!segment.empty())
-    {
-        if(segment == "..")
-        {
-            if(segments.empty())
-                return false;
-            segments.pop_back();
-        }
-        else if(segment != ".")
-        {
-            segments.push_back(segment);
-        }
-    }
-
-    out = "/";
-    for(UInt64 idx = 0; idx < segments.size(); ++idx)
-    {
-        if(idx != 0)
-            out.AppendData("/");
-        out.AppendData(segments[idx].c_str());
-    }
-
-    if(trailingSlash && !segments.empty())
-        out.AppendData("/");
-
+    if(trailingSlash)
+        normalized.AppendData("/");
+    out = std::move(normalized);
     return true;
 }
 
 Int32 HttpParser::_ParseStart(HttpMessage *&message)
 {
-    const auto headerEnd = _buffer.find("\r\n\r\n", _readPos);
+    const auto headerEnd = _buffer.find("\r\n\r\n", _headerSearchPos);
     if(headerEnd == LibString::npos)
     {
         if(_Remaining() > _maxHeaderBytes)
             return _Fail(Status::Http_HeaderTooLarge);
-        const auto firstLineEnd = _buffer.find("\r\n", _readPos);
+        const auto firstLineEnd = _buffer.find("\r\n", _startLineSearchPos);
         if((firstLineEnd == LibString::npos) && (_Remaining() > HttpDefaultLimit::MAX_START_LINE_BYTES))
             return _Fail(Status::Http_HeaderTooLarge);
+        // 下次只从可能构成完整分隔符的尾部重叠区继续扫描
+        _headerSearchPos = (_buffer.size() >= 3) ? (_buffer.size() - 3) : _readPos;
+        if(_headerSearchPos < _readPos)
+            _headerSearchPos = _readPos;
+        if(firstLineEnd == LibString::npos)
+            _startLineSearchPos = (_buffer.size() >= 1) ? (_buffer.size() - 1) : _readPos;
+        else
+            _startLineSearchPos = firstLineEnd;
+        if(_startLineSearchPos < _readPos)
+            _startLineSearchPos = _readPos;
         return Status::Success;
     }
     if(((headerEnd + 4) - _readPos) > _maxHeaderBytes)
@@ -498,6 +511,9 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
     }
 
     std::string_view headers = firstEnd == std::string_view::npos ? std::string_view() : block.substr(firstEnd + 2);
+    bool seenContentLength = false;
+    bool seenTransferEncoding = false;
+    bool seenHost = false;
     while(!headers.empty())
     {
         const auto lineEnd = headers.find("\r\n");
@@ -512,20 +528,35 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
         if(!IsHttpToken(name) || HasInvalidHttpControl(value, true))
             return _Fail(Status::Http_BadMessage);
 
-        // 重复 CL/TE/Host 会造成前后端解释歧义, 直接拒绝
-        const LibString headerName = ToHttpString(name);
-        if(const auto lowerName = headerName.tolower();
-            (((lowerName == "content-length") || (lowerName == "transfer-encoding")
-                || ((_mode == HttpStackMode::Server) && (lowerName == "host"))) && _current->GetHeader(headerName)))
-            return _Fail(Status::Http_BadMessage);
+        // 重复 CL/TE/Host 会造成前后端解释歧义, 直接拒绝; 解析阶段仅按需比较, 避免每个 header 分配规范化名字
+        if(AsciiEqualsIgnoreCase(name, "content-length"))
+        {
+            if(seenContentLength)
+                return _Fail(Status::Http_BadMessage);
+            seenContentLength = true;
+        }
+        else if(AsciiEqualsIgnoreCase(name, "transfer-encoding"))
+        {
+            if(seenTransferEncoding)
+                return _Fail(Status::Http_BadMessage);
+            seenTransferEncoding = true;
+        }
+        else if((_mode == HttpStackMode::Server) && AsciiEqualsIgnoreCase(name, "host"))
+        {
+            if(seenHost)
+                return _Fail(Status::Http_BadMessage);
+            seenHost = true;
+        }
 
-        _current->AddHeader(headerName, ToHttpString(value));
+        _current->AddHeaderView(name, value);
         if(lineEnd == std::string_view::npos)
             break;
         headers.remove_prefix(lineEnd + 2);
     }
 
     _Consume(headerEnd + 4 - _readPos);
+    _headerSearchPos = _readPos;
+    _startLineSearchPos = _readPos;
 
     // Host 存在时各版本都做语法校验; absolute-form 必须提供一致的 Host
     if(_mode == HttpStackMode::Server)
@@ -586,6 +617,9 @@ Int32 HttpParser::_ParseStart(HttpMessage *&message)
 
     if(!responseWithoutBody && hasContentLength && (contentLength > _maxBodyBytes))
         return _Fail(Status::Http_BodyTooLarge);
+
+    if(!responseWithoutBody && hasContentLength && (contentLength > 0))
+        _current->ReserveBody(contentLength);
 
     if(auto expect = _current->GetHeader("expect"))
     {
@@ -725,6 +759,8 @@ Int32 HttpParser::_Complete(HttpMessage *&message)
     _expect100Continue = false;
     _lastCompletedWireBytes = _messageWireBytes;
     _messageWireBytes = 0;
+    _headerSearchPos = _readPos;
+    _startLineSearchPos = _readPos;
     return Status::Success;
 }
 
@@ -745,6 +781,8 @@ void HttpParser::_ResetMessage()
     _stage = Start;
     _messageWireBytes = 0;
     _lastCompletedWireBytes = 0;
+    _headerSearchPos = 0;
+    _startLineSearchPos = 0;
 }
 
 KERNEL_END

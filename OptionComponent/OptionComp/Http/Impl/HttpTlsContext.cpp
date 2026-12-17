@@ -38,19 +38,6 @@ KERNEL_BEGIN
 
 std::atomic<Int32> HttpTlsContext::s_lastNegotiatedVersion{0};
 
-HttpTlsContext::HttpTlsContext()
-    :_ctx(NULL)
-    ,_verifyPeer(true)
-{
-}
-
-HttpTlsContext::~HttpTlsContext()
-{
-    if(_ctx)
-        SSL_CTX_free(_ctx);
-    _ctx = NULL;
-}
-
 namespace
 {
     // 把内存中的 PEM bundle 灌进 SSL_CTX 的证书库
@@ -82,46 +69,77 @@ namespace
     }
 }
 
-Int32 HttpTlsContext::InitClient(bool verifyPeer, const LibString &caFile)
+HttpTlsContext::HttpTlsContext()
+    :_ctx(NULL)
+    ,_verifyPeer(true)
+{
+}
+
+HttpTlsContext::~HttpTlsContext()
+{
+    if(_ctx)
+        SSL_CTX_free(_ctx);
+    _ctx = NULL;
+}
+
+Int32 HttpTlsContext::InitClient(bool verifyPeer, const LibString &caFile
+    , const LibString &clientCertFile, const LibString &clientKeyFile)
 {
     if(_ctx)
         return Status::Error;
+    if(clientCertFile.empty() != clientKeyFile.empty())
+        return Status::ParamError;
     _verifyPeer = verifyPeer;
-    _ctx = SSL_CTX_new(TLS_client_method());
-    if(!_ctx)
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if(!ctx)
         return Status::Http_TlsFail;
-    SSL_CTX_set_min_proto_version(_ctx, TLS1_2_VERSION);
-    SSL_CTX_set_options(_ctx, SSL_OP_NO_COMPRESSION);
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
     if(verifyPeer)
     {
         Int32 ret = 0;
         if(caFile.empty())
         {
             // 默认用内置 Mozilla CA bundle(部署零依赖, 行为跨平台一致)
-            if(LoadPemBundleToStore(_ctx, g_HttpCaBundlePem) > 0)
-            {
+            if(LoadPemBundleToStore(ctx, g_HttpCaBundlePem) > 0)
                 ret = 1;
-            }
             else
             {
-                CLOG_WARN("load embedded ca bundle fail, fallback to default verify paths");
-                ret = SSL_CTX_set_default_verify_paths(_ctx);
+                CLOG_WARN_GLOBAL(HttpTlsContext, "load embedded ca bundle fail, fallback to default verify paths");
+                ret = SSL_CTX_set_default_verify_paths(ctx);
             }
         }
         else
         {
             // 显式指定 CA(自签/企业代理/内网根证书)
-            ret = SSL_CTX_load_verify_locations(_ctx, caFile.c_str(), NULL);
+            ret = SSL_CTX_load_verify_locations(ctx, caFile.c_str(), NULL);
         }
 
         if(ret != 1)
+        {
+            SSL_CTX_free(ctx);
             return Status::Http_TlsFail;
-        SSL_CTX_set_verify(_ctx, SSL_VERIFY_PEER, NULL);
+        }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     }
     else
     {
-        SSL_CTX_set_verify(_ctx, SSL_VERIFY_NONE, NULL);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     }
+
+    if(!clientCertFile.empty())
+    {
+        if((SSL_CTX_use_certificate_chain_file(ctx, clientCertFile.c_str()) != 1)
+            || (SSL_CTX_use_PrivateKey_file(ctx, clientKeyFile.c_str(), SSL_FILETYPE_PEM) != 1)
+            || (SSL_CTX_check_private_key(ctx) != 1))
+        {
+            SSL_CTX_free(ctx);
+            return Status::Http_TlsFail;
+        }
+    }
+
+    _ctx = ctx;
     return Status::Success;
 }
 

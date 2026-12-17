@@ -59,8 +59,11 @@ public:
     // JSON 参数预解析(I/O 线程收包完成时): 关闭或 body 超过 maxJsonBytes 则跳过预解析,
     // 业务首次 GetParam 时惰性解析(语义不变)
     virtual void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes) = 0;
+    // 是否自动解压 gzip 请求体(默认 true). 关闭后 handler 可读取原始压缩 body/Content-Encoding
+    // 与 Content-Length, 用于对原始报文验签的支付回调
+    virtual void SetRequestGzipDecompress(bool enabled) = 0;
     // 单个 Session 的总生命周期(毫秒): 启动时只调度一次, 收包/完整请求/handler 均不暂停或续期;
-    // 默认及最大值为 30000ms, 到期直接关闭当前 Session. 0 表示不限制, 只影响之后建立的会话
+    // 默认 30 秒, 允许业务按流量与网关情况显式调大. 到期直接关闭当前 Session. 0 表示不限制, 只影响之后建立的会话
     virtual void SetSessionLifetime(Int64 lifetimeMs) = 0;
     // 会话数量上限(0=不限): 超过后新连入的会话直接关闭, 防止连接耗尽
     virtual void SetMaxSessionCount(Int32 maxSessionCount) = 0;

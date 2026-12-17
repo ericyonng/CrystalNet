@@ -568,8 +568,8 @@ namespace
                 , false, 0, 0, NULL, 1024, NULL);
             comp->SetSessionLifetime(60000);
             const auto *state = comp->GetStateImpl();
-            CheckTrue(state->_sessionLifetimeMs == 30000
-                , "session lifetime is capped at 30 seconds");
+            CheckTrue(state->_sessionLifetimeMs == 60000
+                , "session lifetime is configurable above default 30 seconds");
             comp->SetSessionLifetime(-1);
             CheckTrue(state->_sessionLifetimeMs == 0
                 , "non-positive session lifetime disables expiration");
@@ -1135,6 +1135,20 @@ namespace
                 , "gzip rejects bad magic reserved flags and truncated header");
         }
         {
+            KERNEL_NS::HttpProtocolStack stack(KERNEL_NS::HttpStackMode::Server);
+            stack.SetRequestGzipDecompress(false);
+            KERNEL_NS::HttpRequest request;
+            KERNEL_NS::LibString compressed;
+            CheckTrue(KERNEL_NS::HttpGzip::Compress("raw-gzip-body", compressed), "raw gzip fixture compressed");
+            request.SetHeader("Content-Encoding", "gzip");
+            request.SetBody(compressed);
+            CheckTrue((stack.PostProcessMessage(&request) == Status::Success)
+                && (request.GetBody() == compressed)
+                && (request.GetHeader("content-encoding") != NULL)
+                && (*request.GetHeader("content-encoding") == "gzip")
+                , "server can preserve raw gzip request body for signature verification");
+        }
+        {
             KERNEL_NS::HttpResponse response;
             response.SetHeader("Connection", "keep-alive");
             const bool initiallyAlive = response.IsKeepAlive();
@@ -1544,6 +1558,7 @@ namespace
             // 完整 URL 覆盖 base 后, 相对 Location 必须继续基于当前 hop 的 origin
             auto redirectClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18081");
             redirectClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            redirectClient->SetFollowRedirects(true);
             redirectClient->Init();
             auto hostRes = co_await redirectClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("http://127.0.0.1:18080/redir-host"));
             CheckTrue((hostRes._errCode == Status::Success) && (hostRes.GetBody() == "127.0.0.1:18080")
@@ -1793,6 +1808,7 @@ namespace
         {
             auto slowRedirect = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             slowRedirect->SetTimeout(KERNEL_NS::TimeSlice::FromMilliSeconds(150));
+            slowRedirect->SetFollowRedirects(true);
             slowRedirect->Init();
             const Int64 beginMs = KERNEL_NS::LibTime::NowMilliTimestamp();
             auto res = co_await slowRedirect->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-slow"));
@@ -1825,6 +1841,7 @@ namespace
             auto limited = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             limited->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
             limited->SetMaxInFlightRequests(1);
+            limited->SetFollowRedirects(true);
             limited->Init();
             auto res = co_await limited->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir"));
             CheckTrue((res._errCode == Status::Success) && (res.GetBody() == "hello")
@@ -2610,6 +2627,7 @@ namespace
             secureClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
             secureClient->SetKeepAlivePool(false);
             secureClient->SetTlsVerifyPeer(false);
+            secureClient->SetFollowRedirects(true);
             secureClient->Init();
 
             auto blockedRes = co_await secureClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-downgrade"));
@@ -3469,6 +3487,7 @@ namespace
         auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
         client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
         client->SetKeepAlivePool(true);
+        client->SetFollowRedirects(true);
         client->Init();
         
         {
@@ -3665,6 +3684,17 @@ namespace
             co_await lazyTls->Shutdown();
         }
         {
+            auto certClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "https://127.0.0.1:18443");
+            certClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+            certClient->SetTlsVerifyPeer(true, certFile);
+            CheckTrue(certClient->SetTlsClientCert(certFile, keyFile) == Status::Success
+                && certClient->Init() == Status::Success, "https client certificate configuration and init");
+            auto res = co_await certClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello"
+                , "https request succeeds with client certificate config");
+            co_await certClient->Shutdown();
+        }
+        {
             // A4: redirect
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "client follows 302 redirect");
@@ -3673,6 +3703,37 @@ namespace
             // A4: gzip 解压
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/gzip"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello-gzip", "client gunzip response body");
+        }
+        {
+            auto noFollow = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18081");
+            noFollow->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+            CheckTrue(noFollow->Init() == Status::Success, "no-follow client init");
+            auto res = co_await noFollow->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-host"));
+            CheckTrue((res._errCode == Status::Success) && (res.GetStatusCode() == 302)
+                && (res.GetHeader("location") != NULL) && (*res.GetHeader("location") == "/echo-host")
+                , "redirect following is disabled by default");
+            noFollow->SetFollowRedirects(true);
+            auto followed = co_await noFollow->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir-host"));
+            CheckTrue((followed._errCode == Status::Success) && (followed.GetStatusCode() == 200)
+                && (followed.GetBody() == "127.0.0.1:18081")
+                , "client can explicitly enable redirect following");
+            co_await noFollow->Shutdown();
+        }
+        {
+            auto perReqClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            perReqClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+            CheckTrue(perReqClient->Init() == Status::Success, "per-request timeout client init");
+            auto *slowReq = KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hang");
+            slowReq->SetTimeoutMs(60);
+            const Int64 beginMs = KERNEL_NS::LibTime::NowMilliTimestamp();
+            auto res = co_await perReqClient->Request(slowReq);
+            const Int64 elapsedMs = KERNEL_NS::LibTime::NowMilliTimestamp() - beginMs;
+            CheckTrue((res._errCode == Status::CoTaskTimeout) && (elapsedMs < 450)
+                , "per-request timeout overrides client default timeout");
+            auto health = co_await perReqClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue((health._errCode == Status::Success) && (health.GetBody() == "hello")
+                , "client healthy after per-request timeout");
+            co_await perReqClient->Shutdown();
         }
         {
             // B5: 流式 chunked 响应

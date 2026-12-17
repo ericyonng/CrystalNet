@@ -55,6 +55,9 @@ public:
     bool AddInboundBudgetBytes(UInt64 bytes);
     void SetRequestSequence(UInt64 sequence) { _requestSequence = sequence; }
     UInt64 GetRequestSequence() const { return _requestSequence; }
+    // 单请求总超时(毫秒, 含重定向/重试); <=0 表示使用 HttpClient 默认超时
+    void SetTimeoutMs(Int64 timeoutMs) { _timeoutMs = timeoutMs > 0 ? timeoutMs : 0; }
+    Int64 GetTimeoutMs() const { return _timeoutMs; }
 
     void SetMethod(Int32 method);
     Int32 GetMethod() const;
@@ -82,8 +85,14 @@ public:
     bool ParseMultipart(std::vector<FormPart> &parts) const;
 
     LibString BuildRequestTarget() const;
+    // 缓存的 request-target(含非表单方法参数编码), 同一请求重复获取不重复构造
+    const LibString &GetRequestTarget() const;
+    // 是否存在尚未物化到 _body 的自动表单/文件内容
+    bool HasPendingFormPayload() const { return !_params.empty() || !_files.empty(); }
     LibString BuildFormBody() const;
     LibString Serialize() const override;
+    // 只序列化 head(含 Content-Length/Transfer-Encoding); body 可由调用方分片写出
+    LibString SerializeHead() const;
 
 private:
     Int32 _method;
@@ -109,6 +118,11 @@ private:
 
     LibString _boundary;
     std::vector<FormFile> _files;
+    mutable LibString _cachedTarget;
+    mutable bool _targetCached = false;
+    Int64 _timeoutMs = 0;
+
+    void _InvalidateTarget() const { _targetCached = false; _cachedTarget.clear(); }
 };
 
 class HttpGet : public HttpRequest

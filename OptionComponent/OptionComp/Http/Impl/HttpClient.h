@@ -75,6 +75,8 @@ public:
     void SetPoolMaxIdlePerHost(Int32 maxIdlePerHost) override;
     Int32 GetPooledSessionCountForTest() const override;
     Int32 GetReusedSessionCountForTest() const override;
+    Int32 SetTlsClientCert(const LibString &certFile, const LibString &keyFile) override;
+    void SetFollowRedirects(bool enable) override;
 
     
     CoTask<HttpResult> Request(HttpRequest *req) override;
@@ -97,6 +99,10 @@ private:
     Int32 _ResolveRequestUrl(HttpRequest *request, HttpUrl &out);
     // 按需创建客户端 TLS 上下文(http base 跟随 https 重定向时用), 必须在 owner poller 上调用
     Int32 _EnsureTlsContext();
+    // TLS 配置变更统一入口: 有活动会话时拒绝, 空闲时重建并切换上下文
+    Int32 _RebuildTlsContext(bool verifyPeer, const LibString &caFile
+        , const LibString &clientCertFile, const LibString &clientKeyFile);
+    void _CleanupFailedInit(bool bridgeInited);
     CoTask<void> _DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending);
     LibString _MakePoolKey(const HttpUrl &url) const;
     bool _TakeIdleSession(const LibString &key, UInt64 &sessionId, UInt64 &pollerId);
@@ -129,6 +135,9 @@ private:
     UInt64 _jsonPreParseMaxBytes = 256 * 1024;
     bool _verifyPeer = true;
     LibString _caFile;
+    LibString _clientCertFile;
+    LibString _clientKeyFile;
+    bool _followRedirects = false;
     Int64 _closeCheckIntervalMs = 5000;
     Int64 _closeMaxWaitMs = 120000;
 

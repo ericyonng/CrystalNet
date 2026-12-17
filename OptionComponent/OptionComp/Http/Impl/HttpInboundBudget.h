@@ -82,15 +82,14 @@ private:
      */
     static bool _TryReserveCounter(std::atomic<UInt64> &counter, UInt64 limit, UInt64 bytes)
     {
-        UInt64 current = counter.load(std::memory_order_relaxed);
-        for(;;)
-        {
-            if((bytes > limit) || (current > (limit - bytes)))
-                return false;
-            if(counter.compare_exchange_weak(current, current + bytes
-                , std::memory_order_acq_rel, std::memory_order_relaxed))
-                return true;
-        }
+        if(bytes > limit)
+            return false;
+        // 单一 RMW 完成预留, 失败再回滚; 避免多线程下 CAS 重试风暴, 且仍保证不会超过上限
+        const UInt64 prev = counter.fetch_add(bytes, std::memory_order_acq_rel);
+        if(prev <= (limit - bytes))
+            return true;
+        counter.fetch_sub(bytes, std::memory_order_acq_rel);
+        return false;
     }
 
     /*

@@ -78,7 +78,9 @@ public:
     void SetTlsContext(HttpTlsContext *tlsContext);
     void SetMaxBodyBytes(UInt64 maxBodyBytes);
     void SetJsonPreParse(bool enabled, UInt64 maxJsonBytes);
-    // Session 总生命周期(毫秒), 默认及最大 30 秒, 0=不限; 只影响之后建立的会话
+    // 是否自动解压 gzip 请求体(仅服务端请求生效, 默认 true)
+    void SetRequestGzipDecompress(bool enabled);
+    // Session 总生命周期(毫秒), 默认 30 秒, 0=不限; 只影响之后建立的会话
     void SetSessionLifetime(Int64 lifetimeMs);
     const HttpSessionInfo *GetSessionInfo(UInt64 sessionId) const;
     HttpSessionInfo *GetSessionInfo(UInt64 sessionId);
@@ -134,6 +136,7 @@ private:
     UInt64 _maxBodyBytes;
     bool _jsonPreParse = true;
     UInt64 _jsonPreParseMaxBytes = 256 * 1024;
+    bool _requestGzipDecompress = true;
     HttpProtocolStack *_protocolStack;
     std::unordered_map<UInt64, HttpSessionInfo *> _sessions;
     std::unordered_set<UInt64> _closingSessions;

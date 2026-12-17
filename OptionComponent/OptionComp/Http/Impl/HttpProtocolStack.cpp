@@ -82,7 +82,7 @@ HttpProtocolStack::~HttpProtocolStack()
 
 void HttpProtocolStack::Release()
 {
-    CRYSTAL_DELETE(this);
+    HttpProtocolStack::DeleteThreadLocal_HttpProtocolStack(this);
 }
 
 Int32 HttpProtocolStack::InitSession(LibSession *session)
@@ -240,7 +240,7 @@ Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL
                 }
                 return err;
             }
-            
+
             buffer->ShiftReadPos(len);
             buffer->Reset(); // 明文已全部消费, 回卷写位置以支持单次解析超过 16KB
             continue;
@@ -383,22 +383,90 @@ Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, Li
         auto *response = (_mode == HttpStackMode::Server) ? dynamic_cast<HttpResponse *>(message) : NULL;
         if(!response)
         {
-            const LibString data = message->Serialize();
-            err = writeData(reinterpret_cast<const Byte8 *>(data.data()), data.size());
+            auto *request = (_mode == HttpStackMode::Client) ? dynamic_cast<HttpRequest *>(message) : NULL;
+            const bool canSegment = request
+                && !(request->GetBody().empty()
+                    && ((request->GetMethod() == HttpMethodType::Post) || (request->GetMethod() == HttpMethodType::Put)
+                    || (request->GetMethod() == HttpMethodType::Patch))
+                    && request->HasPendingFormPayload());
+            if(!canSegment)
+            {
+                const LibString data = message->Serialize();
+                err = writeData(reinterpret_cast<const Byte8 *>(data.data()), data.size());
+            }
+            else
+            {
+                bool chunkedRequest = request->IsChunked();
+                if(!chunkedRequest && (request->GetVersion() == "HTTP/1.1"))
+                {
+                    if(auto *te = request->GetHeader("transfer-encoding"))
+                        chunkedRequest = (te->tolower() == "chunked");
+                    if(!chunkedRequest)
+                    {
+                        if(auto *additionalTe = request->GetAdditionalHeaderValues("transfer-encoding"))
+                        {
+                            for(const auto &value : *additionalTe)
+                            {
+                                if(value.tolower() == "chunked")
+                                {
+                                    chunkedRequest = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if(chunkedRequest && (request->GetVersion() == "HTTP/1.1"))
+                    request->SetChunked(true);
+                const LibString head = request->SerializeHead();
+                err = writeData(reinterpret_cast<const Byte8 *>(head.data()), head.size());
+                const LibString &body = request->GetBody();
+                if((err == Status::Success) && !body.empty() && (request->GetVersion() == "HTTP/1.1"))
+                {
+                    if(chunkedRequest)
+                    {
+                        LibString chunkHead;
+                        chunkHead.AppendFormat("%llx\r\n", static_cast<UInt64>(body.size()));
+                        err = writeData(reinterpret_cast<const Byte8 *>(chunkHead.data()), chunkHead.size());
+                        if(err == Status::Success)
+                            err = writeData(reinterpret_cast<const Byte8 *>(body.data()), body.size());
+                        if(err == Status::Success)
+                            err = writeData(reinterpret_cast<const Byte8 *>("\r\n0\r\n\r\n"), 7);
+                    }
+                    else
+                    {
+                        err = writeData(reinterpret_cast<const Byte8 *>(body.data()), body.size());
+                    }
+                }
+                else if((err == Status::Success) && !body.empty())
+                {
+                    err = writeData(reinterpret_cast<const Byte8 *>(body.data()), body.size());
+                }
+            }
         }
         else
         {
             if(!response->IsChunked() && (response->GetVersion() == "HTTP/1.1"))
             {
-                const auto transferEncodings = response->GetHeaderAll("transfer-encoding");
-                for(const auto &value : transferEncodings)
+                bool chunkedResponse = false;
+                if(auto *te = response->GetHeader("transfer-encoding"))
+                    chunkedResponse = (te->tolower() == "chunked");
+                if(!chunkedResponse)
                 {
-                    if(value.tolower() == "chunked")
+                    if(auto *additionalTe = response->GetAdditionalHeaderValues("transfer-encoding"))
                     {
-                        response->SetChunked(true);
-                        break;
+                        for(const auto &value : *additionalTe)
+                        {
+                            if(value.tolower() == "chunked")
+                            {
+                                chunkedResponse = true;
+                                break;
+                            }
+                        }
                     }
                 }
+                if(chunkedResponse)
+                    response->SetChunked(true);
             }
             response->ApplyAutoGzip();
             const LibString head = response->SerializeHead();
@@ -494,7 +562,7 @@ Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const
             _NotifyHandshake(*state, Status::Http_TlsFail);
             return;
         }
-            
+
         Int32 err = state->_tlsContext->ConfigureClient(state->_ssl, host);
         if(err != Status::Success)
         {
@@ -578,6 +646,11 @@ void HttpProtocolStack::SetJsonPreParse(bool enabled, UInt64 maxJsonBytes)
     _jsonPreParseMaxBytes.store(maxJsonBytes, std::memory_order_release);
 }
 
+void HttpProtocolStack::SetRequestGzipDecompress(bool enabled)
+{
+    _requestGzipDecompress.store(enabled, std::memory_order_release);
+}
+
 bool HttpProtocolStack::_ShouldPreParse(HttpMessage *message) const
 {
     if(!message)
@@ -616,11 +689,15 @@ Int32 HttpProtocolStack::PostProcessMessage(HttpMessage *message, bool bodyAllow
     if(!message)
         return Status::ParamError;
 
-    const auto contentEncodings = message->GetHeaderAll("content-encoding");
-    if(bodyAllowed && !contentEncodings.empty())
+    const LibString *primaryEncoding = message->GetHeader("content-encoding");
+    const auto *additionalEncodings = message->GetAdditionalHeaderValues("content-encoding");
+    const bool hasContentEncoding = primaryEncoding || additionalEncodings;
+    const bool shouldDecompress = (_mode != HttpStackMode::Server)
+        || _requestGzipDecompress.load(std::memory_order_acquire);
+    if(bodyAllowed && hasContentEncoding && shouldDecompress)
     {
         // 仅支持明确的单层 gzip; 多值/多编码不支持时拒绝, 不得静默交付错误 body
-        if((contentEncodings.size() != 1) || (contentEncodings[0].tolower() != "gzip"))
+        if(!primaryEncoding || additionalEncodings || (primaryEncoding->tolower() != "gzip"))
             return Status::Http_UnsupportedBody;
 
         LibString inflated;
@@ -633,6 +710,9 @@ Int32 HttpProtocolStack::PostProcessMessage(HttpMessage *message, bool bodyAllow
         message->RemoveHeader("content-encoding");
         message->RemoveHeader("content-length");
     }
+    // 服务端保留原始压缩 body 验签时, 不对二进制压缩体做 query/form/JSON 参数预解析
+    if(hasContentEncoding && !shouldDecompress)
+        return Status::Success;
 
     if(!_ShouldPreParse(message))
         return Status::Success;
@@ -793,24 +873,112 @@ Int32 HttpProtocolStack::_WriteApplicationData(SessionStateImpl &state, const By
     if(!state._handshaked)
         return Status::Http_TlsFail;
 
-    UInt64 appended = 0;
-    while(appended < len)
+    const auto queueRange = [&state](const Byte8 *src, UInt64 totalLen)
     {
-        const UInt64 partBytes = std::min<UInt64>(len - appended, 16 * 1024);
-        LibString part;
-        part.AppendData(data + appended, static_cast<Int64>(partBytes));
-        state._pendingTlsPlain.push_back(std::move(part));
-        appended += partBytes;
+        UInt64 appended = 0;
+        while(appended < totalLen)
+        {
+            const UInt64 partBytes = std::min<UInt64>(totalLen - appended, 16 * 1024);
+            LibString part;
+            part.AppendData(src + appended, static_cast<Int64>(partBytes));
+            state._pendingTlsPlain.push_back(std::move(part));
+            appended += partBytes;
+        }
+    };
+
+    bool writeFailed = false;
+    bool inputQueued = false;
+
+    // 正常路径: 队列为空且没有被 WANT_READ 阻塞时直接 SSL_write, 避免为成功写出的明文额外拷贝到队列
+    if(!state._tlsWriteNeedRead && state._pendingTlsPlain.empty())
+    {
+        state._tlsPlainOffset = 0;
+        state._tlsRetryBytes = 0;
+        UInt64 written = 0;
+        Int32 wantWriteRetries = 0;
+        while(written < len)
+        {
+            const UInt64 remain = len - written;
+            const Int32 requestBytes = static_cast<Int32>(std::min<UInt64>(remain, 16 * 1024));
+            const Int32 ret = SSL_write(state._ssl, data + written, requestBytes);
+            if(ret > 0)
+            {
+                written += static_cast<UInt64>(ret);
+                wantWriteRetries = 0;
+                if(_FlushWbio(state, stream) != Status::Success)
+                {
+                    writeFailed = true;
+                    break;
+                }
+                continue;
+            }
+
+            const Int32 sslErr = SSL_get_error(state._ssl, ret);
+            if(sslErr == SSL_ERROR_WANT_WRITE)
+            {
+                if((_FlushWbio(state, stream) == Status::Success) && (++wantWriteRetries < 8))
+                    continue;
+                state._tlsRetryBytes = static_cast<UInt64>(requestBytes);
+                queueRange(data + written, len - written);
+                inputQueued = true;
+                break;
+            }
+            if(sslErr == SSL_ERROR_WANT_READ)
+            {
+                if(_FlushWbio(state, stream) == Status::Success)
+                {
+                    state._tlsRetryBytes = static_cast<UInt64>(requestBytes);
+                    queueRange(data + written, len - written);
+                    inputQueued = true;
+                    state._tlsWriteNeedRead = true;
+                    handledBytes = len;
+                    return Status::Success;
+                }
+                writeFailed = true;
+                break;
+            }
+            writeFailed = true;
+            break;
+        }
+
+        if(writeFailed)
+        {
+            state._pendingTlsPlain.clear();
+            state._tlsPlainOffset = 0;
+            state._tlsRetryBytes = 0;
+            state._tlsWriteNeedRead = false;
+            if(state._wbio)
+                BIO_reset(state._wbio);
+            return Status::Http_TlsFail;
+        }
+
+        if(!inputQueued)
+        {
+            const Int32 closeErr = _DriveTlsClose(state, stream);
+            if(closeErr == Status::Success)
+            {
+                handledBytes = len;
+                return Status::Success;
+            }
+            if(state._wbio)
+                BIO_reset(state._wbio);
+            return Status::Http_TlsFail;
+        }
     }
-    if(state._session && !state._pendingTlsPlain.empty())
-    if(state._tlsWriteNeedRead)
+    else
+    {
+        queueRange(data, len);
+        inputQueued = true;
+    }
+
+    if(inputQueued && state._tlsWriteNeedRead)
     {
         handledBytes = len;
         return Status::Success;
     }
+    state._tlsWriteNeedRead = false;
 
     Int32 wantWriteRetries = 0;
-    bool writeFailed = false;
     while(!state._pendingTlsPlain.empty())
     {
         auto &current = state._pendingTlsPlain.front();
@@ -838,7 +1006,7 @@ Int32 HttpProtocolStack::_WriteApplicationData(SessionStateImpl &state, const By
             continue;
         }
 
-        state._tlsRetryBytes = requestBytes;
+        state._tlsRetryBytes = static_cast<UInt64>(requestBytes);
         const Int32 sslErr = SSL_get_error(state._ssl, ret);
         if(sslErr == SSL_ERROR_WANT_WRITE)
         {
@@ -912,7 +1080,7 @@ Int32 HttpProtocolStack::_FlushWbio(SessionStateImpl &state, LibStream<_Build::T
 {
     if(!state._wbio)
         return Status::Success;
-    
+
     SmartPtr<LibStream<_Build::TL>, AutoDelMethods::Release> buffer = LibStream<_Build::TL>::NewThreadLocal_LibStream();
     buffer->Init(16384);
     for(;;)
@@ -920,7 +1088,7 @@ Int32 HttpProtocolStack::_FlushWbio(SessionStateImpl &state, LibStream<_Build::T
         const Int32 bytes = BIO_read(state._wbio, buffer->GetWriteBegin(), static_cast<Int32>(buffer->GetWritableSize()));
         if(bytes <= 0)
             break;
-        
+
         buffer->ShiftWritePos(static_cast<Int64>(bytes));
         auto len = buffer->GetReadableSize();
         Int32 err = Status::Success;
@@ -935,7 +1103,7 @@ Int32 HttpProtocolStack::_FlushWbio(SessionStateImpl &state, LibStream<_Build::T
         }
         if(err != Status::Success)
             return err;
-        
+
         buffer->ShiftReadPos(len);
         buffer->Reset(); // 已写出/投递的数据立即消费, 避免 16KB 后停止排空 WBIO
     }
@@ -970,7 +1138,7 @@ void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCod
     else
         data.AppendFormat("%s 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", version.c_str());
 
-    auto forceClose = [&]()
+    auto forceClose = [this, &state]()
     {
         if(auto *tcpPollerMgr = _pollerMgr ? _pollerMgr->GetComp<TcpPollerMgr>() : NULL)
             tcpPollerMgr->PostCloseSession(state._pollerId, 0, state._session ? state._session->GetBridge() : NULL
