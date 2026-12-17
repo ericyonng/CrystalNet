@@ -320,9 +320,12 @@ Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL
 
 Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, LibStream<_Build::TL> *stream, UInt64 &handledBytes)
 {
-    handledBytes = 0;
     if(!session || !packet || !stream)
         return Status::ParamError;
+
+    // IOCP 在同一帧内跨 packet 累计 handledBytes 并据此限制发送工作量, 本函数只能累加当前包,
+    // 失败时也只能回滚当前包新增的计数, 不能清空前序已成功编码的包.
+    const UInt64 entryHandledBytes = handledBytes;
     auto *raw = packet->GetCoder<HttpRawCoder>();
     if(packet->GetOpcode() == HttpOpcode::RawData)
     {
@@ -331,7 +334,7 @@ Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, Li
         const LibString &data = raw->GetData();
         if(!data.empty() && !stream->Write(data.data(), static_cast<Int64>(data.size())))
             return Status::Error;
-        handledBytes = data.size();
+        handledBytes += data.size();
         return Status::Success;
     }
 
@@ -421,9 +424,9 @@ Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, Li
                 const LibString head = request->SerializeHead();
                 err = writeData(reinterpret_cast<const Byte8 *>(head.data()), head.size());
                 const LibString &body = request->GetBody();
-                if((err == Status::Success) && !body.empty() && (request->GetVersion() == "HTTP/1.1"))
+                if((err == Status::Success) && chunkedRequest && (request->GetVersion() == "HTTP/1.1"))
                 {
-                    if(chunkedRequest)
+                    if(!body.empty())
                     {
                         LibString chunkHead;
                         chunkHead.AppendFormat("%llx\r\n", static_cast<UInt64>(body.size()));
@@ -431,12 +434,11 @@ Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, Li
                         if(err == Status::Success)
                             err = writeData(reinterpret_cast<const Byte8 *>(body.data()), body.size());
                         if(err == Status::Success)
-                            err = writeData(reinterpret_cast<const Byte8 *>("\r\n0\r\n\r\n"), 7);
+                            err = writeData(reinterpret_cast<const Byte8 *>("\r\n"), 2);
                     }
-                    else
-                    {
-                        err = writeData(reinterpret_cast<const Byte8 *>(body.data()), body.size());
-                    }
+                    // 空 body 也必须发送终止块, 否则对端会一直等待请求结束
+                    if(err == Status::Success)
+                        err = writeData(reinterpret_cast<const Byte8 *>("0\r\n\r\n"), 5);
                 }
                 else if((err == Status::Success) && !body.empty())
                 {
@@ -504,7 +506,7 @@ Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, Li
     {
         if(stream->GetWriteBytes() != originalWritePos)
             stream->SetWritePos(originalWritePos);
-        handledBytes = 0;
+        handledBytes = entryHandledBytes;
     }
     return err;
 }
@@ -696,19 +698,27 @@ Int32 HttpProtocolStack::PostProcessMessage(HttpMessage *message, bool bodyAllow
         || _requestGzipDecompress.load(std::memory_order_acquire);
     if(bodyAllowed && hasContentEncoding && shouldDecompress)
     {
-        // 仅支持明确的单层 gzip; 多值/多编码不支持时拒绝, 不得静默交付错误 body
-        if(!primaryEncoding || additionalEncodings || (primaryEncoding->tolower() != "gzip"))
+        // 仅支持明确的 identity 或单层 gzip; 多值/多编码不支持时拒绝, 不得静默交付错误 body
+        if(!primaryEncoding || additionalEncodings)
             return Status::Http_UnsupportedBody;
 
-        LibString inflated;
-        const auto gzipResult = HttpGzip::Decompress(message->GetBody(), inflated
-            , _maxBodyBytes.load(std::memory_order_acquire));
-        if(gzipResult != HttpGzip::Ok)
-            return (gzipResult == HttpGzip::TooLarge) ? Status::Http_BodyTooLarge : Status::Http_BadMessage;
+        const LibString normalizedEncoding = primaryEncoding->tolower();
+        if(normalizedEncoding != "identity")
+        {
+            if(normalizedEncoding != "gzip")
+                return Status::Http_UnsupportedBody;
 
-        message->SetBody(std::move(inflated));
-        message->RemoveHeader("content-encoding");
-        message->RemoveHeader("content-length");
+            LibString inflated;
+            const auto gzipResult = HttpGzip::Decompress(message->GetBody(), inflated
+                , _maxBodyBytes.load(std::memory_order_acquire));
+            if(gzipResult != HttpGzip::Ok)
+                return (gzipResult == HttpGzip::TooLarge) ? Status::Http_BodyTooLarge : Status::Http_BadMessage;
+
+            message->SetBody(std::move(inflated));
+            message->RemoveHeader("content-encoding");
+            message->RemoveHeader("content-length");
+        }
+        // identity 表示未编码: body/Content-Length 原样保留, 后续仍可按 Content-Type 做参数解析
     }
     // 服务端保留原始压缩 body 验签时, 不对二进制压缩体做 query/form/JSON 参数预解析
     if(hasContentEncoding && !shouldDecompress)
@@ -1133,6 +1143,8 @@ void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCod
     LibString data;
     if(errCode == Status::Http_BodyTooLarge)
         data.AppendFormat("%s 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", version.c_str());
+    else if(errCode == Status::Http_UnsupportedBody)
+        data.AppendFormat("%s 415 Unsupported Media Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", version.c_str());
     else if(errCode == Status::Http_HeaderTooLarge)
         data.AppendFormat("%s 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", version.c_str());
     else

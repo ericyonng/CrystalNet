@@ -52,6 +52,7 @@ KERNEL_BEGIN
 {
 #ifdef ENABLE_TEST_SERVICE
 std::atomic<Int32> g_httpForceCloseCount{0};
+std::atomic_bool g_httpFailNextRequestSend{false};
 #endif
 
 }
@@ -97,6 +98,11 @@ void HttpSessionBridge::Release()
 Int32 HttpSessionBridge::GetForceCloseCountForTest()
 {
     return g_httpForceCloseCount.load(std::memory_order_acquire);
+}
+
+void HttpSessionBridge::FailNextRequestSendForTest()
+{
+    g_httpFailNextRequestSend.store(true, std::memory_order_release);
 }
 #endif
 
@@ -367,6 +373,44 @@ bool HttpSessionBridge::SendHttpMsg(UInt64 sessionId, HttpMessage *message)
     return true;
 }
 
+bool HttpSessionBridge::TrySendRequest(UInt64 sessionId, HttpRequest *request)
+{
+    if(!request)
+    {
+        CLOG_ERROR("send a null http request session id:%llu", sessionId);
+        return false;
+    }
+    if(UNLIKELY(!_tcpPollerMgr))
+    {
+        CLOG_ERROR("have no tcp poller mgr, session id:%llu, request:%p", sessionId, request);
+        return false;
+    }
+
+    auto sessionInfo = GetSessionInfo(sessionId);
+    if(!sessionInfo)
+    {
+        CLOG_DEBUG("session is not exists, session id:%llu, request:%p", sessionId, request);
+        return false;
+    }
+
+#ifdef ENABLE_TEST_SERVICE
+    if(g_httpFailNextRequestSend.exchange(false, std::memory_order_acq_rel))
+        return false;
+#endif
+
+    auto *packet = LibPacket::New_LibPacket();
+    if(UNLIKELY(!packet))
+    {
+        CLOG_ERROR("create http request packet fail session id:%llu, request:%p", sessionId, request);
+        return false;
+    }
+    packet->SetSessionId(sessionId);
+    packet->SetOpcode(HttpOpcode::Message);
+    packet->SetCoder(request);
+    _tcpPollerMgr->PostSend(sessionInfo->_pollerId, sessionId, packet);
+    return true;
+}
+
 bool HttpSessionBridge::SendContinue(UInt64 sessionId)
 {
     auto sessionInfo = GetSessionInfo(sessionId);
@@ -405,6 +449,10 @@ void HttpSessionBridge::CloseSession(UInt64 sessionId, Int64 delayMs)
 
     auto sessionInfo = GetSessionInfo(sessionId);
     if(!sessionInfo)
+        return;
+
+    // graceful close 已接管发送排空与关闭顺序, 后续重复 close 不得越过它提前断连
+    if(_closingSessions.find(sessionId) != _closingSessions.end())
         return;
     
     if(sessionInfo->_isLinker)

@@ -622,12 +622,13 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
     // Session 生命周期定时器与 handler 独立, 这里不得暂停或重排它
     // handler 执行超时: 回 504 并关闭会话; handler 协程无法强杀, 其结果丢弃
     const LibString requestVersion = request->GetVersion();
+    const Int32 requestMethod = request->GetMethod();
     if(_handlerTimeoutMs > 0)
     {
         auto *timer = LibTimer::NewThreadLocal_LibTimer(_ownerPoller->GetTimerMgr());
         if(LIKELY(timer))
         {
-            timer->SetTimeOutHandler([this, context, timer, requestVersion](LibTimer *) mutable
+            timer->SetTimeOutHandler([this, context, timer, requestVersion, requestMethod](LibTimer *) mutable
             {
                 if(context->_handlerTimer == timer)
                     context->_handlerTimer = NULL;
@@ -657,6 +658,8 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
                 timeoutRes->SetStatusCode(HttpStatusCode::GatewayTimeout);
                 timeoutRes->SetHeader("Content-Type", "text/plain; charset=utf-8");
                 timeoutRes->SetBody("504 Gateway Timeout");
+                // HEAD 只保留 Content-Length 等元数据, 不得在线上发送响应内容
+                timeoutRes->SetSuppressBody(requestMethod == HttpMethodType::Head);
                 timeoutRes->SetKeepAlive(false);
 
                 auto *bridge = GetComp<HttpSessionBridge>();
@@ -930,7 +933,11 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
         context->_closed = true;
         if(_closing)
             bridge->CloseSessionGracefully(context->_sessionId, _closeCheckIntervalMs, _closeMaxWaitMs);
+        else if(sendOk)
+            // 正常响应先入队, 再由 graceful drain 按实际发送进度关闭; 1ms检查替代固定100ms驻留
+            bridge->CloseSessionGracefully(context->_sessionId, 1, _closeMaxWaitMs);
         else
+            // 发送失败不能假设响应已入队, 保留独立的延迟兜底关闭路径
             bridge->CloseSession(context->_sessionId, 100);
     }
     else

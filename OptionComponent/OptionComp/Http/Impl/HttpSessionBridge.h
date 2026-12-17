@@ -91,6 +91,8 @@ public:
     Int32 GetPendingCloseTaskCount() const;
     Int32 GetPendingIoTaskCount() const;
     bool SendHttpMsg(UInt64 sessionId, HttpMessage *message);
+    // 客户端请求专用: 成功投递才转移 request 所有权; 失败时调用方仍持有原请求, 可决定重试或释放
+    bool TrySendRequest(UInt64 sessionId, HttpRequest *request);
     bool SendContinue(UInt64 sessionId);
     bool StartTlsClient(UInt64 sessionId, const LibString &host);
     void CloseSession(UInt64 sessionId, Int64 delayMs = 0);
@@ -99,6 +101,8 @@ public:
     void CloseAllSessions(bool graceful, Int64 checkIntervalMs = 5000, Int64 maxWaitMs = 120000);
 #ifdef ENABLE_TEST_SERVICE
     static Int32 GetForceCloseCountForTest();
+    // 让下一次客户端请求在投递前失败且不消费请求, 用于验证未发送重试保留原对象
+    static void FailNextRequestSendForTest();
 #endif
     void CloseProtocolStack();
     void ClearHandlers();

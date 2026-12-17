@@ -143,7 +143,7 @@ auto listen2 = co_await server->AddListen("https://127.0.0.1:18443");
 - 服务端容量与生命周期：`SetMaxSessionCount(n)`（0=不限，超限新连接直接关闭）、`SetSessionLifetime(ms)`（单 Session 总生命周期，默认 30s，可显式调大，启动时只调度一次，收包、完整请求和 handler 均不续期，0=不限，只影响之后建立的会话）、`SetHandlerTimeout(ms)`（0=关闭，超时回 504 并关会话，handler 协程无法强杀、结果丢弃；每请求即时生效）。
 - 路由：精确匹配 + 以 `*` 结尾的前缀路由（如 `/static/*`）；路径存在但方法不匹配返回 405 + `Allow`。请求路径在解析时做 percent-decode（不把 `%2F` 解成分隔符）、折叠 `./..` 与 `//`，越出根返回 400。
 - 流式响应：`res->SetChunked(true); res->SetBodyStream(producer)`（`producer` 每次产出一块，空块结束），组件按 chunked 分块发送；无背压控制。
-- gzip 请求体：服务端默认对 `Content-Encoding: gzip` 的请求体自动解压（解压上限 = `maxBodyBytes`）；需要按原始压缩报文验签时调用 `SetRequestGzipDecompress(false)`。响应自动压缩用 `SetResponseGzipMinBytes`（默认关）。
+- 内容编码：`identity` 原样通过；服务端默认对 `Content-Encoding: gzip` 的请求体自动解压（解压上限 = `maxBodyBytes`），客户端自动解压 gzip 响应；不支持的多值/多编码或其他编码明确拒绝，服务端返回 415。需要按原始压缩报文验签时调用 `SetRequestGzipDecompress(false)`。响应自动压缩用 `SetResponseGzipMinBytes`（默认关）。
 
 ### 3.2 关闭与退出契约
 
@@ -453,6 +453,7 @@ client->Release();
 | ✅ | Session 一次性生命周期（已完成） | Start 时仅 Schedule 一次，默认 30s，可按需显式调大；收包、完整请求、Keep-Alive、handler 均不续期，到期只关闭当前 Session |
 | ✅ | TLS 收发缓冲回卷（已完成） | `SSL_read` 明文缓冲与 `_FlushWbio` 密文缓冲每段消费后 `Reset()`，单次超过 16KB 不再截断 |
 | P2 | 减少每请求字符串构造 | 路由 key `AppendFormat`、池 key、`GetHeader` 的 `StripCrlf+tolower` |
+| P2（暂缓） | 降低单 waiter `CoLocker` 分配成本 | 当前每个结果等待器默认创建 16 个 `std::atomic<CoLockerInfo *>` 小对象；HTTPS 新连接另有握手等待器，origin 排队还会再增加一个。后续确认单 waiter 语义后改为 `waiterLimit=1` 或更轻量等待器，并用分配基准验证；本轮不修改通用 `CoLocker` |
 
 ### 12.2 功能
 

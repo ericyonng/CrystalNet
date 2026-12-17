@@ -53,6 +53,8 @@ public:
     bool IsCompleted() const;
 
 public:
+    using HeaderSnapshot = std::vector<std::pair<LibString, LibString>>;
+
     SmartPtr<HttpRequest, AutoDelMethods::Release> _request;
     HttpUrl _url;
     LibString _poolKey;
@@ -74,6 +76,12 @@ public:
     bool _reusable = false;
     // 本次请求复用了池会话(发送失败时上层可换新连接重试一次)
     bool _reusedSession = false;
+    // 整个 Request 协程共享一次池失效重试预算; 已用完后不再为重试创建快照
+    bool _allowPoolRetry = true;
+    // 仅在 owner 线程、真正发送前按需捕获; 未发送失败由 _request 保留原对象, 不依赖快照
+    bool _replayCaptured = false;
+    LibString _replayBody;
+    HeaderSnapshot _replayHeaders;
     // Shutdown 完成 pending 后禁止 Request 再进入重试/重定向循环
     bool _allowFollow = true;
     HttpResult _result;

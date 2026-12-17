@@ -214,8 +214,8 @@ namespace
 
     LibString ReadMultipartToken(const LibString &value);
 
-    // 解析 Content-Disposition 的某个参数(name/filename/filename*): 按 ';' 分段(引号内不切), key 完全匹配
-    bool ReadDispositionParam(const LibString &value, const char *paramName, LibString &out)
+    // 解析 Content-Type/Content-Disposition 参数(boundary/name/filename 等): 按 ';' 分段(引号内不切), key 完全匹配
+    bool ReadMultipartParam(const LibString &value, const char *paramName, LibString &out)
     {
         const LibString lowerName = LibString(paramName).tolower();
         const UInt64 size = value.size();
@@ -373,10 +373,10 @@ bool HttpRequest::ParseMultipart(std::vector<FormPart> &parts) const
             const LibString headerValue = line.substr(colonPos + 1);
             if(headerName == "content-disposition")
             {
-                ReadDispositionParam(headerValue, "name", part._name);
+                ReadMultipartParam(headerValue, "name", part._name);
 
                 LibString fileNameExt;
-                if(ReadDispositionParam(headerValue, "filename*", fileNameExt))
+                if(ReadMultipartParam(headerValue, "filename*", fileNameExt))
                 {
                     // RFC5987: charset'lang'percent-encoded
                     const auto firstQuote = fileNameExt.find('\'');
@@ -387,7 +387,7 @@ bool HttpRequest::ParseMultipart(std::vector<FormPart> &parts) const
                 }
                 else
                 {
-                    ReadDispositionParam(headerValue, "filename", part._fileName);
+                    ReadMultipartParam(headerValue, "filename", part._fileName);
                 }
             }
             else if(headerName == "content-type")
@@ -499,11 +499,11 @@ bool HttpRequest::ExtractMultipartFields(std::map<LibString, LibString> &out) co
                 continue;
 
             const LibString headerValue = line.substr(colonPos + 1);
-            ReadDispositionParam(headerValue, "name", name);
+            ReadMultipartParam(headerValue, "name", name);
             LibString fileName;
             LibString fileNameExt;
-            if(ReadDispositionParam(headerValue, "filename*", fileNameExt)
-                || ReadDispositionParam(headerValue, "filename", fileName))
+            if(ReadMultipartParam(headerValue, "filename*", fileNameExt)
+                || ReadMultipartParam(headerValue, "filename", fileName))
             {
                 isFile = true;
             }
@@ -653,15 +653,33 @@ Int32 HttpRequest::ValidatePendingFormPayload() const
 
     const auto *contentType = GetHeader("content-type");
     if(!contentType)
-        return Status::Success;
+    {
+        if(_files.empty())
+            return Status::Success;
+        CLOG_ERROR("http multipart form requires content type with boundary method:%d path:%s", _method, _path.c_str());
+        return Status::ParamError;
+    }
 
     const char *expected = _files.empty() ? "application/x-www-form-urlencoded" : "multipart/form-data";
-    if(MatchMediaType(*contentType, expected))
+    if(!MatchMediaType(*contentType, expected))
+    {
+        CLOG_ERROR("http form payload content-type mismatch method:%d path:%s expected:%s actual:%s"
+            , _method, _path.c_str(), expected, contentType->c_str());
+        return Status::ParamError;
+    }
+
+    if(_files.empty())
         return Status::Success;
 
-    CLOG_ERROR("http form payload content-type mismatch method:%d path:%s expected:%s actual:%s"
-        , _method, _path.c_str(), expected, contentType->c_str());
-    return Status::ParamError;
+    // body 始终使用内部 _boundary 构造; 调用方覆盖 Content-Type 时必须声明同一个值
+    LibString declaredBoundary;
+    if(!ReadMultipartParam(*contentType, "boundary", declaredBoundary) || (declaredBoundary != _boundary))
+    {
+        CLOG_ERROR("http multipart boundary mismatch method:%d path:%s expected:%s actual:%s"
+            , _method, _path.c_str(), _boundary.c_str(), declaredBoundary.c_str());
+        return Status::ParamError;
+    }
+    return Status::Success;
 }
 
 LibString HttpRequest::BuildMultipartBody() const

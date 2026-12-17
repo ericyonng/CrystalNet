@@ -33,8 +33,12 @@
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 #include <OptionComp/Http/Impl/HttpParser.h>
 #include <OptionComp/Http/Impl/HttpProtocolStack.h>
+#include <OptionComp/Http/Impl/HttpClient.h>
 #include <OptionComp/Http/Impl/HttpSessionStateComp.h>
 #include <OptionComp/Http/Impl/SessionStateImpl.h>
+#include <OptionComp/Http/HttpRawCoder.h>
+#include <kernel/comp/NetEngine/LibPacket.h>
+#include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
 #include <kernel/comp/Coroutines/Runner.h>
 #include <kernel/comp/Coroutines/CoDelay.h>
 #include <kernel/comp/thread/LibEventLoopThread.h>
@@ -296,7 +300,11 @@ namespace
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
         }
         CloseTestTcp(sock);
-        co_return found && (!waitForClose || peerClosed);
+        const bool exchanged = found && (!waitForClose || peerClosed);
+        if(!exchanged)
+            std::printf("[RAWASYNCDIAG] sent=%llu found:%d peerClosed:%d response=%s\n"
+                , static_cast<unsigned long long>(sent), found ? 1 : 0, peerClosed ? 1 : 0, response.c_str());
+        co_return exchanged;
     }
 
     // 裸 TLS 握手后发畸形请求, 验证服务端能回 400
@@ -670,6 +678,15 @@ namespace
             CheckTrue(nulPathErr == Status::Http_BadMessage, "parser rejects percent-encoded nul path");
             if(nulPathMsg)
                 nulPathMsg->Release();
+        }
+        {
+            // RFC remove_dot_segments: 末尾 "." / ".." 移除后仍表示目录, 必须保留尾斜杠
+            KERNEL_NS::LibString normalizedDot;
+            KERNEL_NS::LibString normalizedDotDot;
+            const bool dotOk = KERNEL_NS::HttpParser::NormalizePath("/a/.", normalizedDot);
+            const bool dotDotOk = KERNEL_NS::HttpParser::NormalizePath("/a/b/..", normalizedDotDot);
+            CheckTrue(dotOk && (normalizedDot == "/a/"), "path normalization preserves trailing slash after final dot");
+            CheckTrue(dotDotOk && (normalizedDotDot == "/a/"), "path normalization preserves trailing slash after final dot dot");
         }
         {
             // multipart: name 与 filename 顺序无关; filename* 走 RFC5987 解码
@@ -1135,6 +1152,38 @@ namespace
                 , "multiple content encodings are explicitly rejected");
         }
         {
+            KERNEL_NS::HttpProtocolStack stack(KERNEL_NS::HttpStackMode::Client);
+            KERNEL_NS::HttpResponse response;
+            response.SetHeader("Content-Encoding", "identity");
+            response.SetHeader("Content-Length", "8");
+            response.SetHeader("Content-Type", "text/plain");
+            response.SetBody("raw-body");
+            CheckTrue((stack.PostProcessMessage(&response) == Status::Success)
+                && (response.GetBody() == "raw-body")
+                && response.GetHeader("content-encoding") && (*response.GetHeader("content-encoding") == "identity")
+                && response.GetHeader("content-length") && (*response.GetHeader("content-length") == "8")
+                , "single identity preserves body and representation length");
+        }
+        {
+            KERNEL_NS::HttpProtocolStack stack(KERNEL_NS::HttpStackMode::Client);
+            KERNEL_NS::HttpResponse response;
+            KERNEL_NS::LibString compressed;
+            CheckTrue(KERNEL_NS::HttpGzip::Compress("case-gzip", compressed), "uppercase gzip fixture compressed");
+            response.SetHeader("Content-Encoding", "GZIP");
+            response.SetBody(compressed);
+            CheckTrue((stack.PostProcessMessage(&response) == Status::Success)
+                && (response.GetBody() == "case-gzip") && !response.GetHeader("content-encoding")
+                , "content encoding token is case insensitive");
+        }
+        {
+            KERNEL_NS::HttpProtocolStack stack(KERNEL_NS::HttpStackMode::Client);
+            KERNEL_NS::HttpResponse response;
+            response.SetHeader("Content-Encoding", "br");
+            response.SetBody("unsupported");
+            CheckTrue(stack.PostProcessMessage(&response) == Status::Http_UnsupportedBody
+                , "unknown content encoding is rejected explicitly");
+        }
+        {
             KERNEL_NS::HttpResponse response;
             response.SetVersion("HTTP/1.0");
             response.SetChunked(true);
@@ -1147,6 +1196,44 @@ namespace
                 && (raw.find("Transfer-Encoding") == KERNEL_NS::LibString::npos)
                 && (raw.find("Content-Length: 3") != KERNEL_NS::LibString::npos)
                 && (raw.find("0\r\n") == KERNEL_NS::LibString::npos), "http1.0 encode uses content length framing");
+        }
+        {
+            // IOCP 会把同一帧的前序累计值传入后续 packet; RawData 分支也必须只累加当前包
+            auto *session = KERNEL_NS::LibSession::NewThreadLocal_LibSession(1, false, true);
+            if(!session)
+            {
+                CheckTrue(false, "create session for packets to bin accumulation test");
+            }
+            else
+            {
+                KERNEL_NS::HttpProtocolStack stack(KERNEL_NS::HttpStackMode::Client);
+                KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> stream;
+                stream.Init(64);
+                UInt64 handledBytes = 5;
+
+                auto *firstPacket = KERNEL_NS::LibPacket::New_LibPacket();
+                firstPacket->SetOpcode(KERNEL_NS::HttpOpcode::RawData);
+                firstPacket->SetCoder(KERNEL_NS::HttpRawCoder::Create("ab", 2));
+                const Int32 firstErr = stack.PacketsToBin(session, firstPacket, &stream, handledBytes);
+                KERNEL_NS::LibPacket::Delete_LibPacket(firstPacket);
+
+                auto *secondPacket = KERNEL_NS::LibPacket::New_LibPacket();
+                secondPacket->SetOpcode(KERNEL_NS::HttpOpcode::RawData);
+                secondPacket->SetCoder(KERNEL_NS::HttpRawCoder::Create("cde", 3));
+                const Int32 secondErr = stack.PacketsToBin(session, secondPacket, &stream, handledBytes);
+                KERNEL_NS::LibPacket::Delete_LibPacket(secondPacket);
+
+                auto *badPacket = KERNEL_NS::LibPacket::New_LibPacket();
+                badPacket->SetOpcode(KERNEL_NS::HttpOpcode::RawData);
+                const Int32 badErr = stack.PacketsToBin(session, badPacket, &stream, handledBytes);
+                KERNEL_NS::LibPacket::Delete_LibPacket(badPacket);
+
+                const KERNEL_NS::LibString raw(stream.GetReadBegin(), stream.GetReadableSize());
+                CheckTrue((firstErr == Status::Success) && (secondErr == Status::Success)
+                    && (badErr == Status::ParamError) && (handledBytes == 10) && (raw == "abcde")
+                    , "packets to bin preserves prior frame handled bytes");
+                KERNEL_NS::LibSession::DeleteThreadLocal_LibSession(session);
+            }
         }
         {
             KERNEL_NS::LibString gzip;
@@ -1355,6 +1442,49 @@ namespace
             // 303 改 GET
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/redir303"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "GET", "303 redirect downgrades to get");
+        }
+        {
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/redir303-entity");
+            req->SetBody(GzipEncodeForTest("payload"));
+            req->SetHeader("Content-Type", "application/octet-stream");
+            req->SetHeader("Content-Encoding", "gzip");
+            req->SetHeader("Content-MD5", "old-md5");
+            req->SetHeader("Digest", "sha-256=old");
+            req->SetHeader("Content-Digest", "sha-256=old");
+            req->SetHeader("X-Sign-Input", "preserved");
+            auto res = co_await client->Request(req);
+            const auto isCleared = [&res](const char *name)
+            {
+                const auto *value = res.GetHeader(name);
+                return value && (*value == "0");
+            };
+            CheckTrue(res._errCode == Status::Success && res._hasResponse && res.GetBody().empty()
+                && isCleared("x-has-content-type") && isCleared("x-has-content-encoding")
+                && isCleared("x-has-content-md5") && isCleared("x-has-digest") && isCleared("x-has-content-digest")
+                && res.GetHeader("x-sign-input") && (*res.GetHeader("x-sign-input") == "preserved")
+                , "303 without body drops stale representation and digest headers");
+        }
+        {
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/redir307-entity");
+            req->SetBody(GzipEncodeForTest("payload"));
+            req->SetHeader("Content-Type", "application/octet-stream");
+            req->SetHeader("Content-Encoding", "gzip");
+            req->SetHeader("Content-MD5", "old-md5");
+            req->SetHeader("Digest", "sha-256=old");
+            req->SetHeader("Content-Digest", "sha-256=old");
+            req->SetHeader("X-Sign-Input", "preserved");
+            auto res = co_await client->Request(req);
+            const auto isPresent = [&res](const char *name)
+            {
+                const auto *value = res.GetHeader(name);
+                return value && (*value == "1");
+            };
+            // 服务端 gzip 后处理会在 handler 前删除 Content-Encoding; 其余表示/摘要头必须随 307 保留
+            CheckTrue(res._errCode == Status::Success && res._hasResponse && (res.GetBody() == "payload")
+                && isPresent("x-has-content-type")
+                && res.GetHeader("x-has-content-encoding") && (*res.GetHeader("x-has-content-encoding") == "0")
+                && isPresent("x-has-content-md5") && isPresent("x-has-digest") && isPresent("x-has-content-digest")
+                , "307 with body preserves representation and digest headers");
         }
         {
             // gzip 解压超过 maxBodyBytes: 按错误结束(防 zip bomb)
@@ -2107,6 +2237,14 @@ namespace
             co_return;
         });
 
+        server->Get("/identity-response", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetHeader("Content-Type", "text/plain; charset=utf-8");
+            res->SetHeader("Content-Encoding", "identity");
+            res->SetBody("identity-response");
+            co_return;
+        });
+
         server->Get("/static/*", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
         {
             res->SetBody("static");
@@ -2143,6 +2281,46 @@ namespace
         {
             res->SetStatusCode(303);
             res->SetHeader("Location", "/method-echo");
+            co_return;
+        });
+
+        server->Post("/redir303-entity", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(303);
+            res->SetHeader("Location", "/entity-headers");
+            co_return;
+        });
+        server->Post("/redir307-entity", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            res->SetStatusCode(307);
+            res->SetHeader("Location", "/entity-headers");
+            co_return;
+        });
+        {
+            auto entityHeaders = [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+            {
+                static const char *s_sourceHeaders[] =
+                {
+                    "content-type", "content-encoding", "content-md5", "digest", "content-digest"
+                };
+                static const char *s_resultHeaders[] =
+                {
+                    "X-Has-Content-Type", "X-Has-Content-Encoding", "X-Has-Content-MD5", "X-Has-Digest", "X-Has-Content-Digest"
+                };
+                for(UInt64 idx = 0; idx < (sizeof(s_sourceHeaders) / sizeof(s_sourceHeaders[0])); ++idx)
+                    res->SetHeader(s_resultHeaders[idx], req->GetHeader(s_sourceHeaders[idx]) ? "1" : "0");
+                if(const auto *signInput = req->GetHeader("x-sign-input"))
+                    res->SetHeader("X-Sign-Input", *signInput);
+                res->SetBody(req->GetBody());
+                co_return;
+            };
+            server->Route(KERNEL_NS::HttpMethodType::Get, "/entity-headers", entityHeaders);
+            server->Route(KERNEL_NS::HttpMethodType::Post, "/entity-headers", entityHeaders);
+        }
+        server->Route(KERNEL_NS::HttpMethodType::Head, "/head-hang", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
+        {
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(500));
+            res->SetBody("head-hang-done");
             co_return;
         });
 
@@ -2935,6 +3113,18 @@ namespace
                 , "head stream keeps chunked metadata without chunks");
         }
         {
+            server->SetHandlerTimeout(50);
+            KERNEL_NS::LibString response;
+            const bool exchanged = co_await RawExchangeAsync(18080, "HEAD /head-hang HTTP/1.1\r\nHost:x\r\n\r\n"
+                , response, "HTTP/1.1 504", true);
+            server->SetHandlerTimeout(0);
+            const auto headerEnd = response.find("\r\n\r\n");
+            const bool noBody = (headerEnd != KERNEL_NS::LibString::npos) && (response.size() == headerEnd + 4);
+            if(!noBody)
+                std::printf("[HEAD_TIMEOUT_DIAG] raw:%s\n", response.c_str());
+            CheckTrue(exchanged && noBody, "head handler timeout omits response body");
+        }
+        {
             const std::string bigValue(70 * 1024, 'a');
             KERNEL_NS::LibString request = "GET /hello HTTP/1.1\r\nHost:x\r\nX-Big: ";
             request.AppendData(bigValue.data(), bigValue.size());
@@ -3560,6 +3750,33 @@ namespace
         }
         {
             auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            req->AddFormFile("file", "a.txt", "text/plain", "file-data");
+            req->SetHeader("Content-Type", "multipart/form-data; boundary=another-boundary");
+            auto res = co_await client->Request(req);
+            CheckTrue(res._errCode == Status::ParamError, "multipart rejects boundary different from generated body");
+        }
+        {
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            req->AddFormFile("file", "a.txt", "text/plain", "file-data");
+            const auto *generatedContentType = req->GetHeader("content-type");
+            const auto boundaryPos = generatedContentType ? generatedContentType->find("boundary=") : KERNEL_NS::LibString::npos;
+            if(!generatedContentType || (boundaryPos == KERNEL_NS::LibString::npos))
+            {
+                CheckTrue(false, "multipart generated content type contains boundary");
+                req->Release();
+            }
+            else
+            {
+                const KERNEL_NS::LibString boundary = generatedContentType->substr(boundaryPos + 9);
+                req->SetHeader("Content-Type", KERNEL_NS::LibString().AppendFormat(
+                    "Multipart/Form-Data; charset=UTF-8; boundary=\"%s\"", boundary.c_str()));
+                auto res = co_await client->Request(req);
+                CheckTrue(res._errCode == Status::Success && (res.GetBody().find("file-data") != KERNEL_NS::LibString::npos)
+                    , "multipart accepts equivalent quoted boundary with extra parameters");
+            }
+        }
+        {
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
             req->SetBody("raw-body");
             req->AddParam("a", "1");
             auto res = co_await client->Request(req);
@@ -3734,6 +3951,22 @@ namespace
             CheckTrue(res._errCode == Status::Success && res.GetStatusCode() == 405, "path exists but method not allowed returns 405");
         }
         {
+            auto *emptyChunked = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            emptyChunked->SetChunked(true);
+            emptyChunked->SetTimeoutMs(500);
+            auto res = co_await client->Request(emptyChunked);
+            CheckTrue(res._errCode == Status::Success && res.GetBody().empty()
+                , "empty chunked request sends terminal chunk");
+        }
+        {
+            auto *emptyChunkedByHeader = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            emptyChunkedByHeader->SetHeader("Transfer-Encoding", "chunked");
+            emptyChunkedByHeader->SetTimeoutMs(500);
+            auto res = co_await client->Request(emptyChunkedByHeader);
+            CheckTrue(res._errCode == Status::Success && res.GetBody().empty()
+                , "empty chunked request by header sends terminal chunk");
+        }
+        {
             auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/a/../hello"));
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "request path normalized before routing");
         }
@@ -3831,6 +4064,27 @@ namespace
             CheckTrue(res._errCode == Status::Success && res.GetBody() == "gzip-req-body", "server inflates gzip request body");
         }
         {
+            auto *req = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            req->SetHeader("Content-Encoding", "identity");
+            req->SetBody("identity-request");
+            auto res = co_await client->Request(req);
+            CheckTrue((res._errCode == Status::Success) && (res.GetBody() == "identity-request")
+                , "server accepts single identity request body");
+        }
+        {
+            auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/identity-response"));
+            CheckTrue((res._errCode == Status::Success) && (res.GetBody() == "identity-response")
+                && res.GetHeader("content-encoding") && (*res.GetHeader("content-encoding") == "identity")
+                , "client accepts single identity response body");
+        }
+        {
+            KERNEL_NS::LibString response;
+            const bool exchanged = co_await RawExchangeAsync(18080
+                , "POST /echo HTTP/1.1\r\nHost:x\r\nContent-Encoding: br\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbr?"
+                , response, "415 Unsupported Media Type");
+            CheckTrue(exchanged, "unsupported content encoding gets 415 before close");
+        }
+        {
             // keep-alive 池: 连续请求复用同一会话
             const Int32 beforeReuse = client->GetReusedSessionCountForTest();
             for(Int32 idx = 0; idx < 3; ++idx)
@@ -3839,6 +4093,37 @@ namespace
                 CheckTrue(res._errCode == Status::Success && res.GetBody() == "hello", "keep-alive pooled request");
             }
             CheckTrue(client->GetReusedSessionCountForTest() > beforeReuse, "keep-alive reuses pooled session");
+        }
+        {
+            // 快照按当前 hop 的真实重放需求生成, 不能因开启连接池而对所有请求复制 body/header
+            auto snapshotClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            snapshotClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            snapshotClient->SetPoolIdleTimeout(60000);
+            snapshotClient->SetKeepAlivePool(true);
+            snapshotClient->Init();
+
+            auto *firstPost = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            firstPost->SetBody("snapshot-body");
+            const auto firstPostRes = co_await snapshotClient->Request(firstPost);
+            CheckTrue((firstPostRes._errCode == Status::Success) && (firstPostRes.GetBody() == "snapshot-body")
+                && (KERNEL_NS::KernelCastTo<KERNEL_NS::HttpClient>(snapshotClient)->GetReplaySnapshotCountForTest() == 0)
+                , "new pooled connection does not capture replay snapshot");
+
+            auto *secondPost = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            secondPost->SetBody("snapshot-body");
+            KERNEL_NS::HttpSessionBridge::FailNextRequestSendForTest();
+            const auto secondPostRes = co_await snapshotClient->Request(secondPost);
+            CheckTrue((secondPostRes._errCode == Status::Success) && (secondPostRes.GetBody() == "snapshot-body")
+                && (snapshotClient->GetReusedSessionCountForTest() == 1)
+                && (KERNEL_NS::KernelCastTo<KERNEL_NS::HttpClient>(snapshotClient)->GetReplaySnapshotCountForTest() == 0)
+                , "unsent pooled post retries original request without replay snapshot");
+
+            const auto getRes = co_await snapshotClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue((getRes._errCode == Status::Success) && (getRes.GetBody() == "hello")
+                && (snapshotClient->GetReusedSessionCountForTest() == 2)
+                && (KERNEL_NS::KernelCastTo<KERNEL_NS::HttpClient>(snapshotClient)->GetReplaySnapshotCountForTest() == 1)
+                , "retryable reused request captures replay snapshot on demand");
+            co_await snapshotClient->Shutdown();
         }
         {
             // keep-alive 池空闲超时回收

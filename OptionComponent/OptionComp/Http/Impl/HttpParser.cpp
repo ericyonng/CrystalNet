@@ -370,8 +370,12 @@ bool HttpParser::NormalizePath(std::string_view path, LibString &out)
         idx += 2;
     }
 
+    // 末尾 "." / ".." 被移除后仍表示目录, RFC remove_dot_segments 会保留尾斜杠
+    const bool finalDotSegment = (segment == ".") || (segment == "..");
     if(!flushSegment())
         return false;
+    if(finalDotSegment)
+        trailingSlash = true;
 
     if(normalized.empty())
     {

@@ -75,6 +75,8 @@ public:
     void SetPoolMaxIdlePerHost(Int32 maxIdlePerHost) override;
     Int32 GetPooledSessionCountForTest() const override;
     Int32 GetReusedSessionCountForTest() const override;
+    // 具体实现测试观测, 不扩大 IHttpClient 的虚函数表
+    Int32 GetReplaySnapshotCountForTest() const { return _replaySnapshotCountForTest; }
     Int32 SetTlsClientCert(const LibString &certFile, const LibString &keyFile) override;
     void SetFollowRedirects(bool enable) override;
 
@@ -104,6 +106,8 @@ private:
         , const LibString &clientCertFile, const LibString &clientKeyFile);
     void _CleanupFailedInit(bool bridgeInited);
     CoTask<void> _DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending);
+    // 只在当前 hop 可能需要重试/重定向时捕获重放数据, 必须在 owner 线程且请求所有权尚未转移时调用
+    void _CaptureReplaySnapshot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> &pending);
     LibString _MakePoolKey(const HttpUrl &url) const;
     bool _TakeIdleSession(const LibString &key, UInt64 &sessionId, UInt64 &pollerId);
     void _ReturnIdleSession(const LibString &key, UInt64 sessionId, UInt64 pollerId);
@@ -161,6 +165,7 @@ private:
     Int64 _poolIdleTimeoutMs = 55000;
     Int32 _poolMaxIdlePerHost = 8;
     Int32 _reusedSessionCount = 0;
+    Int32 _replaySnapshotCountForTest = 0;
     LibTimer *_poolSweepTimer = NULL;
     std::unordered_map<LibString, std::vector<HttpIdleSession>> _idleSessions;
     std::unordered_map<UInt64, LibString> _idleSessionKeys;

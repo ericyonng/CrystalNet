@@ -47,7 +47,7 @@ namespace
 
     // 定义在下方匿名命名空间, 这里前置声明供 Request 使用
     HttpRequest *BuildFollowRequest(Int32 method, const HttpUrl &url
-        , const LibString &body, const HttpHeaderSnapshot &headers, bool keepBody, bool sameOrigin);
+        , LibString &body, const HttpHeaderSnapshot &headers, bool keepBody, bool sameOrigin);
     Int32 ResolveRedirectUrl(const HttpUrl &current, const LibString &location, HttpUrl &out);
     bool IsRetryableMethod(Int32 method);
 }
@@ -337,6 +337,9 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
     // 未决请求: 最多跟随 5 次重定向; 池会话失效时换新连接重试一次
     Int32 redirectCount = 0;
     bool retriedAfterPoolFailure = false;
+    // 未发送失败的请求保留原始对象与已解析 URL, 重试时无需复制 body/header 或重复物化表单
+    bool reusePreparedRequest = false;
+    HttpUrl preparedUrl;
     const Int64 requestTimeoutMs = (req->GetTimeoutMs() > 0) ? req->GetTimeoutMs() : _timeout.GetTotalMilliSeconds();
     const Int64 requestDeadlineMs = LibTime::NowMilliTimestamp() + requestTimeoutMs;
     for(;;)
@@ -348,37 +351,32 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         }
 
         const Int32 curMethod = req->GetMethod();
-        // 网络包独占原请求, 仅在需要重定向/池失效重试时才保留快照
-        const bool needFollowSnapshot = _followRedirects || _keepAlivePool;
-        LibString curBody;
-        const bool buildFormBody = req->GetBody().empty()
-            && ((curMethod == HttpMethodType::Post) || (curMethod == HttpMethodType::Put) || (curMethod == HttpMethodType::Patch));
-        if(buildFormBody)
-        {
-            LibString generatedBody = req->BuildFormBody();
-            if(needFollowSnapshot && !generatedBody.empty())
-                curBody = generatedBody;
-            if(!generatedBody.empty() && (req->GetHeader("content-type") == NULL))
-                req->SetHeader("Content-Type", "application/x-www-form-urlencoded");
-            req->SetBody(std::move(generatedBody));
-        }
-        else if(needFollowSnapshot && !req->GetBody().empty())
-        {
-            curBody = req->GetBody();
-        }
-
         HttpUrl url;
-        const Int32 resolveErr = _ResolveRequestUrl(req.AsSelf(), url);
-        if(resolveErr != Status::Success)
+        if(reusePreparedRequest)
         {
-            CLOG_ERROR("_ResolveRequestUrl fail err:%d, url:%s, req:%s", resolveErr, _baseUrl.ToString().c_str(), req->GetPath().c_str());
-            res._errCode = resolveErr;
-            co_return res;
+            url = preparedUrl;
+            reusePreparedRequest = false;
         }
+        else
+        {
+            const bool buildFormBody = req->GetBody().empty()
+                && ((curMethod == HttpMethodType::Post) || (curMethod == HttpMethodType::Put) || (curMethod == HttpMethodType::Patch));
+            if(buildFormBody)
+            {
+                LibString generatedBody = req->BuildFormBody();
+                if(!generatedBody.empty() && (req->GetHeader("content-type") == NULL))
+                    req->SetHeader("Content-Type", "application/x-www-form-urlencoded");
+                req->SetBody(std::move(generatedBody));
+            }
 
-        HttpHeaderSnapshot curHeaders;
-        if(needFollowSnapshot)
-            req->GetAllHeaderPairs(curHeaders);
+            const Int32 resolveErr = _ResolveRequestUrl(req.AsSelf(), url);
+            if(resolveErr != Status::Success)
+            {
+                CLOG_ERROR("_ResolveRequestUrl fail err:%d, url:%s, req:%s", resolveErr, _baseUrl.ToString().c_str(), req->GetPath().c_str());
+                res._errCode = resolveErr;
+                co_return res;
+            }
+        }
 
         SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending = HttpPendingRequest::NewThreadLocal_HttpPendingRequest();
         pending->_request = req.pop();
@@ -386,6 +384,7 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         pending->_poolKey = _MakePoolKey(url);
         pending->_timeout = _timeout;
         pending->_deadLineMs = requestDeadlineMs;
+        pending->_allowPoolRetry = !retriedAfterPoolFailure;
         _active.insert(pending);
 
         // 立即启动并用 RAII 管理计数, 消除已投递未开始及协程帧提前销毁的窗口
@@ -423,16 +422,33 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         if(_closing || !pending->_allowFollow)
             co_return result; // Shutdown 会等待本协程退出; 关闭后不得再重试、重定向或创建新 pending
 
-        // 池会话失效仅自动重试可安全重放的方法; 尚未发送的请求(SendHttpMsg 失败)可重试任意方法,
-        // 已发送的 POST/PATCH 绝不自动重发
-        if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_SessionClosed)
-            && (!pending->_requestSent || IsRetryableMethod(curMethod)))
+        // 未发送失败直接保留并重试原请求, 任意方法都不需要提前复制; 已发送失败仍只重试可安全重放的方法
+        if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_SessionClosed))
         {
-            retriedAfterPoolFailure = true;
-            CLOG_DEBUG("retry request after pooled session closed path:%s, sent:%d"
-                , url._path.c_str(), pending->_requestSent ? 1 : 0);
-            req = BuildFollowRequest(curMethod, url, curBody, curHeaders, true, true);
-            continue;
+            if(!pending->_requestSent && pending->_request)
+            {
+                retriedAfterPoolFailure = true;
+                CLOG_DEBUG("retry unsent request after pooled session closed path:%s", url._path.c_str());
+                req = std::move(pending->_request);
+                preparedUrl = pending->_url;
+                reusePreparedRequest = true;
+                continue;
+            }
+
+            if(pending->_requestSent && IsRetryableMethod(curMethod))
+            {
+                if(!pending->_replayCaptured)
+                {
+                    CLOG_ERROR("pooled request retry missing replay snapshot path:%s, method:%d", url._path.c_str(), curMethod);
+                    res._errCode = Status::Error;
+                    co_return res;
+                }
+
+                retriedAfterPoolFailure = true;
+                CLOG_DEBUG("retry sent request after pooled session closed path:%s", url._path.c_str());
+                req = BuildFollowRequest(curMethod, url, pending->_replayBody, pending->_replayHeaders, true, true);
+                continue;
+            }
         }
 
         // 重定向: 303 改 GET(HEAD 保持), 301/302 非 GET/HEAD 改 GET, 307/308 保留方法与 body
@@ -453,6 +469,13 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
 
             if(!location.empty())
             {
+                if(!pending->_replayCaptured)
+                {
+                    CLOG_ERROR("redirect missing replay snapshot path:%s, status:%d", url._path.c_str(), status);
+                    res._errCode = Status::Error;
+                    co_return res;
+                }
+
                 HttpUrl nextUrl;
                 const Int32 redirectErr = ResolveRedirectUrl(url, location, nextUrl);
                 if(redirectErr != Status::Success)
@@ -483,17 +506,17 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
                 }
 
                 const bool keepBody = (status == 307) || (status == 308);
-                if(!sameOrigin && keepBody && !curBody.empty())
+                if(!sameOrigin && keepBody && !pending->_replayBody.empty())
                 {
                     CLOG_ERROR("blocked cross-origin redirect with request body path:%s", nextUrl._path.c_str());
                     res._errCode = Status::Http_BadUrl;
                     co_return res;
                 }
 
-                    req = BuildFollowRequest(nextMethod, nextUrl, curBody, curHeaders, keepBody, sameOrigin);
-                    req->SetTimeoutMs(requestTimeoutMs);
-                    CLOG_DEBUG("http redirect %d -> path:%s", status, nextUrl._path.c_str());
-                    continue;
+                req = BuildFollowRequest(nextMethod, nextUrl, pending->_replayBody, pending->_replayHeaders, keepBody, sameOrigin);
+                req->SetTimeoutMs(requestTimeoutMs);
+                CLOG_DEBUG("http redirect %d -> path:%s", status, nextUrl._path.c_str());
+                continue;
             }
         }
 
@@ -587,9 +610,25 @@ namespace
         return (name == "accept") || (name == "accept-language") || (name == "user-agent");
     }
 
+    // 无内容的新请求不得携带描述旧内容的表示/摘要头, 避免对端按旧 body 解码或校验
+    bool IsBodyDependentHeader(const LibString &name)
+    {
+        static const char *s_bodyHeaders[] =
+        {
+            "content-type", "content-encoding", "content-language", "content-location",
+            "content-range", "content-disposition", "content-md5", "digest", "content-digest", "repr-digest"
+        };
+        for(const char *bodyHeader : s_bodyHeaders)
+        {
+            if(name == bodyHeader)
+                return true;
+        }
+        return false;
+    }
+
     // 跟随重定向/池失效重试时重建请求
     HttpRequest *BuildFollowRequest(Int32 method, const HttpUrl &url
-        , const LibString &body, const HttpHeaderSnapshot &headers, bool keepBody, bool sameOrigin)
+        , LibString &body, const HttpHeaderSnapshot &headers, bool keepBody, bool sameOrigin)
     {
         auto *nextReq = HttpRequest::NewThreadLocal_HttpRequest(method, MakeAbsoluteUrl(url));
 
@@ -613,14 +652,15 @@ namespace
                 }
             }
 
-            if(skip || (!hasBody && (name == "content-type")) || (!sameOrigin && !IsCrossOriginHeaderAllowed(name)))
+            if(skip || (!hasBody && IsBodyDependentHeader(name)) || (!sameOrigin && !IsCrossOriginHeaderAllowed(name)))
                 continue;
 
             nextReq->AddHeader(name, header.second);
         }
 
         if(hasBody)
-            nextReq->SetBody(body);
+            // 当前 hop 的重放数据不会再使用, 移交给下一跳, 避免快照之后再次复制完整 body
+            nextReq->SetBody(std::move(body));
 
         return nextReq;
     }
@@ -1402,6 +1442,26 @@ Int32 HttpClient::_ResolveRequestUrl(HttpRequest *request, HttpUrl &out)
     return Status::Success;
 }
 
+void HttpClient::_CaptureReplaySnapshot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> &pending)
+{
+    if(pending->_replayCaptured || (pending->_request.AsSelf() == NULL))
+        return;
+
+    const auto *request = pending->_request.AsSelf();
+    const bool needPoolRetrySnapshot = pending->_reusedSession && pending->_allowPoolRetry
+        && IsRetryableMethod(request->GetMethod());
+    if(!_followRedirects && !needPoolRetrySnapshot)
+        return;
+
+    // 快照只在 owner 线程、SendRequest 转移所有权前生成. 新建连接且未启用重定向时,
+    // 不会发生池会话失效重试, 不再仅因开启连接池就复制完整 body/header.
+    request->GetAllHeaderPairs(pending->_replayHeaders);
+    if(!request->GetBody().empty())
+        pending->_replayBody = request->GetBody();
+    pending->_replayCaptured = true;
+    ++_replaySnapshotCountForTest;
+}
+
 
 CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending)
 {
@@ -1444,8 +1504,12 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
                 pending->_pollerId = pooledPollerId;
                 pending->_reusedSession = true;
                 _sessionRefPending[pooledSessionId] = pending;
-                if(!bridge->SendHttpMsg(pooledSessionId, pending->_request.pop()))
+                _CaptureReplaySnapshot(pending);
+                auto *request = pending->_request.pop();
+                if(!bridge->TrySendRequest(pooledSessionId, request))
                 {
+                    // 未投递成功时所有权仍属于当前 hop, 上层可原样重试任意方法
+                    pending->_request = request;
                     _CompleteRequest(pending, Status::Http_SessionClosed);
                     break;
                 }
@@ -1470,7 +1534,7 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
         const Int64 timeoutMs = std::max<Int64>(1, remainingMs / maxAttempts);
         auto connectResult = co_await bridge->AsyncConnect(targetAddr, pending->_url._port
             , pending->_url._isTls ? HttpProtocolStackType::HTTPS : HttpProtocolStackType::HTTP
-            , AddrIpConfig(), 0, PacketOptions(), 0, timeoutMs, NULL);
+            , AddrIpConfig(), 0, PacketOptions(), 3, timeoutMs, NULL);
 
         // 连接结果晚于总 deadline 时不再进入握手/发送; 晚到成功由下方统一关闭
         if(!pending->IsCompleted() && (LibTime::NowMilliTimestamp() >= pending->_deadLineMs))
@@ -1540,8 +1604,11 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
 
         if(pending->IsCompleted())
             break;
-        if(!bridge->SendHttpMsg(pending->_sessionId, pending->_request.pop()))
+        _CaptureReplaySnapshot(pending);
+        auto *request = pending->_request.pop();
+        if(!bridge->TrySendRequest(pending->_sessionId, request))
         {
+            pending->_request = request;
             _CompleteRequest(pending, Status::Http_SessionClosed);
             break;
         }
