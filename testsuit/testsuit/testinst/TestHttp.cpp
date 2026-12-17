@@ -1790,6 +1790,7 @@ namespace
         {
             auto closingClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             closingClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            closingClient->SetGracefulCloseTimingForTest(20, 1000);
             closingClient->SetKeepAlivePool(true);
             closingClient->Init();
             auto first = co_await closingClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
@@ -1804,6 +1805,12 @@ namespace
                 co_return;
             };
             KERNEL_NS::RunRightNow(inFlight);
+            // 先确保请求 driver 已持有活动连接许可, 否则首次 Shutdown 可能在重复调用前就已完成
+            for(Int32 idx = 0; idx < 400 && (closingClient->GetActiveOriginConnectionCountForTest() == 0); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
+            CheckTrue(closingClient->GetActiveOriginConnectionCountForTest() > 0
+                , "duplicate shutdown test enters active request state");
+
             auto shutdownDone = std::make_shared<std::atomic_bool>(false);
             auto firstShutdown = [closingRaw, shutdownDone]() -> KERNEL_NS::CoTask<void>
             {

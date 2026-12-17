@@ -71,6 +71,7 @@
 #include <testsuit/testinst/TestCpu.h>
 #include <testsuit/testinst/TestDelegate.h>
 #include <testsuit/testinst/TestPoller.h>
+#include <testsuit/testinst/TestEngine.h>
 #include <testsuit/testinst/TestMemoryAssist.h>
 #include <testsuit/testinst/TestService.h>
 #include <testsuit/testinst/TestInlineStatic.h>
@@ -279,10 +280,18 @@ void TestInst::Run(int argc, char const *argv[])
     // TestDelegate::Run();
     // TestPoller::Run();
     // TestMemoryAssist::Run();
-    TestHttp::Run();
-    if((argc > 1) && (std::strcmp(argv[1], "--http-only") == 0))
-        return;
-    TestService::Run(argc, argv);
+    const bool netOnly = (argc > 1) && (std::strcmp(argv[1], "--net-only") == 0);
+    if(netOnly)
+    {
+        TestEngine::Run();
+    }
+    else
+    {
+        TestHttp::Run();
+        if((argc > 1) && (std::strcmp(argv[1], "--http-only") == 0))
+            return;
+        TestService::Run(argc, argv);
+    }
     // TestInlineStatic::Run();
     // TestList::Run();
     // TestDirectoryUtil::Run();
