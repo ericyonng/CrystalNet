@@ -114,6 +114,8 @@ private:
     void _RemoveIdleSession(UInt64 sessionId);
     void _CleanupIdleSessions();
     void _CloseAllIdleSessions();
+    // 池复用连接失效时清理同origin的其他空闲连接, 防止重试命中同批过期会话; 仅owner线程调用
+    void _CloseIdleSessionsForOrigin(const LibString &originKey);
     void _StartPoolSweeper();
     bool _TryAcquireOriginSlot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending);
     void _ReleaseOriginSlot(const LibString &originKey);

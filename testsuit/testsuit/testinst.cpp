@@ -194,7 +194,8 @@ void TestInst::Run(int argc, char const *argv[])
         KERNEL_NS::LibString logIniPath;
         logIniPath = programPath + "/ini/";
         KERNEL_NS::SystemUtil::GetProgramPath(true, programPath);
-        Int32 err = SERVICE_COMMON_NS::KernelForService::Init(argc, argv, NULL, "/ini/");
+        // 输出目录中的ini符号链接在部分Windows环境不可遍历, 测试进程直接使用仓库真实配置目录
+        Int32 err = SERVICE_COMMON_NS::KernelForService::Init(argc, argv, NULL, "/../../../doc/ini/");
         if(err != Status::Success)
         {
             CRYSTAL_TRACE("kernel init fail err:%d", err);

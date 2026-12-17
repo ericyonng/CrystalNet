@@ -897,9 +897,8 @@ void CoLocker::Destroy()
         return;
 
     auto curPoller = KERNEL_NS::TlsUtil::GetPoller();
-    
-    CRYSTAL_TRACE("will deconstructing colocker:%p, cur poller:%s, ownerPoller:%s", this, curPoller->ToString().c_str(), _ownerPoller->ToString().c_str());
 
+    // 正常析构是每请求热路径, 不构造完整Poller诊断; 仅在线程归属异常时输出详细信息
     if(UNLIKELY(curPoller != _ownerPoller))
     {
         CRYSTAL_TRACE("deconstructing CoLocker not in owner poller cur poller:%s, ownerPoller:%s", curPoller->ToString().c_str(), _ownerPoller->ToString().c_str());

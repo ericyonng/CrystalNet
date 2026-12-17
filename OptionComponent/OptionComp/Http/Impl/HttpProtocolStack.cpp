@@ -32,6 +32,7 @@
 #include <OptionComp/Http/HttpResponse.h>
 #include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
 #include <kernel/comp/NetEngine/LibSocket.h>
+#include <kernel/comp/Utils/SocketUtil.h>
 #include <kernel/comp/LibStream.h>
 #include <kernel/comp/LibTime.h>
 #include <kernel/comp/KernelFinally.h>
@@ -861,6 +862,15 @@ Int32 HttpProtocolStack::_DriveTlsClose(SessionStateImpl &state, LibStream<_Buil
     if(state._tlsCloseAfterFlushPending)
     {
         state._tlsCloseAfterFlushPending = false;
+        // 明文响应先停止写方向再进入既有flush关闭流程; TLS必须先让本流中的响应和close_notify完成发送,
+        // 不能在序列化阶段提前shutdown, 否则后续WSASend会失败并截断最终TLS响应
+        auto *sock = state._session ? state._session->GetSock() : NULL;
+        if(!state._useTls && sock && SocketUtil::IsValidSock(sock->GetSock()))
+        {
+            const Int32 shutdownErr = SocketUtil::ShutdownWrite(sock->GetSock());
+            if(shutdownErr != Status::Success)
+                CLOG_NET_WARN("shutdown write before close failed session:%llu err:%d", state._sessionId, shutdownErr);
+        }
         if(auto *tcpPollerMgr = _pollerMgr ? _pollerMgr->GetComp<TcpPollerMgr>() : NULL)
         {
             tcpPollerMgr->PostCloseSession(state._pollerId, 0, state._session ? state._session->GetBridge() : NULL

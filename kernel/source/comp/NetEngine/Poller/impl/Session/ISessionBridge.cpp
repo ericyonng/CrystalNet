@@ -533,8 +533,7 @@ void ISessionBridge::_OnSessionDestroy(PollerEvent *&ev)
 
 void ISessionBridge::_OnRecvMsg(PollerEvent *&msg)
 {
-    CLOG_DEBUG("session recv msg:%s", msg->ToString().c_str());
-
+    // 正常收包不构造完整消息诊断字符串, 避免每包触发容器遍历和格式化; 异常分支仍保留ToString日志
     auto event = msg->CastTo<KERNEL_NS::RecvMsgEvent>();
     auto packets = event->_packets;
     if(UNLIKELY(!packets))

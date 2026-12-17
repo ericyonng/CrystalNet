@@ -527,17 +527,22 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
 
                 if(!expired)
                 {
+                    // 正常关闭必须排在已序列化响应之后: CloseAfterFlush由协议栈在输出流中生成关闭事件,
+                    // 不能像TlsCloseNotify+PostCloseSession那样绕过尚未完成的响应直接关闭socket
                     auto *closeNotifyPacket = LibPacket::New_LibPacket();
                     closeNotifyPacket->SetSessionId(sessionId);
-                    closeNotifyPacket->SetOpcode(HttpOpcode::TlsCloseNotify);
+                    closeNotifyPacket->SetOpcode(HttpOpcode::CloseAfterFlush);
                     tcpPollerMgr->PostSend(pollerId, sessionId, closeNotifyPacket);
                 }
-            #ifdef ENABLE_TEST_SERVICE
-                if(expired)
+                else
+                {
+                    // 只有兜底超时才绕过正常flush顺序, 保留原有限制写并强制关闭的行为
+                #ifdef ENABLE_TEST_SERVICE
                     g_httpForceCloseCount.fetch_add(1, std::memory_order_acq_rel);
-            #endif
-                tcpPollerMgr->PostCloseSession(pollerId, 0, this
-                    , sessionId, 0, true, expired);
+                #endif
+                    tcpPollerMgr->PostCloseSession(pollerId, 0, this
+                        , sessionId, 0, true, true);
+                }
             } while(false);
 
             // 不能在超时 delegate 尚未返回时析构自身, 延后到下一次 poller 循环释放

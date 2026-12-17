@@ -427,6 +427,8 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         {
             if(!pending->_requestSent && pending->_request)
             {
+                // 清理同批可能已过期但销毁事件尚未到达的空闲会话, 本次重试必须新建连接
+                _CloseIdleSessionsForOrigin(pending->_poolKey);
                 retriedAfterPoolFailure = true;
                 CLOG_DEBUG("retry unsent request after pooled session closed path:%s", url._path.c_str());
                 req = std::move(pending->_request);
@@ -444,6 +446,8 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
                     co_return res;
                 }
 
+                // 已发送的可重放请求同样不得从同批可疑空闲会话重试, 直接新建连接
+                _CloseIdleSessionsForOrigin(pending->_poolKey);
                 retriedAfterPoolFailure = true;
                 CLOG_DEBUG("retry sent request after pooled session closed path:%s", url._path.c_str());
                 req = BuildFollowRequest(curMethod, url, pending->_replayBody, pending->_replayHeaders, true, true);
@@ -900,6 +904,27 @@ void HttpClient::_CloseAllIdleSessions()
     }
     _idleSessions.clear();
     _idleSessionKeys.clear();
+}
+
+/*
+ * 关闭并删除同origin的全部空闲会话, 让池失效后的重试直接建立新连接
+ * @param originKey _MakePoolKey生成的scheme://host:port键, 仅影响该origin且不影响正在使用的会话
+*/
+void HttpClient::_CloseIdleSessionsForOrigin(const LibString &originKey)
+{
+    // 1. 只处理当前origin; 同批Session可能有相同固定生命周期, 其余空闲连接也可能已失效但事件尚未到达
+    auto iter = _idleSessions.find(originKey);
+    if(iter == _idleSessions.end())
+        return;
+
+    // 2. 先对bridge发起关闭, 再同步删除二级索引和主容器, 后续Take/重试不会再取出这些会话
+    for(const auto &item : iter->second)
+    {
+        if(_sessionBridge)
+            _sessionBridge->CloseSession(item._sessionId);
+        _idleSessionKeys.erase(item._sessionId);
+    }
+    _idleSessions.erase(iter);
 }
 
 bool HttpClient::_TryAcquireOriginSlot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending)

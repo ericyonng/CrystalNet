@@ -2782,6 +2782,24 @@ namespace
             CheckTrue(splitRejectOk && (splitRejectRaw.tolower().find("content-encoding: gzip") == KERNEL_NS::LibString::npos)
                 , "explicit gzip q0 overrides wildcard across repeated headers");
 
+            // 重复构造Connection: close的大响应, 覆盖异步入队、序列化与优雅关闭之间的时序窗口
+            bool repeatedCloseOk = true;
+            for(Int32 idx = 0; idx < 128; ++idx)
+            {
+                KERNEL_NS::LibString raw;
+                const bool exchanged = co_await RawExchangeAsync(18080
+                    , (idx % 2 == 0)
+                        ? "GET /auto-gzip HTTP/1.1\r\nHost:x\r\nAccept-Encoding: gzip;q=0, *;q=1\r\nConnection: close\r\n\r\n"
+                        : "GET /auto-gzip HTTP/1.1\r\nHost:x\r\nAccept-Encoding: gzip;q=0\r\nAccept-Encoding: *;q=1\r\nConnection: close\r\n\r\n"
+                    , raw, "\r\n\r\n");
+                if(!exchanged || (raw.tolower().find("content-encoding: gzip") != KERNEL_NS::LibString::npos))
+                {
+                    repeatedCloseOk = false;
+                    break;
+                }
+            }
+            CheckTrue(repeatedCloseOk, "repeated gzip q0 close responses flush before close");
+
             KERNEL_NS::LibString wildcardRaw;
             const bool wildcardOk = co_await RawExchangeAsync(18080
                 , "GET /auto-gzip HTTP/1.1\r\nHost:x\r\nAccept-Encoding: *;q=1\r\nConnection: close\r\n\r\n"
@@ -3082,6 +3100,23 @@ namespace
             CheckTrue(exchanged && (response.find("100 Continue") == KERNEL_NS::LibString::npos)
                 && (response.find("HTTP/1.0 200") != KERNEL_NS::LibString::npos)
                 , "http1.0 expect receives final response without interim response");
+
+            // 连续128个HTTP/1.0 Expect请求验证最终响应不会被提前关闭吞掉
+            bool repeatedFinalOk = true;
+            for(Int32 idx = 0; idx < 128; ++idx)
+            {
+                KERNEL_NS::LibString raw;
+                const bool exchanged = co_await RawExchangeAsync(18080
+                    , "POST /echo HTTP/1.0\r\nHost:x\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                    , raw, "hello");
+                if(!exchanged || (raw.find("100 Continue") != KERNEL_NS::LibString::npos)
+                    || (raw.find("HTTP/1.0 200") == KERNEL_NS::LibString::npos))
+                {
+                    repeatedFinalOk = false;
+                    break;
+                }
+            }
+            CheckTrue(repeatedFinalOk, "repeated http1.0 expect final responses flush before close");
         }
         {
             KERNEL_NS::LibString response;
@@ -4131,6 +4166,42 @@ namespace
                 && (KERNEL_NS::KernelCastTo<KERNEL_NS::HttpClient>(snapshotClient)->GetReplaySnapshotCountForTest() == 1)
                 , "retryable reused request captures replay snapshot on demand");
             co_await snapshotClient->Shutdown();
+        }
+        {
+            // 1. 并发建立两个独立会话并全部归还连接池, 后续才能验证同origin清理而不是空池重试
+            auto purgeClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            purgeClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            purgeClient->SetPoolIdleTimeout(60000);
+            purgeClient->SetKeepAlivePool(true);
+            purgeClient->Init();
+            auto *purgeRaw = purgeClient.AsSelf();
+            std::atomic<Int32> done{0};
+            std::atomic<Int32> firstErr{Status::Success};
+            for(Int32 idx = 0; idx < 2; ++idx)
+            {
+                KERNEL_NS::RunRightNow([purgeRaw, &done, &firstErr]() -> KERNEL_NS::CoTask<void>
+                {
+                    auto res = co_await purgeRaw->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+                    if((res._errCode != Status::Success) || (res.GetBody() != "hello"))
+                        firstErr.store(res._errCode == Status::Success ? Status::Error : res._errCode, std::memory_order_release);
+                    done.fetch_add(1, std::memory_order_release);
+                    co_return;
+                });
+            }
+            while(done.load(std::memory_order_acquire) != 2)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+            CheckTrue((firstErr.load(std::memory_order_acquire) == Status::Success)
+                && (purgeClient->GetPooledSessionCountForTest() == 2)
+                , "two in-flight requests create two idle sessions before purge");
+
+            // 2. 注入一次池会话发送失败; 修复后其余同origin空闲会话被清理, 重试新建连接并成功
+            KERNEL_NS::HttpSessionBridge::FailNextRequestSendForTest();
+            auto retried = co_await purgeClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+            CheckTrue((retried._errCode == Status::Success) && (retried.GetBody() == "hello")
+                && (purgeClient->GetReusedSessionCountForTest() == 1)
+                && (purgeClient->GetPooledSessionCountForTest() == 1)
+                , "pooled send failure drains same-origin idle sessions before retry");
+            co_await purgeClient->Shutdown();
         }
         {
             // keep-alive 池空闲超时回收
