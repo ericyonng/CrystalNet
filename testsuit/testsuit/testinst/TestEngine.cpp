@@ -266,10 +266,10 @@ public:
     }
 
     /*
-     * 查询客户端是否收到与固定测试负载一致的回显
-     * @return true 表示回显已验证通过; false 表示尚未收到有效回显
+     * 查询已收到有效回显的 Session 数量; 同一 Session 的重复回显只计一次
+     * @return 已通过固定负载校验的去重 Session 数量
      */
-    bool IsEchoed() const { return _echoed; }
+    UInt64 GetEchoedSessionCount() const { return _echoedSessions.size(); }
 
     /*
      * 查询当前登记的监听及数据 Session 总数, 清理时需等待其归零后再 Release
@@ -328,7 +328,8 @@ protected:
         }
         else if(coder->GetData() == "net-engine-echo")
         {
-            _echoed = true;
+            // 按 sessionId 去重记录有效回显, 防止同一连接重复包被误算成其他 Session 成功
+            _echoedSessions.insert(sessionId);
         }
 
         // 3.无论回发是否成功都释放输入包; 回发报文拥有独立 coder, 不与输入包共享释放责任
@@ -363,8 +364,8 @@ private:
     IProtocolStack *_stack;
     // true 表示服务端回显, false 表示客户端等待并校验回显
     bool _isServer;
-    // 客户端收到正确固定负载的完成标记, 仅 owner Poller 读写
-    bool _echoed = false;
+    // 已收到正确固定负载的 SessionId 集合, 仅 owner Poller 读写, 用于多 Session 去重统计
+    std::unordered_set<UInt64> _echoedSessions;
     // SessionId 到 PollerId 的映射, 用于定向 PostSend/PostCloseSession
     std::unordered_map<UInt64, UInt64> _sessionPollers;
     // 监听 Session 集合, 关闭监听器与关闭普通数据连接时使用不同的写侧禁用策略
@@ -462,34 +463,56 @@ namespace
             co_return listen._errCode;
         }
 
-        // 6.通过真实 TCP 连接监听地址; 固定 IPv4 排除 DNS 和地址族选择对测试结论的干扰
+        // 6.在同一客户端桥接器上建立16个真实 Session; 连接顺序建立用于排除初始化竞争,
+        // 后续发送阶段16个连接会同时在途, 从而覆盖多 Session 映射和并发收发
+        constexpr Int32 sessionCount = 16;
         KERNEL_NS::AddrIpConfig remote;
         remote._ip = "127.0.0.1";
         remote._isHostName = false;
         remote._toIpv4 = true;
         remote._ipPreference = KERNEL_NS::AddrIpConfig::Ipv4Only;
-        auto connected = co_await client->AsyncConnect(remote, listenPort
-            , SERVICE_COMMON_NS::CrystalProtocolStackType::CRYSTAL_PROTOCOL
-            , KERNEL_NS::AddrIpConfig(), 0, KERNEL_NS::PacketOptions(), 1, 1000, &clientStack);
-        if(connected._errCode != Status::Success)
+
+        std::vector<UInt64> sessionIds;
+        std::unordered_set<UInt64> uniqueSessionIds;
+        sessionIds.reserve(sessionCount);
+        for(Int32 idx = 0; idx < sessionCount; ++idx)
         {
-            CLOG_ERROR_GLOBAL(TestEngine, "echo connect fail err:%d", connected._errCode);
-            co_await cleanup();
-            co_return connected._errCode;
+            auto connected = co_await client->AsyncConnect(remote, listenPort
+                , SERVICE_COMMON_NS::CrystalProtocolStackType::CRYSTAL_PROTOCOL
+                , KERNEL_NS::AddrIpConfig(), 0, KERNEL_NS::PacketOptions(), 1, 1000, &clientStack);
+            if(connected._errCode != Status::Success)
+            {
+                CLOG_ERROR_GLOBAL(TestEngine, "echo connect fail idx:%d, err:%d", idx, connected._errCode);
+                co_await cleanup();
+                co_return connected._errCode;
+            }
+            if((connected._sessionId == 0) || !uniqueSessionIds.insert(connected._sessionId).second)
+            {
+                CLOG_ERROR_GLOBAL(TestEngine, "echo connect returned duplicate/invalid session idx:%d, id:%llu", idx, connected._sessionId);
+                co_await cleanup();
+                co_return Status::Error;
+            }
+            sessionIds.push_back(connected._sessionId);
         }
 
-        // 7.发送固定负载并等待客户端收到一致回显; 以端到端内容一致作为编解码和双向收发成功的判据
-        if(!client->SendEcho(connected._sessionId, "net-engine-echo"))
+        // 7.全部连接建立后再统一发送, 保证16个 Session 的请求同时在途; 每个回显按 sessionId 去重计数
+        for(UInt64 sessionId : sessionIds)
         {
-            co_await cleanup();
-            co_return Status::Error;
+            if(!client->SendEcho(sessionId, "net-engine-echo"))
+            {
+                co_await cleanup();
+                co_return Status::Error;
+            }
         }
 
-        for(Int32 idx = 0; idx < 2000 && !client->IsEchoed(); ++idx)
+        for(Int32 idx = 0; idx < 5000 && (client->GetEchoedSessionCount() < sessionIds.size()); ++idx)
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
 
-        // 8.超时与业务失败分开返回, 但所有出口都执行同一清理协程, 保证双端 Session 和桥接器无残留
-        const Int32 result = client->IsEchoed() ? Status::Success : Status::CoTaskTimeout;
+        // 8.必须每个 Session 都收到且只按自身计数; 任一丢失、串话或重复都不能被视为整体通过
+        const UInt64 echoedCount = client->GetEchoedSessionCount();
+        if(echoedCount != sessionIds.size())
+            CLOG_ERROR_GLOBAL(TestEngine, "multi-session echo incomplete expected:%llu actual:%llu", static_cast<UInt64>(sessionIds.size()), echoedCount);
+        const Int32 result = (echoedCount == sessionIds.size()) ? Status::Success : Status::CoTaskTimeout;
         co_await cleanup();
         co_return result;
     }
@@ -545,7 +568,7 @@ void TestEngine::Run()
             KERNEL_NS::RunRightNow([poller, pollerMgr, &done]() -> KERNEL_NS::CoTask<void>
             {
                 const Int32 err = co_await RunEchoTest(poller, pollerMgr);
-                CheckNet(err == Status::Success, "crystal protocol connect send echo and close");
+                CheckNet(err == Status::Success, "crystal protocol 16-session concurrent echo and close");
                 pollerMgr->WillClose();
                 pollerMgr->Close();
                 pollerMgr->Release();
