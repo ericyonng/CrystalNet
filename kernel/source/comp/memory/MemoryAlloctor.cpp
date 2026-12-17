@@ -227,11 +227,15 @@ ALWAYS_INLINE void MemoryAlloctor::_AddSelfToDurtyListIfNotIn()
     _tlsDefaultObj->_lck->Unlock();
 }
 
+/*
+ * 创建固定块大小的内存分配器, 对象负载与每个块基址均满足框架cache line对齐
+ * @param config _unitBytes为不含块头的负载字节数, 其余字段控制buffer数量与扩容上限
+*/
 MemoryAlloctor::MemoryAlloctor(const MemoryAlloctorConfig &config)
 :_unitBytesToAlloc(config._unitBytes)
-, _blockSizeAfterAlign( __MEMORY_ALIGN__(config._unitBytes + sizeof(MemoryBlock)) )
+, _blockSizeAfterAlign( __MEMORY_ALIGN__(config._unitBytes + __MEMORY_ALIGN__(sizeof(MemoryBlock))) )
 , _bufferBlockNumLimit(config._bufferBlockNumLimit)
-, _memoryBlockHeadSize(sizeof(MemoryBlock))
+, _memoryBlockHeadSize(__MEMORY_ALIGN__(sizeof(MemoryBlock)))
 , _initMemoryBufferNum(config._initMemoryBufferNum)
 , _initMinBlockCntPerBuffer(MEMORY_BUFFER_BLOCK_INIT)
 , _curBlockCntPerBuffer(MEMORY_BUFFER_BLOCK_INIT)

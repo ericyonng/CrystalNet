@@ -222,8 +222,9 @@ Int32 KernelUtil::Init(ILogFactory *logFactory, const Byte8 *logIniName, const B
     auto log = logFactory->Create();
     if(!log->Init(logIniName, iniRoot.c_str(), yamlMemory))
     {
+        // false与Status::Success同为0, 日志失败必须显式返回错误, 禁止上层继续使用空g_Log安装crash hook
         CRYSTAL_TRACE("fail init log log file name[%s], ini root dir[%s]", logIniName, iniRoot.c_str());
-        return false;
+        return Status::Failed;
     }
     g_Log = log;
 

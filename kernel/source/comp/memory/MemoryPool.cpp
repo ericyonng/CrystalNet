@@ -92,11 +92,17 @@ InitMemoryPoolInfo::InitMemoryPoolInfo(UInt64 createMemoryBufferNumWhenInit, UIn
     }
 }
 
+/*
+ * 创建内存池并统一块头布局; 该值必须与MemoryAlloctor一致, 否则Free/Realloc会错位读取块元数据
+ * @param isThreadLocal true表示线程本地池, false表示带锁的多线程池
+ * @param initInfo 块尺寸档位、初始buffer数量及可池化上限配置
+ * @param reason 内存池用途说明, 用于监控与诊断
+*/
 MemoryPool::MemoryPool(bool isThreadLocal, const InitMemoryPoolInfo &initInfo, const std::string &reason)
 :_isInit{false}
 ,_miniAllockBlockBytes(initInfo.GetMin())
 ,_maxAllockBlockBytes(initInfo.GetMax())
-,_memoryBlockHeadSizeAfterAlign(sizeof(MemoryBlock))
+,_memoryBlockHeadSizeAfterAlign(__MEMORY_ALIGN__(sizeof(MemoryBlock)))
 ,_alloctorCfgs(initInfo.GetAlloctorCfgs())
 ,_monitorPrintDelg(NULL)
 ,_reason(reason)

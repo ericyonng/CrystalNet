@@ -598,3 +598,74 @@ project "client"
 
 
 -- ****************************************************************************
+
+-- HTTP独立性能测试进程: 两个目标共享实现, 由角色宏选择main行为
+local function add_http_perf_target(targetName, roleDefine)
+    project(targetName)
+        language "c++"
+        kind "ConsoleApp"
+        debugdir(DEBUG_DIR)
+        symbols "On"
+
+        dependson {
+            "CrystalKernel",
+        }
+
+        defines {"CRYSTAL_NET_CPP20", "CRYSTAL_NET_IMPORT_KERNEL_LIB", roleDefine}
+        enable_precompileheader("pch.h", ROOT_DIR .. "http_perf/pch.cpp")
+
+        includedirs {
+            "../../",
+            "../../kernel/include/",
+            "../../OptionComponent/",
+            "../../http_perf/",
+        }
+
+        set_common_options(nil, true)
+
+        files {
+            "../../http_perf/**.h",
+            "../../http_perf/**.cpp",
+            "../../service_common/common/**.h",
+            "../../service_common/common/**.cpp",
+            "../../OptionComponent/OptionComp/Http/**.h",
+            "../../OptionComponent/OptionComp/Http/**.cpp",
+        }
+
+        filter { "system:windows" }
+            libdirs {
+                ROOT_DIR .. "3rd/"
+            }
+            links {
+                "ws2_32",
+                "Mswsock",
+                "DbgHelp",
+            }
+        filter {}
+
+        libdirs { OUTPUT_DIR }
+        include_libfs(true, true)
+
+        filter { "configurations:debug*" }
+            targetsuffix "_debug"
+        filter {}
+
+        enable_multithread_comp()
+
+        filter { "system:not windows" }
+            disablewarnings {
+                "invalid-source-encoding",
+            }
+        filter {}
+
+        set_optimize_opts()
+
+        filter { "system:windows" }
+            postbuildcommands(string.format("start %srunfirstly_scripts.bat %s", SCRIPT_PATH, _ACTION))
+        filter {}
+end
+
+add_http_perf_target("http_perf_server", "HTTP_PERF_SERVER")
+add_http_perf_target("http_perf_client", "HTTP_PERF_CLIENT")
+
+-- ****************************************************************************

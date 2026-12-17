@@ -36,6 +36,8 @@
 #include<kernel/comp/memory/MemoryBlock.h>
 #include <kernel/comp/LibString.h>
 #include <kernel/comp/Utils/BackTraceUtil.h>
+#include <cstdint>
+#include <limits>
 
 KERNEL_BEGIN
 
@@ -103,7 +105,8 @@ public:
     // 可用的内存优先从dead_area区取
     // 没有的再从_head取
     // 若buffer全部被释放那么buffer会被放到Alloctor的空闲区等待被gc
-    Byte8                   *_buffer;                       // 内存[DEAD_AREA + MemoryBlockArea]
+    Byte8                   *_rawBuffer;                    // malloc返回的原始地址, 仅用于析构free, 不承载对象
+    Byte8                   *_buffer;                       // 对齐后的内存[DEAD_AREA + MemoryBlockArea], 所有block由此计算
     Byte8                   *_currentBufferPos;             // 内存[DEAD_AREA + MemoryBlockArea]
     MemoryBlock             *_head;                         // 内存块头
     MemoryBlock             *_tail;                         // 内存块末尾
@@ -136,8 +139,16 @@ public:
 };
 
 
+/*
+ * 分配连续block内存并对齐工作基址; 原始malloc地址单独保留, 避免对齐后无法正确free
+ * @param blockSize 包含对齐块头的单块步长, 必须是__MEMORY_ALIGN_BYTES__的整数倍
+ * @param blockCnt 本buffer的block数量, 与blockSize共同决定总大小
+ * @param usableBytesPerBlock 每块有效负载字节数, 用于GC周期计算
+ * @param alloctor 所属分配器, 仅保存非 owning 指针, 生命周期由分配器管理
+*/
 ALWAYS_INLINE MemoryBuffer::MemoryBuffer(UInt64 blockSize, UInt64 blockCnt, UInt64 usableBytesPerBlock, MemoryAlloctor *alloctor)
-    :_buffer(NULL)
+    :_rawBuffer(NULL)
+    ,_buffer(NULL)
     ,_currentBufferPos(NULL)
     ,_head(NULL)
     ,_tail(NULL)
@@ -158,14 +169,27 @@ ALWAYS_INLINE MemoryBuffer::MemoryBuffer(UInt64 blockSize, UInt64 blockCnt, UInt
     ,_next(NULL)
     ,_isInBusy(false)
 {
-    _buffer = reinterpret_cast<Byte8 *>(::malloc(_bufferSize));
-    if (UNLIKELY(!_buffer))
+    // 1. 对齐按2的幂用位运算完成; 多保留alignment-1字节保证最坏偏移后仍有完整可用区
+    static_assert((__MEMORY_ALIGN_BYTES__ & (__MEMORY_ALIGN_BYTES__ - 1)) == 0
+        , "memory alignment must be power of two");
+    const UInt64 alignmentPadding = __MEMORY_ALIGN_BYTES__ - 1;
+    if(UNLIKELY(_bufferSize > ((std::numeric_limits<UInt64>::max)() - alignmentPadding)))
+        throw std::logic_error("memory buffer size overflow.");
+
+    // 2. _rawBuffer终身拥有malloc内存; _buffer只作为对齐后的工作地址, 二者不得混用free
+    _rawBuffer = reinterpret_cast<Byte8 *>(::malloc(static_cast<size_t>(_bufferSize + alignmentPadding)));
+    if (UNLIKELY(!_rawBuffer))
         throw std::logic_error("have no enough memory to alloc.");
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(_rawBuffer);
+    const auto alignedAddress = (rawAddress + alignmentPadding)
+        & ~static_cast<std::uintptr_t>(alignmentPadding);
+    _buffer = reinterpret_cast<Byte8 *>(alignedAddress);
 }
 
+/* 释放构造函数保留的原始malloc地址, _buffer是内部偏移地址且不能传给free */
 ALWAYS_INLINE MemoryBuffer::~MemoryBuffer()
 {
-    ::free(_buffer);
+    ::free(_rawBuffer);
 }
 
 ALWAYS_INLINE void MemoryBuffer::Init()
