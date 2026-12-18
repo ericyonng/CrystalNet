@@ -248,7 +248,7 @@ void HttpServer::_OnSessionCreatedEv(LibEvent *ev)
     context->_sessionId = sessionId;
     _sessions[context->_sessionId] = context;
         
-    CLOG_INFO("http session created session id:%llu, poller id:%llu", sessionId, pollerId);
+    CLOG_DEBUG("http session created session id:%llu, poller id:%llu", sessionId, pollerId);
 }
 
 void HttpServer::_OnSessionDestroyEv(LibEvent *ev)
@@ -271,7 +271,7 @@ void HttpServer::_OnSessionDestroyEv(LibEvent *ev)
     for(auto *request : context->_requests)
         request->Release();
     context->_requests.clear();
-    CLOG_INFO("http session destroyed session: sessionId%llu, closeReason:%d", sessionId, closeReason);
+    CLOG_DEBUG("http session destroyed session: sessionId%llu, closeReason:%d", sessionId, closeReason);
 }
 
 void HttpServer::Route(Int32 method, const LibString& path,

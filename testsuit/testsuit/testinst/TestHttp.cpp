@@ -376,6 +376,45 @@ namespace
         return gotBadRequest;
     }
 
+    /*
+     * 裸 TLS 客户端握手后只发送 close_notify, 在测试线程内保持 TCP 连接以隔离服务端 half-close 行为
+     * @param port 被测服务端端口, 仅连接 127.0.0.1
+     * @param closeSent 成功发出 close_notify 后置位, 由 owner 线程读取
+     * @param releaseClient owner 完成观察后置位, 通知本函数关闭 TCP 并退出; 内部有 3 秒兜底
+     * @return true 表示已完成握手并发出 close_notify, 其他情况为连接或握手失败
+     */
+    static bool RunTlsCloseNotifyClient(UInt16 port, std::atomic_bool *closeSent, std::atomic_bool *releaseClient)
+    {
+        SOCKET sock = ConnectTestTcp(port);
+        if(sock == INVALID_SOCKET)
+            return false;
+
+        SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+        SSL *ssl = ctx ? SSL_new(ctx) : NULL;
+        bool ok = false;
+        if(ssl)
+        {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+            SSL_set_fd(ssl, static_cast<Int32>(sock));
+            if(SSL_connect(ssl) == 1)
+            {
+                // 首次 SSL_shutdown 只发送本端 close_notify; 不关闭 TCP, 也不等待对端通知
+                ok = SSL_shutdown(ssl) >= 0;
+                if(ok)
+                    closeSent->store(true, std::memory_order_release);
+                for(Int32 idx = 0; (idx < 3000) && !releaseClient->load(std::memory_order_acquire); ++idx)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+
+        if(ssl)
+            SSL_free(ssl);
+        if(ctx)
+            SSL_CTX_free(ctx);
+        CloseTestTcp(sock);
+        return ok;
+    }
+
     static KERNEL_NS::LibString GzipEncodeForTest(const KERNEL_NS::LibString &plain)
     {
         KERNEL_NS::LibString encoded;
@@ -1046,6 +1085,57 @@ namespace
             CheckTrue(copyDropsOwnership && streamMoved.GetBodyStream() && !streamSource.GetBodyStream()
                 , "body stream copy drops ownership and move transfers it");
             streamMoved.SetBodyStream(NULL);
+        }
+        {
+            // 非表单方法只允许把普通参数编码进 query, 文件必须拒绝且不能进入 request-target
+            KERNEL_NS::HttpRequest invalidUpload(KERNEL_NS::HttpMethodType::Get, "/pay");
+            invalidUpload.AddParam("a", "b");
+            invalidUpload.AddFormFile("f", "n.txt", "text/plain", "x\r\nX-Evil: 1\r\n");
+            const KERNEL_NS::LibString target = invalidUpload.BuildRequestTarget();
+            CheckTrue((invalidUpload.ValidatePendingFormPayload() == Status::ParamError)
+                && (target == "/pay?a=b") && (target.find_first_of("\r\n") == KERNEL_NS::LibString::npos)
+                , "non-form upload rejected without multipart request target injection");
+
+            KERNEL_NS::HttpRequest fileOnly(KERNEL_NS::HttpMethodType::Head, "/pay");
+            fileOnly.AddFormFile("f", "n.txt", "text/plain", "data");
+            CheckTrue(fileOnly.ValidatePendingFormPayload() == Status::ParamError
+                , "non-form file-only payload rejected");
+
+            KERNEL_NS::HttpRequest normalQuery(KERNEL_NS::HttpMethodType::Get, "/pay");
+            normalQuery.AddParam("space", "a b");
+            CheckTrue((normalQuery.ValidatePendingFormPayload() == Status::Success)
+                && (normalQuery.BuildRequestTarget() == "/pay?space=a+b")
+                , "non-form urlencoded query params remain supported");
+        }
+        {
+            // 原始 query 已在路径规范化前分离, 编码后的 ?/# 不得再次形成参数或 fragment 边界
+            KERNEL_NS::HttpParser parser(KERNEL_NS::HttpStackMode::Server);
+            const KERNEL_NS::LibString raw = "GET /api/foo%3Famount=1%23fragment?real=2 HTTP/1.1\r\nHost:x\r\n\r\n";
+            parser.Append(raw.data(), raw.size());
+            KERNEL_NS::HttpMessage *message = NULL;
+            const Int32 err = parser.ParseNext(message);
+            auto *request = dynamic_cast<KERNEL_NS::HttpRequest *>(message);
+            const auto *injected = request ? request->GetParam("amount") : NULL;
+            const auto *real = request ? request->GetParam("real") : NULL;
+            CheckTrue((err == Status::Success) && request
+                && (request->GetPath() == "/api/foo%3Famount=1%23fragment")
+                && (request->GetQuery() == "real=2") && !injected && real && (*real == "2")
+                && (request->BuildRequestTarget() == "/api/foo%3Famount=1%23fragment?real=2")
+                , "encoded question and hash stay inside normalized path");
+            if(message)
+                message->Release();
+        }
+        {
+            // boundary 参数定位必须忽略其他引号参数中的同名字符串, ParseMultipart/GetParam 共用相同边界
+            KERNEL_NS::HttpRequest multipart(KERNEL_NS::HttpMethodType::Post, "/");
+            multipart.SetHeader("Content-Type", "multipart/form-data; note=\"x; boundary=evil\"; boundary=\"real\"");
+            multipart.SetBody("--real\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--real--\r\n");
+            std::vector<KERNEL_NS::HttpRequest::FormPart> parts;
+            const bool parsed = multipart.ParseMultipart(parts);
+            const auto *field = multipart.GetParam("field");
+            CheckTrue(parsed && (parts.size() == 1) && (parts[0]._data == "value")
+                && field && (*field == "value")
+                , "multipart boundary ignores quoted text in other parameters");
         }
         {
             // request-target 的控制字符必须拒绝, 不能依赖调用方自觉编码
@@ -2896,6 +2986,33 @@ namespace
             CheckTrue((largeTlsRes._errCode == Status::Success) && (largeTlsRes.GetBody() == largePlain)
                 , "https plaintext larger than tls read buffer round trips");
             co_await secureClient->Shutdown();
+        }
+        {
+            // 对端只发 TLS close_notify 而保持 TCP 时, 新会话仍必须由最长生命周期定时器兜底回收
+            server->SetSessionLifetime(100);
+            const Int32 liveBefore = server->GetLiveCountForTest();
+            std::atomic_bool closeSent{false};
+            std::atomic_bool releaseClient{false};
+            std::thread worker([closeSentPtr = &closeSent, releaseClientPtr = &releaseClient]()
+            {
+                (void)RunTlsCloseNotifyClient(18443, closeSentPtr, releaseClientPtr);
+            });
+            for(Int32 idx = 0; (idx < 2000) && !closeSent.load(std::memory_order_acquire); ++idx)
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(1));
+            Int32 liveAfter = server->GetLiveCountForTest();
+            for(Int32 idx = 0; (idx < 100) && closeSent.load(std::memory_order_acquire) && (liveAfter != liveBefore); ++idx)
+            {
+                co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+                liveAfter = server->GetLiveCountForTest();
+            }
+            releaseClient.store(true, std::memory_order_release);
+            worker.join();
+            server->SetSessionLifetime(30000);
+            std::printf("[TLSPROBE] closeSent:%d liveBefore:%d liveAfter:%d\n"
+                , closeSent.load(std::memory_order_acquire) ? 1 : 0, liveBefore, liveAfter);
+            CheckTrue(closeSent.load(std::memory_order_acquire) && (liveAfter == liveBefore)
+                , "tls close notify session reclaimed by lifetime fallback");
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(20));
         }
         {
             std::atomic_bool ready{false};

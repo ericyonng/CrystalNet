@@ -68,7 +68,7 @@ public:
     bool HasPendingData() const;
     // 当前是否停在收 header 阶段(Start 表示还没收全起始行+header)
     bool IsReceivingHeader() const;
-    // 规范化路径: percent-decode(不把 %2F/%5C 解成分隔符), 折叠 ./.. 与 //; 越出根返回 false
+    // 规范化路径: percent-decode 时保留 %2F/%5C/%3F/%23 的编码边界, 折叠 ./.. 与 //; 越出根返回 false
     static bool NormalizePath(std::string_view path, LibString &out);
 
 private:

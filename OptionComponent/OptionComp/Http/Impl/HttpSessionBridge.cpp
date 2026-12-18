@@ -657,7 +657,7 @@ void HttpSessionBridge::_OnSessionCreatedEv(LibEvent *ev)
         _sessions[info->_sessionId] = info;
     }
 
-    CLOG_INFO("session created session id:%llu, remote:[%s]", sessionId, remote ? remote->_ipAndPort.c_str() : "");
+    CLOG_NET_DEBUG("session created session id:%llu, remote:[%s]", sessionId, remote ? remote->_ipAndPort.c_str() : "");
 }
 
 void HttpSessionBridge::_OnSessionDestroyEv(LibEvent *ev)
@@ -678,7 +678,7 @@ void HttpSessionBridge::_OnSessionDestroyEv(LibEvent *ev)
         _sessions.erase(sessionId);
     }
 
-    CLOG_INFO("session destroy session id:%llu", sessionId);
+    CLOG_NET_DEBUG("session destroy session id:%llu", sessionId);
 }
 
 void HttpSessionBridge::_OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacket *&packet)

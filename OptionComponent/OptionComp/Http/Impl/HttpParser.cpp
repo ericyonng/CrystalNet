@@ -362,8 +362,8 @@ bool HttpParser::NormalizePath(std::string_view path, LibString &out)
         const char code = static_cast<char>((hi << 4) | lo);
         if((static_cast<U8>(code) < 0x20) || (static_cast<U8>(code) == 0x7f))
             return false;
-        // 不把编码后的分隔符解码成分隔符, 避免 /a%2F..%2Fb 绕过路由
-        if((code == '/') || (code == '\\'))
+        // 路径分隔符及 query/fragment 边界保留原始百分号编码, 防止规范化后改变 URI 结构或伪造参数
+        if((code == '/') || (code == '\\') || (code == '?') || (code == '#'))
             segment.append(path.data() + idx, 3);
         else
             segment.push_back(code);

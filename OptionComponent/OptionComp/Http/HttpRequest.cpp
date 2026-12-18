@@ -70,6 +70,25 @@ namespace
         return out;
     }
 
+    /*
+     * 将普通字段编码为 application/x-www-form-urlencoded, 不读取或隐式丢弃文件内容
+     * @param params 按调用顺序排列的普通字段, 仅读取, 编码过程不修改原参数
+     * @return 编码后的表单串; 无字段时返回空串, 每个 name/value 均独立转义
+     */
+    static LibString BuildUrlEncodedForm(const std::vector<std::pair<LibString, LibString>> &params)
+    {
+        LibString body;
+        for(const auto &param : params)
+        {
+            if(!body.empty())
+                body.AppendData("&");
+            body.AppendData(EncodeHttpFormComponent(param.first));
+            body.AppendData("=");
+            body.AppendData(EncodeHttpFormComponent(param.second));
+        }
+        return body;
+    }
+
     static bool ContainsRequestControl(const LibString &value)
     {
         for(UInt64 idx = 0; idx < value.size(); ++idx)
@@ -308,18 +327,9 @@ bool HttpRequest::ParseMultipart(std::vector<FormPart> &parts) const
     if(lowerContentType.find("multipart/form-data") == LibString::npos)
         return false;
 
-    const auto boundaryPos = lowerContentType.find("boundary=");
-    if(boundaryPos == LibString::npos)
-        return false;
-
-    LibString boundary = contentType->substr(boundaryPos + 9);
-    const auto semiPos = boundary.find(';');
-    if(semiPos != LibString::npos)
-        boundary = boundary.substr(0, semiPos);
-    boundary = TrimMultipartOws(boundary);
-    if((boundary.size() >= 2) && (boundary[0] == '"') && (boundary[boundary.size() - 1] == '"'))
-        boundary = boundary.substr(1, boundary.size() - 2);
-    if(boundary.empty())
+    // 使用统一的参数扫描器, 避免其他参数的引号内容或扩展参数名被误认为 boundary
+    LibString boundary;
+    if(!ReadMultipartParam(*contentType, "boundary", boundary) || boundary.empty())
         return false;
 
     const LibString delimiter = LibString("--") + boundary;
@@ -435,18 +445,9 @@ bool HttpRequest::ExtractMultipartFields(std::map<LibString, LibString> &out) co
     if(lowerContentType.find("multipart/form-data") == LibString::npos)
         return false;
 
-    const auto boundaryPos = lowerContentType.find("boundary=");
-    if(boundaryPos == LibString::npos)
-        return false;
-
-    LibString boundary = contentType->substr(boundaryPos + 9);
-    const auto semiPos = boundary.find(';');
-    if(semiPos != LibString::npos)
-        boundary = boundary.substr(0, semiPos);
-    boundary = TrimMultipartOws(boundary);
-    if((boundary.size() >= 2) && (boundary[0] == '"') && (boundary[boundary.size() - 1] == '"'))
-        boundary = boundary.substr(1, boundary.size() - 2);
-    if(boundary.empty())
+    // 使用统一的参数扫描器, 避免其他参数的引号内容或扩展参数名被误认为 boundary
+    LibString boundary;
+    if(!ReadMultipartParam(*contentType, "boundary", boundary) || boundary.empty())
         return false;
 
     const LibString delimiter = LibString("--") + boundary;
@@ -605,7 +606,8 @@ const LibString &HttpRequest::GetRequestTarget() const
     const bool formMethod = (_method == HttpMethodType::Post) || (_method == HttpMethodType::Put) || (_method == HttpMethodType::Patch);
     if(!formMethod && !_params.empty())
     {
-        const LibString params = BuildFormBody();
+        // 非表单方法的 query 只包含普通字段; 文件由 ValidatePendingFormPayload 明确拒绝
+        const LibString params = BuildUrlEncodedForm(_params);
         if(!params.empty())
         {
             if(!query.empty())
@@ -642,6 +644,11 @@ void HttpRequest::AddFormFile(const LibString &field, const LibString &fileName,
 Int32 HttpRequest::ValidatePendingFormPayload() const
 {
     const bool formMethod = (_method == HttpMethodType::Post) || (_method == HttpMethodType::Put) || (_method == HttpMethodType::Patch);
+    if(!formMethod && !_files.empty())
+    {
+        CLOG_ERROR("non-form method cannot carry multipart files method:%d path:%s", _method, _path.c_str());
+        return Status::ParamError;
+    }
     if(!formMethod || !HasPendingFormPayload())
         return Status::Success;
 
@@ -711,16 +718,7 @@ LibString HttpRequest::BuildFormBody() const
     if(!_files.empty())
         return BuildMultipartBody();
 
-    LibString body;
-    for(const auto &param : _params)
-    {
-        if(!body.empty())
-            body.AppendData("&");
-        body.AppendData(EncodeHttpFormComponent(param.first));
-        body.AppendData("=");
-        body.AppendData(EncodeHttpFormComponent(param.second));
-    }
-    return body;
+    return BuildUrlEncodedForm(_params);
 }
 
 LibString HttpRequest::Serialize() const

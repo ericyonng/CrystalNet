@@ -1181,26 +1181,4 @@ void HttpProtocolStack::_SendErrorResponse(SessionStateImpl &state, Int32 errCod
     if(_rawSendHandler)
         closeErr = _rawSendHandler->Invoke(state._pollerId, state._sessionId, closePacket);
     else
-        closePacket->Release();
-    if(closeErr != Status::Success)
-        forceClose();
-}
-
-void HttpProtocolStack::_NotifyHandshake(SessionStateImpl &state, Int32 errCode)
-{
-    if(state._handshakeNotified)
-        return;
-    
-    state._handshakeNotified = true;
-    if(_tlsHandshakeHandler)
-        _tlsHandshakeHandler->Invoke(state._sessionId, errCode);
-}
-
-// session state 还没建立时只能按 session id 通知, 避免等待方一直等到超时
-void HttpProtocolStack::_NotifyHandshake(UInt64 sessionId, Int32 errCode)
-{
-    if(_tlsHandshakeHandler)
-        _tlsHandshakeHandler->Invoke(sessionId, errCode);
-}
-
-KERNEL_END
+       
