@@ -198,12 +198,22 @@ Int32 KernelUtil::Init(ILogFactory *logFactory, const Byte8 *logIniName, const B
             heavyTaskCount = 1;
     }
     g_EventLoopEasyTaskThreadPool = new LibEventLoopThreadPool(easyTaskCount, easyTaskCount, "EventLoopEasyTaskThreadPool");
-    g_EventLoopEasyTaskThreadPool->Start();
+    err = g_EventLoopEasyTaskThreadPool->Start();
+    if(err != Status::Success)
+    {
+        CRYSTAL_TRACE("start easy event loop thread pool fail err:%d", err);
+        return err;
+    }
 
-    // cpu 核心
-    g_EventLoopHeavyTaskThreadPool = new LibEventLoopThreadPool(0, heavyTaskCount, "EventLoopHeavyTaskThreadPool");
+    // Heavy工作线程随后立即用于文件监控和日志落盘, 首个线程必须在Init内同步创建并报告失败
+    g_EventLoopHeavyTaskThreadPool = new LibEventLoopThreadPool(1, heavyTaskCount, "EventLoopHeavyTaskThreadPool");
     // 线程池
-    g_EventLoopHeavyTaskThreadPool->Start();
+    err = g_EventLoopHeavyTaskThreadPool->Start();
+    if(err != Status::Success)
+    {
+        CRYSTAL_TRACE("start heavy event loop thread pool fail err:%d", err);
+        return err;
+    }
     
     // 文件监控
     g_FileChangeManager = new FileChangeManager();

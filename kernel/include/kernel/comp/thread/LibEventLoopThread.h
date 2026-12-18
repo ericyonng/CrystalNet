@@ -37,6 +37,7 @@
 #include <kernel/kernel_export.h>
 #include <kernel/common/BaseMacro.h>
 #include <kernel/common/BaseType.h>
+#include <kernel/common/status.h>
 
 #include "kernel/comp/SmartPtr.h"
 #include <kernel/comp/Poller/Poller.h>
@@ -67,8 +68,11 @@ public:
      virtual  ~LibEventLoopThread();
      virtual void Release();
 
-     // 启动
-     void Start();
+     /*
+      * 投递事件循环任务并创建原生线程, 本接口自身不等待Poller就绪
+      * @return Status::Success表示创建成功或已启动, 其他为错误码; 创建失败时已释放尚未执行的任务
+      */
+     Int32 Start();
      // 关闭 = HalfClose + WaitDestroy合并
      void Close();
      // 半关闭 返回值表示可否执行WaitDestroy
@@ -82,6 +86,11 @@ public:
 #endif
      const Poller * GetPollerNoAsync() const;
      Poller * GetPollerNoAsync();
+     /*
+      * 查询原生线程是否仍在运行, 供启动等待识别线程在Poller发布前提前退出
+      * @return true表示仍在运行, false表示尚未成功创建或已经退出
+      */
+     bool IsWorking() const;
  
  #ifdef CRYSTAL_NET_CPP20
     // 调用者当前线程投递req给this

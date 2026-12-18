@@ -58,29 +58,39 @@ void LibEventLoopThread::Release()
   delete this;
 }
 
-void LibEventLoopThread::Start()
+Int32 LibEventLoopThread::Start()
 {
     if(_thread->IsStart())
-        return;
+        return Status::Success;
 
     CRYSTAL_TRACE("thread will start %s", _thread->ToString().c_str())
 
-     _thread->AddTask2([](LibThread *thread,  KERNEL_NS::Variant *)
-     {
+    // 1. 先投递事件循环任务; 若拒绝任务则尚未创建线程, 直接返回失败
+    const auto addRet = _thread->AddTask2([](LibThread *thread,  KERNEL_NS::Variant *)
+    {
         auto poller = KERNEL_NS::TlsUtil::GetPoller();
         if(!poller->PrepareLoop())
         {
             CRYSTAL_TRACE("thread1 prepare loop fail.")
 
             throw std::runtime_error("thread poller prepare fail");
-            return;
         }
 
         poller->EventLoop();
         poller->OnLoopEnd();
-     });
+    });
+    if(UNLIKELY(!addRet))
+    {
+        CRYSTAL_TRACE("add event loop task fail, thread:%s", _thread->ToString().c_str());
+        return Status::Failed;
+    }
 
-    _thread->Start();
+    // 2. 原生创建失败时等待状态已复位, 显式FinishClose仅负责清空未执行的任务和启动回调
+    const auto st = _thread->Start();
+    if(UNLIKELY(st != Status::Success))
+        _thread->FinishClose();
+
+    return st;
 }
 
 void LibEventLoopThread::Close()
@@ -138,6 +148,11 @@ const Poller * LibEventLoopThread::GetPollerNoAsync() const
 Poller *LibEventLoopThread::GetPollerNoAsync()
 {
     return _thread->GetPollerNoAsync();
+}
+
+bool LibEventLoopThread::IsWorking() const
+{
+    return _thread->IsWorking();
 }
 
 KERNEL_END

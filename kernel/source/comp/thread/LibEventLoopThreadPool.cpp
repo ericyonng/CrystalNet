@@ -64,14 +64,53 @@ LibEventLoopThreadPool::~LibEventLoopThreadPool()
 }
 
 
-void LibEventLoopThreadPool::Start()
+Int32 LibEventLoopThreadPool::_StartAndWaitReady(LibEventLoopThread *thread)
+{
+    // 1. 原生创建失败直接返回, 此时不得进入Poller等待
+    auto st = thread->Start();
+    if(UNLIKELY(st != Status::Success))
+    {
+        CRYSTAL_TRACE("start event loop thread fail, pool:%s, thread:%p, st:%d", _poolName.c_str(), thread, st);
+        return st;
+    }
+
+    // 2. 等待工作线程发布Poller; 提前退出必须识别为失败, 不能形成永久等待
+    Int32 count = 0;
+    Int32 logCountdown = 1;
+    while(!thread->GetPollerNoAsync())
+    {
+        if(UNLIKELY(!thread->IsWorking()))
+        {
+            CRYSTAL_TRACE("event loop thread quit before poller ready, pool:%s, thread:%p", _poolName.c_str(), thread);
+            return Status::Failed;
+        }
+
+        // 每1000次空转仍让出cpu, 避免等待方影响新线程初始化
+        if(++count < 1000)
+            continue;
+
+        KERNEL_NS::SystemUtil::YieldScheduler();
+        count = 0;
+
+        // 首次等待超时立即告警, 后续每1000次让出cpu再告警, 避免日志争抢输出通道拖慢初始化
+        if(--logCountdown != 0)
+            continue;
+
+        logCountdown = 1000;
+        CRYSTAL_TRACE("have no poller too long, pool:%s, newThread:%p", _poolName.c_str(), thread);
+    }
+
+    return Status::Success;
+}
+
+Int32 LibEventLoopThreadPool::Start()
 {
     if(_start.exchange(true))
-        return;
+        return _close.load(std::memory_order_acquire) ? Status::Failed : Status::Success;
 
     auto workingNum = _workingNum.load(std::memory_order_acquire);
     if(workingNum == 0)
-        return;
+        return Status::Success;
 
     for(Int32 idx = 0; idx < workingNum; ++idx)
     {
@@ -84,22 +123,16 @@ void LibEventLoopThreadPool::Start()
 
     for(Int32 idx = 0; idx < workingNum; ++idx)
     {
-        _threads[idx]->Start();
-
-        // 等待直到线程poller设置完成
-        Int32 count = 0;
-        while (!_threads[idx]->GetPollerNoAsync())
+        const auto st = _StartAndWaitReady(_threads[idx]);
+        if(UNLIKELY(st != Status::Success))
         {
-            // 让出cpu
-            if(++count < 1000)
-                continue;
-
-            // 超过1000次让出cpu并打印日志
-            KERNEL_NS::SystemUtil::YieldScheduler();
-            count = 0;
-            CRYSTAL_TRACE("have no poller too long, newThread:%p in thread pool Start", _threads[idx]);
+            // 初始启动失败不允许留下半可用线程池, Close按既有半关闭/完成关闭顺序清理已创建对象
+            Close();
+            return st;
         }
     }
+
+    return Status::Success;
 }
 
 void LibEventLoopThreadPool::Close()
@@ -176,100 +209,91 @@ Poller *LibEventLoopThreadPool::_SelectPoller(bool priorityToUsingNewThread)
         }
     }
 
-    // 2.如果线程都繁忙则创建新的线程
+    // 2.如果线程都繁忙则创建新的线程; 只有扩容慢路径持有锁, 就绪后先写槽位再发布工作线程数
     if(UNLIKELY(!thread))
     {
-        // 必须使用cas, 安全的更新 _workingNum, _workingNum 只允许递增, 不可减少
-        auto newValue = workingNum >= _maxNum?_maxNum:(workingNum + 1);
-        while (!_workingNum.compare_exchange_weak(workingNum, newValue, std::memory_order_acq_rel))
-        {
-            newValue = workingNum >= _maxNum ? _maxNum : (workingNum + 1);
-        }
-
-        // 线程数量递增, 则创建线程, 并选择新创建的线程
-        if(newValue != workingNum)
+        _resizeLck.Lock();
+        workingNum = _workingNum.load(std::memory_order_acquire);
+        if(workingNum < _maxNum)
         {
             auto newThread = new LibEventLoopThread(_poolName);
-            newThread->Start();
-            // 等待直到线程Poller设置完成
-            Int32 count = 0;
-            while (!newThread->GetPollerNoAsync())
+            const auto st = _StartAndWaitReady(newThread);
+            if(LIKELY(st == Status::Success))
             {
-                // 让出cpu
-                if(++count < 1000)
-                    continue;
-
-                // 超过1000次让出cpu并打印日志
-                KERNEL_NS::SystemUtil::YieldScheduler();
-                count = 0;
-                if(g_Log && g_Log->IsEnable(LogLevel::Debug))
-                    g_Log->Debug(LOGFMT_OBJ_TAG("have no poller too long, newThread:%p in thread pool"), newThread);
+                _threads[workingNum] = newThread;
+                _workingNum.store(workingNum + 1, std::memory_order_release);
+                thread = newThread;
             }
-            
-            _threads[newValue - 1] = newThread;
-            thread = newThread;
+            else
+            {
+                // 失败不增加workingNum, 因而不存在空槽或虚假的工作线程计数
+                CRYSTAL_RELEASE_SAFE(newThread);
+            }
         }
+        _resizeLck.Unlock();
     }
 
-    // 如果依然没有可选线程(都忙碌, 且不可创建新线程了, 则使用rr任意选择一个)
+    // 如果依然没有可选线程(都忙碌, 扩容失败或达到上限), 则使用rr选择一个已就绪线程
     if(UNLIKELY(!thread))
     {
         workingNum = _workingNum.load(std::memory_order_acquire);
-        auto rrIndex = _rrIndex.load(std::memory_order_acquire);
-        auto newIndex = rrIndex % workingNum;
-        while (!_rrIndex.compare_exchange_weak(rrIndex, (newIndex + 1) % workingNum, std::memory_order_acq_rel))
+        if(workingNum > 0)
         {
-            newIndex = rrIndex % workingNum;
-        }
+            auto rrIndex = _rrIndex.load(std::memory_order_acquire);
+            auto newIndex = rrIndex % workingNum;
+            while (!_rrIndex.compare_exchange_weak(rrIndex, (newIndex + 1) % workingNum, std::memory_order_acq_rel))
+            {
+                newIndex = rrIndex % workingNum;
+            }
 
-        thread = _threads[newIndex];
+            auto candidate = _threads[newIndex];
+            if(candidate && candidate->GetPollerNoAsync())
+                thread = candidate;
+
+            // 防御性处理尚未发布或已退出槽位, 轮询未命中可用线程时按序寻找
+            if(!thread)
+            {
+                for(Int32 idx = 0; idx < workingNum; ++idx)
+                {
+                    candidate = _threads[idx];
+                    if(!candidate || !candidate->GetPollerNoAsync())
+                        continue;
+
+                    thread = candidate;
+                    break;
+                }
+            }
+        }
     }
 
-    return thread->GetPollerNoAsync();
+    return thread ? thread->GetPollerNoAsync() : NULL;
 }
 
-void LibEventLoopThreadPool::MakeThreadEnough(Int32 threadNum)
+Int32 LibEventLoopThreadPool::MakeThreadEnough(Int32 threadNum)
 {
     threadNum = threadNum >= _maxNum ? _maxNum : threadNum;
 
-    do
+    // 与动态扩容共用慢路径锁, 每次只发布已就绪线程; 失败后可安全重试且不会跳过空槽
+    _resizeLck.Lock();
+    auto curWorkingNum = _workingNum.load(std::memory_order_acquire);
+    while(curWorkingNum < threadNum)
     {
-        auto curWorkingNum = _workingNum.load(std::memory_order_acquire);
-        if (threadNum <= curWorkingNum)
-            return;
-
-        // 先修改线程数量
-        while (!_workingNum.compare_exchange_weak(curWorkingNum, threadNum, std::memory_order_acq_rel))
+        auto newThread = new LibEventLoopThread(_poolName);
+        const auto st = _StartAndWaitReady(newThread);
+        if(UNLIKELY(st != Status::Success))
         {
-        
+            CRYSTAL_RELEASE_SAFE(newThread);
+            _resizeLck.Unlock();
+            return st;
         }
 
-        auto diffNum = threadNum - curWorkingNum;
-        for (Int32 idx = 0; idx < diffNum; ++idx)
-        {
-            auto newThread = new LibEventLoopThread(_poolName);
-            newThread->Start();
-            // 等待直到线程Poller设置完成
-            Int32 count = 0;
-            while (!newThread->GetPollerNoAsync())
-            {
-                // 让出cpu
-                if(++count < 1000)
-                    continue;
-
-                // 超过1000次让出cpu并打印日志
-                KERNEL_NS::SystemUtil::YieldScheduler();
-                count = 0;
-                if(g_Log)
-                    CLOG_DEBUG("have no poller too long, newThread:%p in thread pool", newThread);
-            }
-            
-            _threads[curWorkingNum + idx] = newThread;
-        }
-
-        break;
+        _threads[curWorkingNum] = newThread;
+        ++curWorkingNum;
+        _workingNum.store(curWorkingNum, std::memory_order_release);
     }
-    while (true);
+    _resizeLck.Unlock();
+
+    return Status::Success;
 }
 
 

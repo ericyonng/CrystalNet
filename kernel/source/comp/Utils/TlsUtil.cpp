@@ -102,7 +102,8 @@ void TlsUtil::DestroyTlsStack(TlsStack<TLS_STACK_DEFAULT_SIZE> *tlsStack)
         SetTlsValueNull();
 
     Byte8 *ptr = reinterpret_cast<Byte8 *>(tlsStack);
-    CRYSTAL_DELETE_SAFE(ptr);
+    // 与 GetTlsStack 中的 new Byte8[] 配对使用数组释放, 避免 alloc-dealloc mismatch
+    CRYSTAL_MULTI_DELETE_SAFE(ptr);
 }
 
 TlsCoDict *TlsUtil::GetTlsCoDict()

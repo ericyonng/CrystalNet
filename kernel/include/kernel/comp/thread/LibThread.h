@@ -42,6 +42,7 @@
 #include <kernel/comp/Variant/Variant.h>
 #include <kernel/comp/Lock/Impl/SpinLock.h>
 #include <kernel/comp/Lock/Impl/ConditionLocker.h>
+#include <kernel/common/status.h>
 #include <kernel/comp/thread/ThreadDefs.h>
 
 #include "kernel/comp/Coroutines/CoTask.h"
@@ -61,8 +62,11 @@ public:
     virtual ~LibThread();
     virtual void Release();
 
-    // 启动
-    void Start();
+    /*
+     * 创建并启动原生线程, 重复调用时已处于启动状态则直接返回成功
+     * @return Status::Success表示启动成功或已启动, 其他为错误码; 失败时不存在本对象新创建的运行线程
+     */
+    Int32 Start();
     // 关闭 = HalfClose + WaitDestroy合并
     void Close();
     // 半关闭 返回值表示可否执行WaitDestroy
@@ -106,6 +110,11 @@ public:
     bool IsBusy() const;
     // 是否启动
     bool IsStart() const;
+    /*
+     * 查询原生线程是否仍在运行, 包含创建后尚未进入工作循环的初始化阶段
+     * @return true表示已创建且尚未退出, false表示未创建、创建失败或已经退出
+     */
+    bool IsWorking() const;
     // 全局自增id
     UInt64 GetId() const;
     // 线程id
@@ -136,8 +145,12 @@ private:
     static void *ThreadHandler(void *param);
 #endif
 
-    // 创建线程
-    void _CreateThread(UInt64 unixStackSize = THREAD_DEF_STACK_SIZE);
+    /*
+     * 创建原生线程并维护工作状态, 由Start调用, 不在本接口内等待线程初始化
+     * @param unixStackSize Windows/Linux线程栈大小, 0表示使用系统默认
+     * @return Status::Success表示原生线程创建成功, 其他为错误码
+     */
+    Int32 _CreateThread(UInt64 unixStackSize = THREAD_DEF_STACK_SIZE);
 
 private:
 
@@ -166,13 +179,17 @@ private:
     std::atomic<IThreadStartUp *> _threadStartUp;
 };
 
-// 启动
-ALWAYS_INLINE void LibThread::Start()
+// 启动并恢复失败时的调用状态, 使对象不会伪装成已启动
+ALWAYS_INLINE Int32 LibThread::Start()
 {
     if(_isStart.exchange(true, std::memory_order_acq_rel))
-        return;
+        return Status::Success;
 
-    _CreateThread();
+    const auto st = _CreateThread();
+    if(UNLIKELY(st != Status::Success))
+        _isStart.store(false, std::memory_order_release);
+
+    return st;
 }
 
 // 关闭
@@ -320,6 +337,11 @@ ALWAYS_INLINE bool LibThread::IsBusy() const
 ALWAYS_INLINE bool LibThread::IsStart() const
 {
     return _isStart.load(std::memory_order_acquire);
+}
+
+ALWAYS_INLINE bool LibThread::IsWorking() const
+{
+    return _isWorking.load(std::memory_order_acquire);
 }
 
 ALWAYS_INLINE UInt64 LibThread::GetId() const

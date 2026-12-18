@@ -533,6 +533,11 @@ Int32 SignalHandleUtil::Init()
         if(_concernSignals.find(idx) != _concernSignals.end())
             continue;
 
+        // SIGPIPE 已在上方设置为 SIG_IGN, 必须保留该防护, 使 send 返回 EPIPE 后走现有会话关闭流程;
+        // 不得覆盖成 CatchSigHandler, 否则会在异步信号上下文执行类型解修饰、分配和日志等非安全操作
+        if(idx == SIGPIPE)
+            continue;
+
         if(::signal(idx, CatchSigHandler) == SIG_ERR)
         {
             auto errNo = KERNEL_NS::SystemUtil::GetErrNo();

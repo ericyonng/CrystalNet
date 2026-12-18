@@ -290,14 +290,15 @@ void LibThread::LibThreadHandlerLogic(void *param)
 
     try
     {
-        quitLck.Lock();
-
-        isWorking.store(false, std::memory_order_release);
         isBusy.store(false, std::memory_order_release);
         enableAddTask.store(false, std::memory_order_release);
-        quitLck.Unlock();
 
+        // Sinal 内部会自行加锁, 调用时不得持有 quitLck; 先唤醒再设置完成状态,
+        // 等待者重新获得锁后才能看到 isWorking=false 并释放对象, 解锁后本线程不再访问该对象
         quitLck.Sinal();
+        quitLck.Lock();
+        isWorking.store(false, std::memory_order_release);
+        quitLck.Unlock();
     }
     catch(...)
     {
@@ -330,33 +331,62 @@ void *LibThread::ThreadHandler(void *param)
 
 #endif
 
-void LibThread::_CreateThread(UInt64 unixStackSize)
+Int32 LibThread::_CreateThread(UInt64 unixStackSize)
 {
-    Int32 ret = 0;
 #if CRYSTAL_TARGET_PLATFORM_WINDOWS
-        UInt32 threadId = 0;
-        auto threadHandle = reinterpret_cast<HANDLE>(::_beginthreadex(NULL, static_cast<UInt32>(unixStackSize)
+    UInt32 threadId = 0;
+
+    // 先标记工作中再创建, 避免快速退出的子线程已经清除状态后又被调用方覆盖为true
+    _isWorking.store(true, std::memory_order_release);
+    auto threadHandle = reinterpret_cast<HANDLE>(::_beginthreadex(NULL, static_cast<UInt32>(unixStackSize)
         , LibThread::ThreadHandler, static_cast<void *>(this), 0, &threadId));
-        
-        // 释放资源
-        if(LIKELY(threadHandle != INVALID_HANDLE_VALUE))
-            ::CloseHandle(threadHandle);
+    if(UNLIKELY(!threadHandle))
+    {
+        // _beginthreadex 失败返回NULL, errno保存CRT错误; 必须恢复状态并向上报告, 禁止让调用方空等Poller
+        const Int32 crtErr = errno;
+        const auto winErr = ::GetLastError();
+        _isWorking.store(false, std::memory_order_release);
+        CRYSTAL_TRACE("beginthreadex fail, thread:%p, stackSize:%llu, crtErr:%d, winErr:%lu, threadId:%u"
+            , this, unixStackSize, crtErr, static_cast<unsigned long>(winErr), threadId);
+        return Status::Failed;
+    }
+
+    // 句柄只用于等待/控制, 本框架由状态机管理生命周期, 创建成功后立即关闭冗余句柄
+    ::CloseHandle(threadHandle);
 #else
-        pthread_t theadkey;
-        pthread_attr_t threadAttr;
-        pthread_attr_init(&threadAttr);
-        if(unixStackSize)
-           pthread_attr_setstacksize(&threadAttr, unixStackSize);
-        ret = pthread_create(&theadkey, &threadAttr, &LibThread::ThreadHandler, (void *)this);
-        pthread_attr_destroy(&threadAttr);
-        if(ret != 0)
+    pthread_t threadKey;
+    pthread_attr_t threadAttr;
+    Int32 ret = ::pthread_attr_init(&threadAttr);
+    if(UNLIKELY(ret != 0))
+    {
+        CRYSTAL_TRACE("pthread_attr_init fail, thread:%p, ret:%d", this, ret);
+        return Status::Failed;
+    }
+
+    if(unixStackSize)
+    {
+        ret = ::pthread_attr_setstacksize(&threadAttr, static_cast<size_t>(unixStackSize));
+        if(UNLIKELY(ret != 0))
         {
-            printf("\nret=%d\n", ret);
-            perror("pthread_create error!");
+            ::pthread_attr_destroy(&threadAttr);
+            CRYSTAL_TRACE("pthread_attr_setstacksize fail, thread:%p, stackSize:%llu, ret:%d", this, unixStackSize, ret);
+            return Status::Failed;
         }
+    }
+
+    // 与Windows路径一致, 创建前标记工作中, 创建失败立即回滚
+    _isWorking.store(true, std::memory_order_release);
+    ret = ::pthread_create(&threadKey, &threadAttr, &LibThread::ThreadHandler, (void *)this);
+    ::pthread_attr_destroy(&threadAttr);
+    if(UNLIKELY(ret != 0))
+    {
+        _isWorking.store(false, std::memory_order_release);
+        CRYSTAL_TRACE("pthread_create fail, thread:%p, stackSize:%llu, ret:%d", this, unixStackSize, ret);
+        return Status::Failed;
+    }
 #endif
 
-        _isWorking.store(true, std::memory_order_release);
+    return Status::Success;
 }
 
 

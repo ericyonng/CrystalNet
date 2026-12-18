@@ -68,6 +68,7 @@ public:
     Int32 Start();
     void Close();
     void CloseAndReopen();
+    // 唤醒已绑定的落盘协程; 初始化失败且尚未绑定唤醒器时不执行任何操作
     void Flush();
     void WriteLog(const LogLevelInfoCfg &levelCfg, LogData *logData);
     Int32 GetThreadRelationId() const;

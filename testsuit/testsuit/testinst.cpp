@@ -289,9 +289,10 @@ void TestInst::Run(int argc, char const *argv[])
     else
     {
         TestHttp::Run();
-        if((argc > 1) && (std::strcmp(argv[1], "--http-only") == 0))
-            return;
-        TestService::Run(argc, argv);
+        const bool httpOnly = (argc > 1) && (std::strcmp(argv[1], "--http-only") == 0);
+        // HTTP-only 同样必须走下方统一 Destroy, 禁止提前返回后遗留工作线程与静态对象无序析构
+        if(!httpOnly)
+            TestService::Run(argc, argv);
     }
     // TestInlineStatic::Run();
     // TestList::Run();

@@ -70,7 +70,7 @@ public:
     * 初始化
     * @param(minNum):最小线程数
     * @param(maxNum):最大线程数
-    * @param(unixStackSize):linux下设置的线程栈大小, 0表示不设置,THREAD_DEF_STACK_SIZE默认值给10MB
+    * @param(unixStackSize):Windows/Linux线程栈大小, 0表示使用系统默认, THREAD_DEF_STACK_SIZE默认为10MB
     */
     void Init(Int32 minNum, Int32 maxNum, UInt64 unixStackSize = THREAD_DEF_STACK_SIZE);
     // 启动线程池
@@ -145,7 +145,7 @@ private:
     std:: atomic<Int32> _maxNum;       // 最大线程数
     std:: atomic<Int32> _curTotalNum;  // 当前线程数
     std:: atomic<Int32> _waitNum;      // 正在挂起的线程数
-    UInt64 _unixStackSize;             // 只有linux下可设置线程栈大小
+    UInt64 _unixStackSize;             // Windows/Linux线程栈大小, 0表示使用系统默认
     std:: atomic_bool _isInit;         // 是否初始化过
     std:: atomic_bool _isWorking;      // 是否正在工作
     std:: atomic_bool _isDestroy;      // 是否正在销毁

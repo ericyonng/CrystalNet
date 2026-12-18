@@ -174,7 +174,7 @@ bool LibLog::Init(const Byte8 *logConfigFile, const Byte8 *logCfgDir, YamlMemory
                     CRYSTAL_TRACE("newSpecifyLog INIT fail log file name=%s, file id:%d logPath=%s, status=%d"
                     , logFileCfg ? logFileCfg->FileName.c_str() : "", cfg.FileId, logPath.c_str(), status);
 
-                    CRYSTAL_DELETE_SAFE(specifyLog);
+                    SpecifyLog::Delete_SpecifyLog(specifyLog);
                     return false;
                 }
                 isNewLog = true;
@@ -185,7 +185,15 @@ bool LibLog::Init(const Byte8 *logConfigFile, const Byte8 *logCfgDir, YamlMemory
             auto &threads= g_EventLoopHeavyTaskThreadPool->GetThreads();
             if(workingNum <= specifyLog->GetThreadRelationId())
             {
-                g_EventLoopHeavyTaskThreadPool->MakeThreadEnough(specifyLog->GetThreadRelationId() + 1);
+                const auto makeRet = g_EventLoopHeavyTaskThreadPool->MakeThreadEnough(specifyLog->GetThreadRelationId() + 1);
+                if(UNLIKELY(makeRet != Status::Success))
+                {
+                    CRYSTAL_TRACE("make log worker enough fail, relationId:%d, workingNum:%d, st:%d"
+                        , specifyLog->GetThreadRelationId(), workingNum, makeRet);
+                    if(isNewLog)
+                        SpecifyLog::Delete_SpecifyLog(specifyLog);
+                    return false;
+                }
             }
             auto realRelationId = specifyLog->GetThreadRelationId() % threads.size();
             if(_threadRelationLogs.size() <= realRelationId)

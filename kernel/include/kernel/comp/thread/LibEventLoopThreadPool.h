@@ -32,8 +32,11 @@
 #include <kernel/kernel_export.h>
 #include <kernel/common/BaseMacro.h>
 #include <kernel/common/BaseType.h>
+#include <kernel/common/status.h>
 #include <vector>
 #include <kernel/comp/LibString.h>
+#include <kernel/comp/Lock/Impl/SpinLock.h>
+#include <kernel/comp/Log/log.h>
 
 #include "kernel/comp/Coroutines/CoTask.h"
 #include <kernel/comp/Poller/Poller.h>
@@ -54,12 +57,21 @@ public:
         delete this;
     }
 
-    void Start();
+    /*
+     * 创建初始线程并逐个等待Poller就绪, 任一线程失败会关闭本池已创建的线程
+     * @return Status::Success表示初始线程全部就绪或配置为0个, 其他为错误码
+     */
+    Int32 Start();
     void Close();
     void HalfClose();
     void FinishClose();
 
-    // 线程池执行行为
+    /*
+     * 将闭包投递到选中的Poller, 无可用Poller时记录错误并直接返回, 闭包不会执行
+     * @tparam LambdaType 任务闭包类型, 需支持lam()且返回void, 按转发引用传入以避免额外复制
+     * @param lambda 待执行闭包, 成功投递后由Poller线程调用, 失败时不执行
+     * @param priorityToUsingNewThread true表示优先尝试新线程, false表示先寻找空闲线程
+     */
     template<typename LambdaType>
     #ifdef CRYSTAL_NET_CPP20
     requires requires (LambdaType lam) 
@@ -75,6 +87,13 @@ public:
         }
         
         auto poller = _SelectPoller(priorityToUsingNewThread);
+        if(UNLIKELY(!poller))
+        {
+            if(g_Log)
+                CLOG_ERROR("no available poller, drop send task, pool:%s", _poolName.c_str());
+            return;
+        }
+
         poller->Push(std::forward<LambdaType>(lambda));
     }
 
@@ -94,6 +113,14 @@ public:
         // res必须有ToString接口
         res.ToString();
     }
+    /*
+     * 投递闭包并以协程返回执行结果, 调用方必须co_await驱动任务; 无线程或已关闭时返回空结果
+     * @tparam ResType 结果类型, 需可移动构造并提供Release/ToString, 最终由SmartPtr管理生命周期
+     * @tparam LambdaType 任务闭包类型, 调用后返回ResType, 按转发引用移交以避免额外复制
+     * @param lamb 待执行闭包, 成功投递后由Poller线程调用
+     * @param priorityToUsingNewThread true表示优先尝试新线程, false表示先寻找空闲线程
+     * @return co_await完成后得到执行结果; 线程池关闭或无可用Poller时为空SmartPtr
+     */
     CoTask<KERNEL_NS::SmartPtr<ResType, AutoDelMethods::Release>> SendAsync(LambdaType &&lamb, bool priorityToUsingNewThread = false)
     {
         if(UNLIKELY(_disablePost.load(std::memory_order_acquire)))
@@ -102,6 +129,12 @@ public:
         }
 
         auto poller = _SelectPoller(priorityToUsingNewThread);
+        if(UNLIKELY(!poller))
+        {
+            if(g_Log)
+                CLOG_ERROR("no available poller, cancel send async task, pool:%s", _poolName.c_str());
+            co_return KERNEL_NS::SmartPtr<ResType, AutoDelMethods::Release>();
+        }
 
         co_return co_await poller->template SendAsync<ResType, LambdaType>(std::forward<LambdaType>(lamb));
     }
@@ -144,18 +177,32 @@ public:
 
     Poller *SelectPoller(bool priorityToUsingNewThread = false);
 
-    void MakeThreadEnough(Int32 threadNum);
+    /*
+     * 将线程数补足到指定值并等待新增线程Poller就绪
+     * @param threadNum 期望的最小线程数, 超过上限时按上限处理
+     * @return Status::Success表示无需扩容或全部扩容成功, 其他为创建或启动错误码
+     */
+    Int32 MakeThreadEnough(Int32 threadNum);
     std::vector<LibEventLoopThread *> &GetThreads();
     
 private:
     Poller *_SelectPoller(bool priorityToUsingNewThread = false);
+
+    /*
+     * 启动单个事件循环线程并等待Poller发布, 仅由调用方持有并清理thread
+     * @param thread 非空的事件循环线程, 本接口不取得所有权, 失败后仍由调用方关闭或释放
+     * @return Status::Success表示Poller已就绪, 其他为原生创建失败或线程提前退出
+     */
+    Int32 _StartAndWaitReady(LibEventLoopThread *thread);
     
 private:
     const Int32 _maxNum;
-    // 只允许递增, 不可减少
+    // 已完整创建并发布的线程数量, 只在扩容慢路径递增
     std::atomic<Int32> _workingNum;
     std::vector<LibEventLoopThread *> _threads;
     std::atomic<Int32> _rrIndex;
+    // 串行化创建/扩容及槽位发布, 空闲选择与轮询路径不持有该锁
+    SpinLock _resizeLck;
 
     std::atomic_bool _start;
     std::atomic_bool _close;

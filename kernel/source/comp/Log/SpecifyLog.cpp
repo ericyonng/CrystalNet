@@ -359,7 +359,9 @@ const LibString &SpecifyLog::GetLogName() const
 
 void SpecifyLog::Flush()
 {
-    _wakeupFlush->Sinal();
+    // 初始化失败的对象可能尚未绑定落盘协程, 此时没有等待者需要唤醒, 直接由Close继续释放资源
+    if(_wakeupFlush)
+        _wakeupFlush->Sinal();
 }
 
 
