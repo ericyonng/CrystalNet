@@ -424,12 +424,17 @@ bool EpollTcpPoller::_TryHandleConnecting(UInt64 sessionId, Int32 events)
             g_Log->NetDebug(LOGFMT_OBJ_TAG("epoll poller info:%s _TryHandleConnecting fail connect and will _ReleaseConnect info:%s")
                                     , ToString().c_str(), connectPendingInfo->ToString().c_str());   
 
-        // 无重试且无需域名多地址回退时立即失败，避免等待重连定时器
+        // 总预算内即使重试次数已用尽也交给定时器继续; 默认或已到期时才立即失败
         const bool willSwitchTargetIp = connectPendingInfo->_connectInfo->_targetIp._isHostName
             && (connectPendingInfo->_connectInfo->_currentSwitchTargetIpLeft > 0);
-        if(!connectPendingInfo->_reconnectTimer
-            || ((connectPendingInfo->_leftRetryTimes <= 0) && !willSwitchTargetIp))
-            _OnConnectFailure(connectPendingInfo->_connectInfo, connectPendingInfo, Status::Socket_ConnectFail);
+        const bool retryWithinDeadline = (connectPendingInfo->_connectInfo->_deadlineMs > 0)
+            && (LibTime::NowMilliTimestamp() < connectPendingInfo->_connectInfo->_deadlineMs);
+        if(!retryWithinDeadline && (!connectPendingInfo->_reconnectTimer
+            || ((connectPendingInfo->_leftRetryTimes <= 0) && !willSwitchTargetIp)))
+        {
+            const Int32 failErr = (connectPendingInfo->_connectInfo->_deadlineMs > 0) ? Status::Socket_ConnectTimeOut : Status::Socket_ConnectFail;
+            _OnConnectFailure(connectPendingInfo->_connectInfo, connectPendingInfo, failErr);
+        }
         return true;
     }
         
@@ -673,6 +678,12 @@ void EpollTcpPoller::_OnAsynConnect(PollerEvent *ev)
         _OnConnectFailure(connectInfo.pop(), NULL, Status::Error);
         return;
     }
+    // 同步 DNS 无法被中断, 返回后仍需先检查总预算, 过期后不得创建新的连接尝试
+    if((connectInfo->_deadlineMs > 0) && (LibTime::NowMilliTimestamp() >= connectInfo->_deadlineMs))
+    {
+        _OnConnectFailure(connectInfo.pop(), NULL, Status::Socket_ConnectTimeOut);
+        return;
+    }
 
     auto newPending = _CreateNewConectPendingInfo(connectInfo, currentIp, connectInfo->_retryTimes);
     if(!newPending)
@@ -694,7 +705,8 @@ void EpollTcpPoller::_OnAsynConnect(PollerEvent *ev)
     {// pending
         _OnConnectPending(newPending);
     }
-    else if(newPending->_leftRetryTimes <= 0 || giveup)
+    else if(((newPending->_leftRetryTimes <= 0)
+        && !((connectInfo->_deadlineMs > 0) && (LibTime::NowMilliTimestamp() < connectInfo->_deadlineMs))) || giveup)
     {
         _OnConnectFailure(connectInfo.pop(), newPending, errCode);
         return;
@@ -709,6 +721,12 @@ void EpollTcpPoller::_OnAsynConnect(PollerEvent *ev)
                 // pending
                 auto newPending = timer->GetParams()[1].AsPtr<LibConnectPendingInfo>();
                 auto connectInfo = newPending->_connectInfo;
+                // 每次重连前先检查绝对截止点, 到期销毁 pending 并停止自动重试定时器
+                if((connectInfo->_deadlineMs > 0) && (LibTime::NowMilliTimestamp() >= connectInfo->_deadlineMs))
+                {
+                    _OnConnectFailure(connectInfoCache, newPending, Status::Socket_ConnectTimeOut);
+                    return;
+                }
                 // 记录失败的ip
                 connectInfo->_failureIps.insert(newPending->_currentTargetIp);
                 KERNEL_NS::LibString newTargetIp;
@@ -726,6 +744,9 @@ void EpollTcpPoller::_OnAsynConnect(PollerEvent *ev)
                             // TODO: 切换ip
                             if(_TryGetNewTargetIp(newPending->_connectInfo->_targetIp, newPending->_connectInfo->_failureIps, newTargetIp))
                             {
+                                // 总预算模式下每个候选IP都有完整重试次数; 原默认路径不重置以保持兼容
+                                if(connectInfoCache->_deadlineMs > 0)
+                                    newPending->_leftRetryTimes = connectInfoCache->_retryTimes + 1;
                                 if(g_Log->IsEnable(LogLevel::NetInfo))
                                     g_Log->NetInfo(LOGFMT_OBJ_TAG("connect to %s[%s]:%hu fail, will try connect new ip:%s[%s]:%hu...\n connect info:%s")
                                 , connectInfo->_targetIp._ip.c_str(), newPending->_currentTargetIp.c_str(), connectInfo->_targetPort
@@ -735,6 +756,13 @@ void EpollTcpPoller::_OnAsynConnect(PollerEvent *ev)
                             }
                         }
                         
+                        // 候选与重试次数耗尽但总预算未尽时, 继续当前IP而不是让单IP域名提前失败
+                        if((connectInfoCache->_deadlineMs > 0) && (LibTime::NowMilliTimestamp() < connectInfoCache->_deadlineMs))
+                        {
+                            newPending->_leftRetryTimes = connectInfoCache->_retryTimes + 1;
+                            break;
+                        }
+
                         if(g_Log->IsEnable(LogLevel::NetError))
                             g_Log->NetError(LOGFMT_OBJ_TAG("%s try connect fail by trying many times!"), newPending->ToString().c_str());
 
@@ -748,6 +776,13 @@ void EpollTcpPoller::_OnAsynConnect(PollerEvent *ev)
                 newPending->_reconnectTimer = NULL;
                 _DestroyConnect(newPending, false);
 
+                // 候选切换可能再次执行同步 DNS, 创建新 pending 前再次检查总预算
+                if((connectInfoCache->_deadlineMs > 0) && (LibTime::NowMilliTimestamp() >= connectInfoCache->_deadlineMs))
+                {
+                    _OnConnectFailure(connectInfoCache, NULL, Status::Socket_ConnectTimeOut);
+                    LibTimer::DeleteThreadLocal_LibTimer(timer);
+                    return;
+                }
                 newPending = _CreateNewConectPendingInfo(connectInfo, newTargetIp, leftRetryTimes);
                 if(!newPending)
                 {
@@ -773,8 +808,9 @@ void EpollTcpPoller::_OnAsynConnect(PollerEvent *ev)
                 {// pending epoll 事件监听
                     _OnConnectPending(newPending);
                 }
-                else if(newPending->_leftRetryTimes <= 0 || giveup)
-                {// 次数不足失败
+                else if(((newPending->_leftRetryTimes <= 0)
+                    && !((connectInfoCache->_deadlineMs > 0) && (LibTime::NowMilliTimestamp() < connectInfoCache->_deadlineMs))) || giveup)
+                {// 次数不足失败且总预算已耗尽, 或底层明确禁止继续重试
                     _OnConnectFailure(connectInfoCache, newPending, errCode);
                     return;
                 }
@@ -788,11 +824,11 @@ void EpollTcpPoller::_OnAsynConnect(PollerEvent *ev)
             auto delg = DelegateFactory::Create<decltype(__tryAgainTimeOut), void, LibTimer *>(__tryAgainTimeOut);
             newPending->_reconnectTimer->GetParams().BecomeDict()[1] = newPending;
             newPending->_reconnectTimer->SetTimeOutHandler(delg);
-            // 没配置定时时长默认30s
-            if(connectInfoCache->_periodMs != 0)
-                newPending->_reconnectTimer->Schedule(connectInfoCache->_periodMs);
-            else
-                newPending->_reconnectTimer->Schedule(KERNEL_NS::TimeSlice::FromSeconds(30));
+            // 首次重连间隔不得超过剩余总预算; 未启用总预算时保持原周期与默认30秒
+            Int64 reconnectMs = (connectInfoCache->_periodMs != 0) ? connectInfoCache->_periodMs : 30000;
+            if(connectInfoCache->_deadlineMs > 0)
+                reconnectMs = std::max<Int64>(1, std::min<Int64>(reconnectMs, connectInfoCache->_deadlineMs - LibTime::NowMilliTimestamp()));
+            newPending->_reconnectTimer->Schedule(reconnectMs);
         }
         
         if(g_Log->IsEnable(LogLevel::NetInfo))
@@ -1371,6 +1407,14 @@ void EpollTcpPoller::_OnRealDoQuitServiceSessionEvent(PollerEvent *ev)
 
 void EpollTcpPoller::_OnConnectSuc(LibConnectPendingInfo *&connectPendingInfo)
 {
+    // 连接完成晚于总 deadline 时按超时失败, 不得继续创建 Session 或派发成功事件
+    if(connectPendingInfo && connectPendingInfo->_connectInfo
+        && (connectPendingInfo->_connectInfo->_deadlineMs > 0)
+        && (LibTime::NowMilliTimestamp() >= connectPendingInfo->_connectInfo->_deadlineMs))
+    {
+        _OnConnectFailure(connectPendingInfo->_connectInfo, connectPendingInfo, Status::Socket_ConnectTimeOut);
+        return;
+    }
     if(g_Log->IsEnable(LogLevel::NetDebug))
         g_Log->NetDebug(LOGFMT_OBJ_TAG("connect to:%s[%s]:%hu success.\npending info:%s")
         , connectPendingInfo->_connectInfo->_targetIp._ip.c_str(), connectPendingInfo->_currentTargetIp.c_str()

@@ -98,6 +98,8 @@ public:
         TlsCloseNotify = 4,
         CloseAfterFlush = 5,
         ExpectContinue = 6,
+        // 客户端 I/O 线程发现额外响应或空闲期数据, 通知 owner 禁止复用并关闭 Session
+        ClientReuseForbidden = 7,
     };
 };
 

@@ -77,6 +77,10 @@ public:
     Int32 GetReusedSessionCountForTest() const override;
     // 具体实现测试观测, 不扩大 IHttpClient 的虚函数表
     Int32 GetReplaySnapshotCountForTest() const { return _replaySnapshotCountForTest; }
+#ifdef ENABLE_TEST_SERVICE
+    // 在下一次重放快照完成后延迟指定毫秒, 用于确定性验证发送前 deadline 检查; 0 表示不延迟
+    static void SetReplaySnapshotDelayForTest(Int32 delayMs);
+#endif
     Int32 SetTlsClientCert(const LibString &certFile, const LibString &keyFile) override;
     void SetFollowRedirects(bool enable) override;
 
@@ -95,7 +99,7 @@ public:
 private:
     void _CompleteRequest(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> pending, Int32 errCode, HttpResponse *response = NULL);
     void _OnSessionDestroyEv(LibEvent *ev);
-    void _OnResponse(UInt64 sessionId, HttpResponse *response);
+    void _OnResponse(UInt64 sessionId, HttpResponse *response, bool reuseAllowed);
     void _OnTlsResult(UInt64 sessionId, Int32 errCode);
     void _OnStackClosed(UInt64 sessionId, Int32 errCode);
     Int32 _ResolveRequestUrl(HttpRequest *request, HttpUrl &out);

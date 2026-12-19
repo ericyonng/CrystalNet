@@ -64,6 +64,7 @@ public:
 private:
     virtual Int32 _OnInit() override;
     virtual Int32 _OnStart() override;
+    // 在Poller确认发送排空后执行明文半关闭, 随后清理定时器、完成EOF解析并通知bridge; socket由LibSession继续释放
     virtual void _OnWillClose() override;
 
     SessionStateImpl *_impl;

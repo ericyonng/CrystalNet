@@ -65,6 +65,9 @@ struct KERNEL_EXPORT AddrIpConfig
     // 最多解析多少次新地址(连接失败最多多少次尝试)
     Int32 _mostSwitchIpCount = 0;
 
+    // 可选连接总预算(毫秒), 覆盖所有候选IP与重试; 0=不启用并保持原有逐次period/retry行为
+    Int64 _totalTimeoutMs = 0;
+
     KERNEL_NS::LibString ToString() const;
 
     // 首选族, 仅作为解析前的地址族提示(连接实际地址族以解析结果为准)

@@ -35,6 +35,8 @@
 #include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
 #include <kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h>
 #include <kernel/comp/NetEngine/LibPacket.h>
+#include <kernel/comp/NetEngine/LibSocket.h>
+#include <kernel/comp/Utils/SocketUtil.h>
 #include <kernel/comp/Timer/LibTimer.h>
 
 #include "OptionComp/Http/Impl/HttpProtocolStack.h"
@@ -127,7 +129,20 @@ void HttpSessionStateComp::_OnWillClose()
         return;
     }
 
-    // 关闭流程里清理尚未到期的一次性生命周期定时器
+    // 1. CloseAfterFlush的输出流已由Poller确认排空, 此刻才允许半关闭写方向, 避免提前截断同流响应
+    if(_impl->_shutdownWriteAfterFlush)
+    {
+        _impl->_shutdownWriteAfterFlush = false;
+        auto *sock = _session ? _session->GetSock() : NULL;
+        if(sock && SocketUtil::IsValidSock(sock->GetSock()))
+        {
+            const Int32 shutdownErr = SocketUtil::ShutdownWrite(sock->GetSock());
+            if(shutdownErr != Status::Success)
+                CLOG_NET_WARN("shutdown write after flush failed session:%llu err:%d", _impl->_sessionId, shutdownErr);
+        }
+    }
+
+    // 2. 关闭流程里清理尚未到期的一次性生命周期定时器
     if(_impl->_lifetimeTimer)
     {
         _impl->_lifetimeTimer->Cancel();
@@ -135,6 +150,7 @@ void HttpSessionStateComp::_OnWillClose()
         _impl->_lifetimeTimer = NULL;
     }
 
+    // 3. 按关闭原因决定能否完成EOF定界报文, 只有完整报文才交付给业务handler
     auto stack = _session->GetProtocolStack();
     if(UNLIKELY(!stack))
     {
@@ -186,9 +202,9 @@ void HttpSessionStateComp::_OnWillClose()
         }
     }
 
+    // 4. 归还入站预算并通知bridge关闭结果, socket及Session仍由Poller按原生命周期释放
     _impl->ReleasePendingInbound();
 
-    // 关闭
     auto closeHandler = httpStack->GetCloseHandler();
     if(LIKELY(closeHandler))
     {

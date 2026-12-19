@@ -595,8 +595,15 @@ void HttpServer::_OnRequest(UInt64 sessionId, HttpRequest *request)
         request->Release();
         if(!context->_closed)
         {
+            // 队列超限只拒绝新请求: 排队项立即释放, 当前 handler 的最终响应仍须有序交付
             context->_closed = true;
-            bridge->CloseSession(sessionId);
+            context->_drainResponseBeforeClose = context->_handling;
+            for(auto *queuedRequest : context->_requests)
+                queuedRequest->Release();
+            context->_requests.clear();
+            context->_pendingContinues.clear();
+            if(!context->_drainResponseBeforeClose)
+                bridge->CloseSession(sessionId);
         }
         return;
     }
@@ -635,12 +642,17 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
 
                 auto *ownerPoller = _ownerPoller;
                 timer->Cancel();
-                if(context->_timedOut || context->_closed || !context->_handling)
+                // 队列溢出后的 drain 仍需执行 handler 超时和 504, 不能因 _closed 跳过终止路径
+                if(context->_timedOut || (context->_closed && !context->_drainResponseBeforeClose) || !context->_handling)
                 {
-                    ownerPoller->Push([timer]()
+                    auto cleanup = [timer]()
                     {
                         LibTimer::DeleteThreadLocal_LibTimer(timer);
-                    });
+                    };
+                    auto *cleanupEvent = ActionPollerEvent::New_ActionPollerEvent();
+                    cleanupEvent->_action = KERNEL_CREATE_CLOSURE_DELEGATE(cleanup, void);
+                    if(!ownerPoller->Push(cleanupEvent))
+                        LibTimer::DeleteThreadLocal_LibTimer(timer);
                     return;
                 }
 
@@ -673,10 +685,14 @@ void HttpServer::_StartNext(SmartPtr<HttpSessionContext, AutoDelMethods::Release
                     timeoutRes->Release();
                 }
 
-                ownerPoller->Push([timer]()
+                auto cleanup = [timer]()
                 {
                     LibTimer::DeleteThreadLocal_LibTimer(timer);
-                });
+                };
+                auto *cleanupEvent = ActionPollerEvent::New_ActionPollerEvent();
+                cleanupEvent->_action = KERNEL_CREATE_CLOSURE_DELEGATE(cleanup, void);
+                if(!ownerPoller->Push(cleanupEvent))
+                    LibTimer::DeleteThreadLocal_LibTimer(timer);
             });
 
             context->_handlerTimer = timer;
@@ -898,6 +914,7 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
     if(context->_timedOut)
     {
         // 会话已由超时逻辑回 504 并关闭, handler 的结果直接丢弃
+        context->_drainResponseBeforeClose = false;
         _ReleaseRequest(context, request);
         response->Release();
         context->_handling = false;
@@ -917,13 +934,15 @@ CoTask<void> HttpServer::_HandleRequest(SmartPtr<HttpSessionContext, AutoDelMeth
     
     auto bridge = GetComp<HttpSessionBridge>();
     bool sendOk = true;
-    if(!context->_closed)
+    if(!context->_closed || context->_drainResponseBeforeClose)
     {
+        // 队列超限不吞掉当前已接受请求的响应; 响应入队后再走既有有序关闭流程
         sendOk = bridge->SendHttpMsg(context->_sessionId, response);
         if(sendOk)
             context->_nextFinalResponseSequence = std::max(context->_nextFinalResponseSequence, request->GetRequestSequence() + 1);
         response = NULL;
     }
+    context->_drainResponseBeforeClose = false;
     _ReleaseRequest(context, request);
     if(response)
         response->Release();

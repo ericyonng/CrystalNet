@@ -67,7 +67,7 @@ co_await client->Shutdown();
 - 基础 URL 可带路径：`http://host/api` + `HttpGet("health")` → `/api/health`；`SetPath` 接受完整 `http://`/`https://` URL 覆盖基础 URL，TLS 上下文按首次 https 请求按需创建。完整 URL 自带 query 会与 `SetQuery/AddQueryParamRfc3986` 合并；相对 path 中内嵌的 `?query` 会先拆分再与后续参数合并，避免生成双 `?`。base URL 自带 query 仅在请求 path 为空时沿用，不会自动传播到每个相对请求路径。
 - **keep-alive 连接池（默认关闭）**：默认一请求一连接，牺牲 TCP/TLS 握手开销换取最强的请求/响应隔离，避免异常对端的晚到响应污染后续请求。明确信任对端且需要复用时调用 `SetKeepAlivePool(true)`；同一 `scheme://host:port` 可复用 TCP/TLS 会话，`SetKeepAlivePool(false)` 关闭并清空池。`SetPoolIdleTimeout(ms)` 默认 55s（运行时修改立即重建清理定时器，0 表示不做空闲回收）；`SetPoolMaxIdlePerHost(n)` 默认 8，只影响后续归还，不裁剪已有连接。`SetMaxActiveConnectionsPerOrigin(n)` 限制每 origin 活动连接许可（默认 8，0=不限），超额请求按 FIFO 排队并计入 client 总在途上限；许可在请求完成且对应网络 driver 退出后才释放，调用方超时不会提前放大实际建连数。`Shutdown` 关闭所有池内会话，关闭后不会再重建清理定时器。EOF 定界的响应连接不会回池；重复 `Connection` 中任意 `close` 都禁止复用。
 - **签名/编码**：`HttpRequest::AddQueryParamRfc3986(k, v)` 追加 RFC3986 编码（空格 `%20`）；需要整串规范 query 用 `HttpUriEncode::BuildCanonicalQuery(params)`；解码用 `HttpUriEncode::Decode`。
-- `SetTimeout` 是客户端默认总超时；单请求可用 `HttpRequest::SetTimeoutMs(ms)` 覆盖，同一请求的重定向/重试链共享该总预算。超时只由 HttpClient 负责，**不要对 `Request` 返回的 `CoTask` 再调 `SetTimeout`**：任务级超时用 `ForceAwake` 打断协程，会与 Http 的等待/回收流程冲突（组件检测到会告警并忽略）。底层 `AsyncConnect/AddTcpListen` 尚无独立取消接口，调用方超时/关闭后，后台协程仍可能要等底层返回才能完全释放。
+- `SetTimeout` 是客户端默认总超时；单请求可用 `HttpRequest::SetTimeoutMs(ms)` 覆盖，同一请求的重定向/重试链共享该总预算。HTTP 会将剩余预算写入 `AddrIpConfig::_totalTimeoutMs`，底层所有候选 IP 与重试共享绝对截止点，晚于截止点的连接成功也会按失败处理。超时只由 HttpClient 负责，**不要对 `Request` 返回的 `CoTask` 再调 `SetTimeout`**：任务级超时用 `ForceAwake` 打断协程，会与 Http 的等待/回收流程冲突（组件检测到会告警并忽略）。底层 `AsyncConnect/AddTcpListen` 尚无独立取消接口，同步 DNS 无法被截止点中断，调用方超时/关闭后，后台协程仍可能要等底层返回才能完全释放。
 
 ### 2.2 必须 co_await（不支持即发即弃）
 
@@ -200,7 +200,7 @@ void MyHost::OnRegisterComps()
 - 不支持即发即弃：`Request`/`AddListen` 必须 `co_await`（惰性协程，丢弃返回值不会执行）。
 - 不支持 HTTP/2、HTTP/3、WebSocket、代理、`br` 压缩；客户端 mTLS 已支持。
 - multipart：客户端 `AddFormFile` 构造，服务端 `HttpRequest::ParseMultipart` 解析（字段/附件，均整包进内存）；`Content-Disposition` 参数按 `;` 分段（**引号内的 `;` 不切分**）精确匹配（`name`/`filename`/`filename*`，`filename*` 走 RFC5987 百分号解码）。任何 part 或终止 boundary 不完整时整体失败并返回空字段列表，不交付前半部分已解析字段。
-- 解析失败按错误码回响应：`400 Bad Request`（格式错误/不支持的方法）、`413 Payload Too Large`（body 超限）、`431 Request Header Fields Too Large`（header 超限）；依赖"先发后关"的 I/O 投递顺序（已有裸 socket/裸 TLS 回归），**没有显式 flush 保证**。
+- 解析失败按错误码回响应：`400 Bad Request`（格式错误/不支持的方法）、`413 Payload Too Large`（body 超限）、`431 Request Header Fields Too Large`（header 超限）；错误响应与 TLS `close_notify` 先进入输出流，明文 `ShutdownWrite` 延迟到 Poller 确认发送排空后的 `_OnWillClose`，已有“8MB 大响应发送中注入后续畸形请求”的 HTTP/HTTPS 回归验证响应与关闭通知完整交付。
 - 路径规范化会拒绝 `%00` 与控制字符（`<0x20`/`0x7f`），避免日志截断与比较异常。
 - 支持接收 chunked；发送既支持整包 `SetChunked(true)`，也支持流式 `SetBodyStream`（无背压）；客户端接收仍是整包缓冲。
 - 报文默认上限：Header 64KB、Body 16MB（`SetMaxBodyBytes` 可调）。服务端另对**已完整解析、排队或处理中的请求 body**做预算：单连接 `max(32MB, maxBodyBytes)`、整个 server 256MB，超限拒绝并关闭会话；该预算不覆盖上传中、TLS、gzip 解压和事件队列尚未投递的临时内存，也不是进程总内存上限。
@@ -352,6 +352,7 @@ testsuit_debug.exe --http-only
 | 第二轮安全/边界回归 | `shutdown completes reused in-flight request without retry`、`pooled connection failure never retries post`、`absolute url merges appended query`、`relative inline query merges form params`、`redirect rejects unsupported absolute scheme`、`zero session lifetime disables expiration`、`https plaintext larger than tls read buffer round trips`、`wildcard route method mismatch returns 405`、`multi accept-encoding and vary values are preserved`、`multipart missing closing boundary fails` |
 | 第三轮协议与关闭回归 | `parser rejects absolute authority host mismatch`、`parser rejects empty absolute authority`、`parser rejects http1.0 chunked transfer`、`parser rejects asterisk form for non-options`、`http1.0 response uses content-length instead of chunked`、`head stream keeps chunked metadata without chunks`、`eof-delimited gzip response is decompressed`、`tls eof without close_notify is not a successful truncated response`、`tls close_notify completes eof response without pool reuse` |
 | 生命周期与第四轮边界回归 | `session destroy events are isolated by owner bridge`、`deferred timer teardown completes without affecting other clients`、`add listen returns configured timeout`、`late successful listen is closed after caller timeout`、`pool keys isolate ports and max idle applies per origin`、`http1.0 expect does not trigger 100 continue`、`http1.0 default close stops later pipelined requests`、`http1.0 protocol error uses request version`、`http1.0 handler timeout uses request version`、`multiple content encodings are explicitly rejected`、`gzip rejects bad magic reserved flags and truncated header`、`parser rejects overlong chunk size line`、`multipart failure leaves no partial fields`、`explicit gzip q0 overrides wildcard across repeated headers` |
+| 第五轮发送排空关闭回归 | `http large response and malformed 400 drain before close`、`https large response malformed 400 and close notify drain before close`（8MB 响应发送中注入重复 Content-Length，分别校验完整 200/400/TCP EOF 与完整 200/400/TLS close_notify）、`repeated gzip q0 close responses flush before close`、`repeated http1.0 expect final responses flush before close` |
 
 ### 8.3 加新用例
 
@@ -378,9 +379,10 @@ testsuit_debug.exe --http-only
 | `Http_SessionClosed` | 6307 | 会话关闭/请求未完成；池复用失效时，未发送请求或 GET/HEAD/OPTIONS/PUT/DELETE 可重试一次，POST/PATCH 已发送后绝不自动重发 |
 | `Http_HaveNoTlsContexts` | 6308 | 旧版本 https 无 TLS 上下文（现已按需创建） |
 | `Http_Overload` | 6309 | 单 client 在途请求达到 `SetMaxInFlightRequests` 上限（默认 1024），快速失败 |
+| `Http_RequestNotSent` | 6310 | I/O 序列化前拒绝，确认未写出任何字节；池复用请求可持快照换连接重试一次，包含 POST/PATCH，其他失败仍不自动重发 |
 | `CoTaskTimeout` | 0x28 | 总超时（`SetTimeout` 预算耗尽） |
 
-- 常见错误码：`Http_BadUrl`、`Http_ConnectFail`、`Http_TlsFail`、`Http_SessionClosed`、`Http_HaveNoTlsContexts`、`Http_BadMessage`、`Http_BodyTooLarge`、`Http_HeaderTooLarge`、`Http_UnsupportedBody`、`CoTaskTimeout`（总超时）。
+- 常见错误码：`Http_BadUrl`、`Http_ConnectFail`、`Http_TlsFail`、`Http_SessionClosed`、`Http_RequestNotSent`、`Http_HaveNoTlsContexts`、`Http_BadMessage`、`Http_BodyTooLarge`、`Http_HeaderTooLarge`、`Http_UnsupportedBody`、`CoTaskTimeout`（总超时）。
 - 服务端 handler 超时：客户端收到 `504`，handler 结果被丢弃。
 
 ## 10. 对接外部平台注意
@@ -470,15 +472,15 @@ client->Release();
 
 ### 12.3 已知限制与未解决风险
 
-- **TLS 关闭完整性**：主动关闭通过有序 `TlsCloseNotify/CloseAfterFlush` 控制包执行 `SSL_shutdown` 并冲刷密文；对端 `close_notify` 禁止连接复用，服务端会保留写侧完成已接收请求的响应。异常断开/无 `close_notify` 的 EOF 定界截断响应仍返回错误。
+- **TLS 关闭完整性**：主动关闭通过有序 `TlsCloseNotify/CloseAfterFlush` 控制包执行 `SSL_shutdown` 并冲刷密文；明文 `ShutdownWrite` 在 Poller 确认发送排空后执行，不在序列化阶段提前半关闭。对端 `close_notify` 禁止连接复用，服务端会保留写侧完成已接收请求的响应。异常断开/无 `close_notify` 的 EOF 定界截断响应仍返回错误。
 - **TCP FIN 半关闭**：本次不修改通用 `OnRecv/_CanClose` 语义；需要“对端 FIN 后继续保留 HTTP 写侧”的场景暂不支持，不以改动所有 TCP 业务为代价单独扩张该能力。
-- **底层等待不可取消**：`AsyncConnect/AddTcpListen` 尚无独立取消接口。客户端连接按剩余总预算切分每个候选 IP 的尝试时间，但同步 DNS 无法被 deadline 中断；请求或监听等待超时后，driver/listen 协程仍可能要等底层返回。客户端 `Shutdown()` 与服务端 `IsReadyExit` 都不会在这些任务存活时放行，origin 许可也会持有到对应 driver 退出。
+- **底层等待不可取消**：`AsyncConnect/AddTcpListen` 尚无独立取消接口。HTTP 连接通过 `AddrIpConfig::_totalTimeoutMs` 为所有候选 IP 与重试设置绝对截止点，默认 0 保持原有逐次 period/retry 行为；同步 DNS 无法被 deadline 中断。请求或监听等待超时后，driver/listen 协程仍可能要等底层返回。客户端 `Shutdown()` 与服务端 `IsReadyExit` 都不会在这些任务存活时放行，origin 许可也会持有到对应 driver 退出。
 - **读入内存预算**：服务端在字节进入 parser 前按原始 HTTP 明文字节预留单 session 32MB、全 server 256MB 预算，覆盖半包、TLS 解密和流水线；完整请求将预算随 `HttpRequest` 生命周期持有并在释放时归还，超限立即 413/关闭，不等完整报文或参数预解析。socket 内核缓冲、TLS 握手密文和参数节点的实际内存仍可能高于原始字节账面。
 - **公网输入 CPU/内存放大（部分处理）**：慢速 Header 已改为增量扫描位置，避免每次从头 find；urlencoded/multipart 仍缺少参数个数、part 个数和展开后内存的独立预算；gzip 在全局预算追加扣减前完成单包解压，多连接下仍可能产生瞬时内存放大。公网部署需由边缘代理限制请求速率、Header/body 大小和并发。
 - **Host/absolute-form 边界**：已校验 absolute-form authority 与 Host 一致性，Host/端口/IPv6 复用 `HttpUrl` 基础语法校验，但不声称覆盖 RFC 的全部 DNS/IDNA/注册名规则；公网入口仍建议在受控反向代理/WAF 后使用。
 - **handler 不可强杀**：handler 超时只回 504 并丢弃结果，业务协程仍可继续执行副作用；永不返回的 handler 会阻止优雅退出，支付/登录业务必须自行实现超时取消与幂等。
 - **流水线协议错误乱序（已知限制，暂不修复）**：同一 TCP 收包批次中，合法请求 A 后面的畸形请求 B 会立即排队 400/413/431 与关闭控制包，而 A 仍需投递 owner 后才执行，因此 B 的错误响应可能先于 A 的正常响应，且 A 的业务副作用仍可能发生。当前没有足够简单且兼容现有生命周期的修复方案，暂不修改；支付/登录调用方必须按“结果未知”处理并使用幂等、对账，不能因收到错误响应或断连就认定前序请求未执行。
-- 400/413/431 后紧跟 `CloseAfterFlush` 控制包，先完成响应序列化与 TLS close_notify，再触发传输关闭；不再依赖解析错误脏关闭的事件顺序。
+- 400/413/431 后紧跟 `CloseAfterFlush` 控制包，先提交响应序列化与 TLS close_notify 输出；Poller 确认发送队列、剩余流和待确认字节排空后，明文再执行 `ShutdownWrite`，最后销毁 Session，不再依赖解析错误脏关闭的事件顺序。
 - **Slowloris / 长连接固定生命周期**：每个 Session 从 Start 起按 `SetSessionLifetime` 存活（默认 30s，可显式调大），持续滴流、完整请求、Keep-Alive 和 handler 均不续期；它是覆盖整个 TCP Session 的一次性到期点。`SetSessionLifetime(0)` 可显式关闭限制，公网不应使用该配置；仍建议由边缘代理实施连接数、每 IP 限速等控制。
 - **同步 DNS（暂缓）**：域名解析仍可能在 TCP Poller 调用同步 `getaddrinfo`，慢 resolver 会影响同 Poller 其他连接；本轮不引入异步 resolver/DNS 缓存。
 - multipart 解析与上传均整包进内存；服务端不提供流式落盘。

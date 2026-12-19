@@ -480,6 +480,427 @@ namespace
         return ok;
     }
 
+    /*
+     * 向裸 socket 写完全部测试字节
+     * @param sock 已连接的 TCP socket, 由调用方持有并关闭
+     * @param data 待发送字节起点, 调用期间保持有效
+     * @param len 待发送字节数, 0 表示无需发送
+     * @return true 表示全部写出, false 表示连接或发送失败
+     */
+    static bool WriteRawAll(SOCKET sock, const char *data, UInt64 len)
+    {
+        UInt64 sent = 0;
+        while(sent < len)
+        {
+            const Int32 bytes = ::send(sock, data + sent, static_cast<Int32>(len - sent), 0);
+            if(bytes <= 0)
+                return false;
+            sent += static_cast<UInt64>(bytes);
+        }
+        return true;
+    }
+
+    /*
+     * 校验大响应之后紧跟完整的畸形请求错误响应, 防止CloseAfterFlush截断同流数据
+     * @param response 裸TCP或TLS解密后收到的全部字节, 必须包含8MB的/too-large响应及其后的400响应
+     * @return true表示首个200响应长度和内容完整, 且其后精确匹配400空Body响应; false表示截断、乱序或内容不符
+     */
+    static bool ValidateLargeResponseThenBadRequest(const KERNEL_NS::LibString &response)
+    {
+        static constexpr UInt64 bodyBytes = 8 * 1024 * 1024;
+        static const char expectedBadRequest[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const auto firstHeadEnd = response.find("\r\n\r\n");
+        if((firstHeadEnd == KERNEL_NS::LibString::npos)
+            || (response.find("Content-Length: 8388608") == KERNEL_NS::LibString::npos))
+            return false;
+
+        const UInt64 secondBegin = firstHeadEnd + 4 + bodyBytes;
+        if((response.size() <= secondBegin)
+            || ((response.size() - secondBegin) != (sizeof(expectedBadRequest) - 1)))
+            return false;
+        if((response[firstHeadEnd + 4] != 'B') || (response[secondBegin - 1] != 'B'))
+            return false;
+        return response.compare(secondBegin, sizeof(expectedBadRequest) - 1, expectedBadRequest) == 0;
+    }
+
+    /*
+     * 在明文大响应发送期间注入重复Content-Length, 验证错误响应和TCP关闭顺序
+     * @param port 被测明文HTTP监听端口, 仅连接127.0.0.1
+     * @param response 输出完整收发字节, 供长度与顺序校验, 函数开始时清空
+     * @return true表示8MB响应和400均完整且对端随后正常EOF; false表示连接、发送、接收或内容校验失败
+     */
+    static bool RawLargeResponseThenBadRequest(UInt16 port, KERNEL_NS::LibString &response)
+    {
+        response.clear();
+        SOCKET sock = ConnectTestTcp(port);
+        if(sock == INVALID_SOCKET)
+            return false;
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+        const DWORD recvTimeoutMs = 3000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+        timeval recvTimeout = {};
+        recvTimeout.tv_sec = 3;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+
+        bool peerClosed = false;
+        do
+        {
+            // 1. 先让大响应进入异步发送, 不能只发送畸形请求而覆盖不到合并输出流窗口
+            static const char firstRequest[] = "GET /too-large HTTP/1.1\r\nHost:x\r\nConnection: keep-alive\r\n\r\n";
+            if(!WriteRawAll(sock, firstRequest, sizeof(firstRequest) - 1))
+                break;
+            while(response.size() < 64 * 1024)
+            {
+                char buffer[65536];
+                const Int32 bytes = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+                if(bytes <= 0)
+                    break;
+                response.AppendData(buffer, bytes);
+            }
+            if(response.size() < 64 * 1024)
+                break;
+
+            // 2. 在前一响应尚未完成时触发400和CloseAfterFlush, 随后必须读到完整错误响应及EOF
+            static const char badRequest[] = "POST /x HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nA";
+            if(!WriteRawAll(sock, badRequest, sizeof(badRequest) - 1))
+                break;
+            for(;;)
+            {
+                char buffer[65536];
+                const Int32 bytes = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+                if(bytes == 0)
+                {
+                    peerClosed = true;
+                    break;
+                }
+                if(bytes < 0)
+                    break;
+                response.AppendData(buffer, bytes);
+            }
+        } while(false);
+        CloseTestTcp(sock);
+        const bool ok = peerClosed && ValidateLargeResponseThenBadRequest(response);
+        if(!ok)
+            std::printf("[HTTP_CLOSE_PROBE] peerClosed:%d bytes:%llu\n", peerClosed ? 1 : 0, static_cast<unsigned long long>(response.size()));
+        return ok;
+    }
+
+    /*
+     * 在TLS大响应发送期间注入重复Content-Length, 验证400与close_notify均先于TCP关闭交付
+     * @param port 被测HTTPS监听端口, 仅连接127.0.0.1并使用测试自签证书
+     * @param response 输出TLS解密后的完整HTTP字节, 供长度与顺序校验, 函数开始时清空
+     * @return true表示8MB响应和400均完整且收到对端close_notify; false表示握手、收发、关闭或内容校验失败
+     */
+    static bool TlsLargeResponseThenBadRequest(UInt16 port, KERNEL_NS::LibString &response)
+    {
+        response.clear();
+        SOCKET sock = ConnectTestTcp(port);
+        if(sock == INVALID_SOCKET)
+            return false;
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+        const DWORD recvTimeoutMs = 3000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+        timeval recvTimeout = {};
+        recvTimeout.tv_sec = 3;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+
+        SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+        SSL *ssl = ctx ? SSL_new(ctx) : NULL;
+        bool peerCloseNotify = false;
+        if(ssl)
+        {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+            SSL_set_fd(ssl, static_cast<Int32>(sock));
+            do
+            {
+                if(SSL_connect(ssl) != 1)
+                    break;
+
+                // 1. TLS下同样先形成未完成的大响应, 避免错误响应抢在前一handler响应之前入队
+                static const char firstRequest[] = "GET /too-large HTTP/1.1\r\nHost:x\r\nConnection: keep-alive\r\n\r\n";
+                if(SSL_write(ssl, firstRequest, static_cast<Int32>(sizeof(firstRequest) - 1)) != static_cast<Int32>(sizeof(firstRequest) - 1))
+                    break;
+                while(response.size() < 64 * 1024)
+                {
+                    char buffer[65536];
+                    const Int32 bytes = SSL_read(ssl, buffer, static_cast<Int32>(sizeof(buffer)));
+                    if(bytes <= 0)
+                        break;
+                    response.AppendData(buffer, bytes);
+                }
+                if(response.size() < 64 * 1024)
+                    break;
+
+                // 2. 错误响应和close_notify都必须进入已排队密文之后, 收到ZERO_RETURN证明不是直接断TCP
+                static const char badRequest[] = "POST /x HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nA";
+                if(SSL_write(ssl, badRequest, static_cast<Int32>(sizeof(badRequest) - 1)) != static_cast<Int32>(sizeof(badRequest) - 1))
+                    break;
+                for(;;)
+                {
+                    char buffer[65536];
+                    const Int32 bytes = SSL_read(ssl, buffer, static_cast<Int32>(sizeof(buffer)));
+                    if(bytes > 0)
+                    {
+                        response.AppendData(buffer, bytes);
+                        continue;
+                    }
+                    peerCloseNotify = SSL_get_error(ssl, bytes) == SSL_ERROR_ZERO_RETURN;
+                    break;
+                }
+            } while(false);
+        }
+
+        const bool ok = peerCloseNotify && ValidateLargeResponseThenBadRequest(response);
+        if(!ok)
+            std::printf("[HTTPS_CLOSE_PROBE] closeNotify:%d bytes:%llu\n", peerCloseNotify ? 1 : 0, static_cast<unsigned long long>(response.size()));
+        if(ssl)
+            SSL_free(ssl);
+        if(ctx)
+            SSL_CTX_free(ctx);
+        CloseTestTcp(sock);
+        return ok;
+    }
+
+    /*
+     * 在独立线程驱动阻塞式裸TCP/TLS探针, 避免占用执行路由handler的owner Poller; 调用方必须co_await
+     * @param useTls true执行HTTPS探针并校验close_notify, false执行明文HTTP探针并校验TCP EOF
+     * @param port 被测监听端口, 仅连接127.0.0.1
+     * @param response 输出探针收到的完整HTTP字节, 生命周期覆盖整个co_await及测试线程join
+     * @return true表示对应协议的大响应、400和有序关闭全部通过; false表示任一步骤失败
+     */
+    static KERNEL_NS::CoTask<bool> RunLargeResponseCloseProbeAsync(bool useTls, UInt16 port, KERNEL_NS::LibString &response)
+    {
+        std::atomic_bool done{false};
+        bool probeOk = false;
+        std::thread worker([useTls, port, &response, &probeOk, &done]()
+        {
+            probeOk = useTls ? TlsLargeResponseThenBadRequest(port, response)
+                : RawLargeResponseThenBadRequest(port, response);
+            done.store(true, std::memory_order_release);
+        });
+        while(!done.load(std::memory_order_acquire))
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+        worker.join();
+        co_return probeOk;
+    }
+
+    /*
+     * 将 memory BIO 中已生成的 TLS 密文全部写入对端
+     * @param sock 当前 TLS 会话的 TCP socket, 由调用方持有
+     * @param wbio SSL 输出 memory BIO, 仅读取并消费其中密文
+     * @return true 表示当前密文全部排空, false 表示读取 BIO 或 socket 发送失败
+     */
+    static bool FlushTlsWbio(SOCKET sock, BIO *wbio)
+    {
+        char buffer[16384];
+        for(;;)
+        {
+            const Int32 bytes = BIO_read(wbio, buffer, static_cast<Int32>(sizeof(buffer)));
+            if(bytes <= 0)
+                return true;
+            if(!WriteRawAll(sock, buffer, static_cast<UInt64>(bytes)))
+                return false;
+        }
+    }
+
+    /*
+     * 从 TCP 读取一段密文并写入 SSL 输入 memory BIO
+     * @param sock 当前 TLS 会话的 TCP socket, 由调用方持有
+     * @param rbio SSL 输入 memory BIO, 写入后由 OpenSSL 继续解析
+     * @return true 表示一段密文成功送入 BIO, false 表示接收或 BIO 写入失败
+     */
+    static bool FeedTlsRbio(SOCKET sock, BIO *rbio)
+    {
+        char buffer[16384];
+        const Int32 bytes = ::recv(sock, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+        return (bytes > 0) && (BIO_write(rbio, buffer, bytes) == bytes);
+    }
+
+    /*
+     * 控制额外响应 TLS 记录只先到达 3 字节, 覆盖空闲后到达及与正常响应同批到达两种路径
+     * @param port 本地监听端口, 仅绑定 127.0.0.1
+     * @param certFile 测试服务端 PEM 证书路径, 由调用方保持有效
+     * @param keyFile 测试服务端 PEM 私钥路径, 由调用方保持有效
+     * @param prefixWithFirst true 表示正常响应与额外记录前缀同批发出, false 表示等正常响应交付后再发前缀
+     * @param listenReady 监听建立后置位, 通知客户端开始请求
+     * @param responseReceived 客户端确认正常 first 响应已交付后置位, prefixWithFirst=false 时用于同步
+     * @param allowRemaining 客户端完成空闲期隔离检查后置位, 允许尝试发送剩余密文
+     * @return true 表示正常响应和额外 TLS 记录前缀均成功发出, false 表示握手、读取或发送失败
+     */
+    static bool RunRawTlsPartialServer(UInt16 port, const char *certFile, const char *keyFile, bool prefixWithFirst
+        , std::atomic_bool *listenReady, std::atomic_bool *responseReceived, std::atomic_bool *allowRemaining)
+    {
+        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if(listener == INVALID_SOCKET)
+            return false;
+        const int reuse = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if((::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+            || (::listen(listener, 1) != 0))
+        {
+            CloseTestTcp(listener);
+            return false;
+        }
+        listenReady->store(true, std::memory_order_release);
+        SOCKET client = ::accept(listener, NULL, NULL);
+        CloseTestTcp(listener);
+        if(client == INVALID_SOCKET)
+            return false;
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+        const DWORD recvTimeoutMs = 3000;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+        timeval recvTimeout = {};
+        recvTimeout.tv_sec = 3;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+
+        SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+        SSL *ssl = NULL;
+        bool ok = false;
+        do
+        {
+            if(!ctx || (SSL_CTX_use_certificate_chain_file(ctx, certFile) != 1)
+                || (SSL_CTX_use_PrivateKey_file(ctx, keyFile, SSL_FILETYPE_PEM) != 1))
+                break;
+            ssl = SSL_new(ctx);
+            BIO *rbio = BIO_new(BIO_s_mem());
+            BIO *wbio = BIO_new(BIO_s_mem());
+            if(!ssl || !rbio || !wbio)
+            {
+                if(rbio)
+                    BIO_free(rbio);
+                if(wbio)
+                    BIO_free(wbio);
+                break;
+            }
+            SSL_set_bio(ssl, rbio, wbio);
+            SSL_set_accept_state(ssl);
+
+            // 1. 用 socket 与 memory BIO 往返驱动握手, 后续才能精确控制每条 TLS 记录的 TCP 分片
+            for(Int32 idx = 0; (idx < 100) && !ok; ++idx)
+            {
+                const Int32 ret = SSL_accept(ssl);
+                if(!FlushTlsWbio(client, wbio))
+                    break;
+                if(ret == 1)
+                {
+                    ok = true;
+                    break;
+                }
+                const Int32 sslErr = SSL_get_error(ssl, ret);
+                if(sslErr == SSL_ERROR_WANT_READ)
+                {
+                    if(!FeedTlsRbio(client, rbio))
+                        break;
+                }
+                else if(sslErr != SSL_ERROR_WANT_WRITE)
+                {
+                    break;
+                }
+            }
+            if(!ok)
+                break;
+
+            // 2. 读取完整 HTTP 请求后再发送正常 first 响应, 不对请求内容做业务假设
+            ok = false;
+            std::string request;
+            for(Int32 idx = 0; idx < 100; ++idx)
+            {
+                char plain[2048];
+                const Int32 ret = SSL_read(ssl, plain, static_cast<Int32>(sizeof(plain)));
+                if(ret > 0)
+                {
+                    request.append(plain, static_cast<size_t>(ret));
+                    if(request.find("\r\n\r\n") != std::string::npos)
+                    {
+                        ok = true;
+                        break;
+                    }
+                    continue;
+                }
+                if(!FlushTlsWbio(client, wbio))
+                    break;
+                const Int32 sslErr = SSL_get_error(ssl, ret);
+                if(sslErr == SSL_ERROR_WANT_READ)
+                {
+                    if(!FeedTlsRbio(client, rbio))
+                        break;
+                }
+                else if(sslErr != SSL_ERROR_WANT_WRITE)
+                {
+                    break;
+                }
+            }
+            const KERNEL_NS::LibString first = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nfirst";
+            if(!ok || (SSL_write(ssl, first.data(), static_cast<Int32>(first.size())) != static_cast<Int32>(first.size())))
+            {
+                ok = false;
+                break;
+            }
+            ok = false;
+            UInt64 firstEncryptedBytes = 0;
+            if(prefixWithFirst)
+                // 同批模式先保留正常响应密文, 记录其边界后再生成额外响应, 不提前 Flush
+                firstEncryptedBytes = BIO_ctrl_pending(wbio);
+            else if(!FlushTlsWbio(client, wbio))
+                break;
+
+            // 3. 空闲模式等 first 交付; 同批模式直接生成额外记录并只发送 first 全文加其 3 字节前缀
+            if(!prefixWithFirst)
+            {
+                for(Int32 idx = 0; (idx < 300) && !responseReceived->load(std::memory_order_acquire); ++idx)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if(!responseReceived->load(std::memory_order_acquire))
+                    break;
+            }
+            const KERNEL_NS::LibString stale = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nstale";
+            if(SSL_write(ssl, stale.data(), static_cast<Int32>(stale.size())) != static_cast<Int32>(stale.size()))
+                break;
+            const UInt64 encryptedBytes = BIO_ctrl_pending(wbio);
+            const UInt64 prefixBytes = firstEncryptedBytes + 3;
+            if((firstEncryptedBytes == 0) && prefixWithFirst)
+                break;
+            if(encryptedBytes < prefixBytes)
+                break;
+            KERNEL_NS::LibString encrypted;
+            encrypted.resize(encryptedBytes);
+            if(BIO_read(wbio, encrypted.data(), static_cast<Int32>(encryptedBytes)) != static_cast<Int32>(encryptedBytes))
+                break;
+            if(!WriteRawAll(client, encrypted.data(), prefixBytes))
+                break;
+            ok = true;
+
+            // 对端可能已按预期关闭, 剩余密文只作协议推进尝试, 发送结果不影响前缀隔离结论
+            for(Int32 idx = 0; (idx < 300) && !allowRemaining->load(std::memory_order_acquire); ++idx)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if(allowRemaining->load(std::memory_order_acquire))
+                (void)WriteRawAll(client, encrypted.data() + prefixBytes, encryptedBytes - prefixBytes);
+        } while(false);
+
+        if(ok)
+        {
+            char drain[512];
+            while(::recv(client, drain, static_cast<Int32>(sizeof(drain)), 0) > 0)
+            {
+            }
+        }
+        if(ssl)
+            SSL_free(ssl);
+        if(ctx)
+            SSL_CTX_free(ctx);
+        CloseTestTcp(client);
+        return ok;
+    }
+
     static bool RunRawTcpEofGzipServer(UInt16 port, const KERNEL_NS::LibString &plain, std::atomic_bool *listenReady)
     {
         SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -514,10 +935,116 @@ namespace
         CloseTestTcp(listener);
         return sent == static_cast<Int32>(response.size());
     }
+
+    // 额外响应注入方式: 同批半包、同批完整响应、当前响应交付后的空闲期半包
+    enum ExtraResponseTestMode : Int32
+    {
+        SamePacketPartial = 0,
+        SamePacketFull = 1,
+        IdlePartial = 2,
+    };
+
+    /*
+     * 启动单连接原始 TCP 对端, 在正常响应 first 后注入不应属于任何后续请求的 stale
+     * @param port 监听端口, 仅绑定 127.0.0.1, 调用方负责避免端口冲突
+     * @param mode ExtraResponseTestMode 之一, 决定额外响应与当前响应的时间/分片关系
+     * @param listenReady 监听建立后置位, 用于让 owner 协程开始发起请求
+     * @param responseReceived IdlePartial 模式下等待调用方确认 first 已交付, 确保 stale 在连接空闲期到达
+     * @return true 表示收到完整请求并成功发出要求的响应字节, false 表示监听、接收或发送失败
+     */
+    static bool RunRawExtraResponseServer(UInt16 port, Int32 mode, std::atomic_bool *listenReady, std::atomic_bool *responseReceived)
+    {
+        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if(listener == INVALID_SOCKET)
+            return false;
+        const int reuse = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if((::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+            || (::listen(listener, 1) != 0))
+        {
+            CloseTestTcp(listener);
+            return false;
+        }
+        listenReady->store(true, std::memory_order_release);
+        SOCKET client = ::accept(listener, NULL, NULL);
+        CloseTestTcp(listener);
+        if(client == INVALID_SOCKET)
+            return false;
+
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+        const DWORD recvTimeoutMs = 3000;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recvTimeoutMs), sizeof(recvTimeoutMs));
+#else
+        timeval recvTimeout = {};
+        recvTimeout.tv_sec = 3;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+#endif
+        std::string request;
+        for(Int32 idx = 0; (idx < 20) && (request.find("\r\n\r\n") == std::string::npos); ++idx)
+        {
+            char buffer[2048];
+            const Int32 bytes = ::recv(client, buffer, static_cast<Int32>(sizeof(buffer)), 0);
+            if(bytes <= 0)
+                break;
+            request.append(buffer, static_cast<size_t>(bytes));
+        }
+        if(request.find("\r\n\r\n") == std::string::npos)
+        {
+            CloseTestTcp(client);
+            return false;
+        }
+
+        // 不捕获环境的短写处理: 小响应也要保证全部发出, 否则测试无法区分实现缺陷与对端截断
+        const auto sendAll = [](SOCKET sock, const KERNEL_NS::LibString &data) -> bool
+        {
+            UInt64 sent = 0;
+            while(sent < data.size())
+            {
+                const Int32 bytes = ::send(sock, data.data() + sent, static_cast<Int32>(data.size() - sent), 0);
+                if(bytes <= 0)
+                    return false;
+                sent += static_cast<UInt64>(bytes);
+            }
+            return true;
+        };
+        const KERNEL_NS::LibString first = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nfirst";
+        const KERNEL_NS::LibString stale = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nstale";
+        bool sendOk = false;
+        if(mode == IdlePartial)
+        {
+            sendOk = sendAll(client, first);
+            for(Int32 idx = 0; sendOk && (idx < 300) && !responseReceived->load(std::memory_order_acquire); ++idx)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if(!sendOk || !responseReceived->load(std::memory_order_acquire))
+                sendOk = false;
+            else
+                sendOk = sendAll(client, stale.substr(0, stale.size() - 3));
+        }
+        else
+        {
+            KERNEL_NS::LibString wire = first;
+            wire.AppendData(stale.data(), (mode == SamePacketFull) ? stale.size() : (stale.size() - 3));
+            sendOk = sendAll(client, wire);
+        }
+
+        // 等待客户端按修复后的禁止复用策略或测试 Shutdown 关闭连接, 服务端不主动抢先断连
+        char drain[256];
+        while(::recv(client, drain, static_cast<Int32>(sizeof(drain)), 0) > 0)
+        {
+        }
+        CloseTestTcp(client);
+        return sendOk;
+    }
 }
 namespace
 {
     static std::atomic<Int32> g_redirLoopHits{0};
+    // /echo 实际到达服务端的请求数, 用于验证超时请求没有在网络侧产生副作用
+    static std::atomic<Int32> g_httpEchoHits{0};
     static Int32 s_failCount = 0;
 
     static void CheckTrue(bool condition, const char *name)
@@ -1787,6 +2314,18 @@ namespace
             CheckTrue(TlsRawBadRequest(18443, tlsResponse), "tls malformed request gets 400 before close");
         }
         {
+            // 大响应发送期间出现后续畸形请求: 200和400都必须在有序关闭前完整交付
+            KERNEL_NS::LibString response;
+            CheckTrue(co_await RunLargeResponseCloseProbeAsync(false, 18080, response)
+                , "http large response and malformed 400 drain before close");
+        }
+        {
+            // HTTPS额外验证close_notify随最后密文交付, 不得直接截断TCP连接
+            KERNEL_NS::LibString response;
+            CheckTrue(co_await RunLargeResponseCloseProbeAsync(true, 18443, response)
+                , "https large response malformed 400 and close notify drain before close");
+        }
+        {
             // 请求在途超时后立刻析构 client, 不应崩溃, 且不影响其它 client
             {
                 auto inflight = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
@@ -2195,6 +2734,7 @@ namespace
         {
             auto echo = [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res) -> KERNEL_NS::CoTask<void>
             {
+                g_httpEchoHits.fetch_add(1, std::memory_order_release);
                 res->SetBody(req->GetBody());
                 co_return;
             };
@@ -3193,10 +3733,170 @@ namespace
         co_return;
     }
 
+    /*
+     * 验证正常响应之后的额外数据不会污染连接池, 且当前有效响应仍能正常交付
+     * 调用方必须 co_await, 完成表示客户端、原始对端线程及 Session 均已结束
+     * @param pollerMgr 测试网络环境, 生命周期覆盖整个协程, 由外层持有
+     * @param port 当前用例独占的本地监听端口
+     * @param mode ExtraResponseTestMode 之一, 覆盖同批半包、完整额外响应和空闲期半包
+     * @param name CheckTrue 输出的用例名称, 调用方保证其生命周期覆盖当前协程
+     */
+    static KERNEL_NS::CoTask<void> RunPoolExtraResponseCase(KERNEL_NS::IPollerMgr *pollerMgr, UInt16 port, Int32 mode, const char *name)
+    {
+        std::atomic_bool listenReady{false};
+        std::atomic_bool responseReceived{false};
+        bool serverOk = false;
+        auto *listenReadyPtr = &listenReady;
+        auto *responseReceivedPtr = &responseReceived;
+        std::thread serverThread([port, mode, listenReadyPtr, responseReceivedPtr, &serverOk]()
+        {
+            serverOk = RunRawExtraResponseServer(port, mode, listenReadyPtr, responseReceivedPtr);
+        });
+        for(Int32 idx = 0; (idx < 100) && !listenReady.load(std::memory_order_acquire); ++idx)
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+
+        KERNEL_NS::LibString baseUrl;
+        baseUrl.AppendFormat("http://127.0.0.1:%hu", port);
+        auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, baseUrl);
+        client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+        client->SetKeepAlivePool(true);
+        client->SetPoolIdleTimeout(5000);
+        client->Init();
+        auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
+        responseReceived.store(true, std::memory_order_release);
+
+        // 同批模式应立即禁止回池; 空闲期模式等待 I/O 控制通知和关闭事件移除池项
+        for(Int32 idx = 0; (idx < 200) && (client->GetPooledSessionCountForTest() != 0); ++idx)
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
+        const auto *connection = res.GetHeader("connection");
+        const bool responseOk = (res._errCode == Status::Success) && (res.GetBody() == "first")
+            && connection && (*connection == "keep-alive");
+        const bool isolated = (client->GetPooledSessionCountForTest() == 0);
+        co_await client->Shutdown();
+        serverThread.join();
+        CheckTrue(responseOk && isolated && serverOk, name);
+    }
+
+    /*
+     * 验证额外响应 TLS 记录前缀在空闲后或与正常响应同批到达时都会阻止连接复用
+     * 调用方必须 co_await, 完成表示客户端、原始 TLS 对端线程及 Session 均已结束
+     * @param pollerMgr 测试网络环境, 生命周期覆盖整个协程, 由外层持有
+     * @param port 当前用例独占的本地 TLS 监听端口
+     * @param certFile 测试服务端 PEM 证书路径, 由调用方保持有效
+     * @param keyFile 测试服务端 PEM 私钥路径, 由调用方保持有效
+     * @param prefixWithFirst true 验证同批残留, false 验证空闲后到达
+     * @param name CheckTrue 输出的用例名称, 调用方保证其生命周期覆盖当前协程
+     */
+    static KERNEL_NS::CoTask<void> RunPoolTlsPartialCase(KERNEL_NS::IPollerMgr *pollerMgr, UInt16 port, const char *certFile, const char *keyFile, bool prefixWithFirst, const char *name)
+    {
+        std::atomic_bool listenReady{false};
+        std::atomic_bool responseReceived{false};
+        std::atomic_bool allowRemaining{false};
+        bool serverOk = false;
+        auto *listenReadyPtr = &listenReady;
+        auto *responseReceivedPtr = &responseReceived;
+        auto *allowRemainingPtr = &allowRemaining;
+        std::thread serverThread([port, certFile, keyFile, prefixWithFirst, listenReadyPtr, responseReceivedPtr, allowRemainingPtr, &serverOk]()
+        {
+            serverOk = RunRawTlsPartialServer(port, certFile, keyFile, prefixWithFirst, listenReadyPtr, responseReceivedPtr, allowRemainingPtr);
+        });
+        for(Int32 idx = 0; (idx < 100) && !listenReady.load(std::memory_order_acquire); ++idx)
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(10));
+
+        KERNEL_NS::LibString baseUrl;
+        baseUrl.AppendFormat("https://127.0.0.1:%hu", port);
+        auto client = KERNEL_NS::HttpClientFactory::Create(pollerMgr, baseUrl);
+        client->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+        client->SetKeepAlivePool(true);
+        client->SetPoolIdleTimeout(5000);
+        client->SetTlsVerifyPeer(false);
+        client->Init();
+        auto res = co_await client->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/"));
+        responseReceived.store(true, std::memory_order_release);
+
+        // 必须在剩余密文允许发送前完成判断, 防止把后续明文识别误当成前缀隔离证据
+        for(Int32 idx = 0; (idx < 200) && (client->GetPooledSessionCountForTest() != 0); ++idx)
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(5));
+        const auto *connection = res.GetHeader("connection");
+        const bool responseOk = (res._errCode == Status::Success) && (res.GetBody() == "first")
+            && connection && (*connection == "keep-alive");
+        const bool isolatedBeforeCompletion = (client->GetPooledSessionCountForTest() == 0);
+        allowRemaining.store(true, std::memory_order_release);
+        co_await client->Shutdown();
+        serverThread.join();
+        CheckTrue(responseOk && isolatedBeforeCompletion && serverOk, name);
+    }
+
     // 裸 socket/压力/限制: OPTIONS *、CONNECT/TRACE、header 量、HTTP1.0 keep-alive、大流式、并发、RST、过期证书、TLS 版本
     static KERNEL_NS::CoTask<void> RunRawAndStressTests(KERNEL_NS::Poller *owner, KERNEL_NS::IPollerMgr *pollerMgr
         , KERNEL_NS::IHttpClient *client, KERNEL_NS::IHttpServer *server)
     {
+        co_await RunPoolExtraResponseCase(pollerMgr, 18091, SamePacketPartial, "pool rejects same-packet partial extra response");
+        co_await RunPoolExtraResponseCase(pollerMgr, 18092, SamePacketFull, "pool rejects same-packet complete extra response");
+        co_await RunPoolExtraResponseCase(pollerMgr, 18093, IdlePartial, "pool rejects partial response arriving while idle");
+        co_await RunPoolTlsPartialCase(pollerMgr, 18094, "test_http_v2_cert.pem", "test_http_v2_key.pem", false, "pool rejects idle partial tls record before completion");
+        co_await RunPoolTlsPartialCase(pollerMgr, 18095, "test_http_v2_cert.pem", "test_http_v2_key.pem", true, "pool rejects same-read partial tls record before completion");
+        {
+            // 一个 200ms 慢请求占住 handler, 后续 129 个请求打满并超过每 Session 的 128 排队上限
+            SOCKET overflowSock = ConnectTestTcp(18080);
+            KERNEL_NS::LibString pipelined = "GET /slow HTTP/1.1\r\nHost:x\r\n\r\n";
+            for(Int32 idx = 0; idx < 129; ++idx)
+                pipelined.AppendData("GET /hello HTTP/1.1\r\nHost:x\r\n\r\n");
+            bool sentAll = overflowSock != INVALID_SOCKET;
+            UInt64 sent = 0;
+            while(sentAll && (sent < pipelined.size()))
+            {
+                const Int32 bytes = ::send(overflowSock, pipelined.data() + sent, static_cast<Int32>(pipelined.size() - sent), 0);
+                if(bytes <= 0)
+                {
+                    sentAll = false;
+                    break;
+                }
+                sent += static_cast<UInt64>(bytes);
+            }
+            KERNEL_NS::LibString response;
+            bool gotActiveResponse = false;
+            if(sentAll)
+            {
+                SetTestSocketNonBlock(overflowSock);
+                gotActiveResponse = co_await PollTestSocket(overflowSock, response, "slow", false, 2500);
+            }
+            if(overflowSock != INVALID_SOCKET)
+                CloseTestTcp(overflowSock);
+            CheckTrue(gotActiveResponse && (response.find("HTTP/1.1 200") != KERNEL_NS::LibString::npos)
+                , "pipeline queue overflow still flushes the active response");
+        }
+        {
+            // drain 状态不得吞掉 handler 超时: 同样的溢出场景在 50ms 后必须先收到 504 再关闭
+            server->SetHandlerTimeout(50);
+            SOCKET timeoutOverflowSock = ConnectTestTcp(18080);
+            KERNEL_NS::LibString pipelined = "GET /slow HTTP/1.1\r\nHost:x\r\n\r\n";
+            for(Int32 idx = 0; idx < 129; ++idx)
+                pipelined.AppendData("GET /hello HTTP/1.1\r\nHost:x\r\n\r\n");
+            bool sentAll = timeoutOverflowSock != INVALID_SOCKET;
+            UInt64 sent = 0;
+            while(sentAll && (sent < pipelined.size()))
+            {
+                const Int32 bytes = ::send(timeoutOverflowSock, pipelined.data() + sent, static_cast<Int32>(pipelined.size() - sent), 0);
+                if(bytes <= 0)
+                {
+                    sentAll = false;
+                    break;
+                }
+                sent += static_cast<UInt64>(bytes);
+            }
+            KERNEL_NS::LibString response;
+            bool gotTimeoutResponse = false;
+            if(sentAll)
+            {
+                SetTestSocketNonBlock(timeoutOverflowSock);
+                gotTimeoutResponse = co_await PollTestSocket(timeoutOverflowSock, response, "504 Gateway Timeout", false, 2500);
+            }
+            if(timeoutOverflowSock != INVALID_SOCKET)
+                CloseTestTcp(timeoutOverflowSock);
+            server->SetHandlerTimeout(0);
+            CheckTrue(gotTimeoutResponse, "pipeline queue overflow still applies handler timeout");
+        }
         {
             KERNEL_NS::LibString response;
             const KERNEL_NS::LibString request = "GET /chunked HTTP/1.0\r\nHost:x\r\n\r\n";
@@ -3993,6 +4693,8 @@ namespace
         {
             auto hostClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr,"http://localhost:18080");
             hostClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(3));
+            // 强制先尝试未监听的 ::1:18080, 验证总预算内确实切换到 127.0.0.1 而不是只测默认解析顺序
+            hostClient->SetIpPreference(KERNEL_NS::AddrIpConfig::Ipv6First);
             hostClient->Init();
             auto res = co_await hostClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             if(res._errCode != Status::Success || res.GetBody() != "hello")
@@ -4254,7 +4956,7 @@ namespace
             CheckTrue(client->GetReusedSessionCountForTest() > beforeReuse, "keep-alive reuses pooled session");
         }
         {
-            // 快照按当前 hop 的真实重放需求生成, 不能因开启连接池而对所有请求复制 body/header
+            // 新建连接不抓快照; 池复用时为所有方法保留一次零字节拒绝的安全重放能力
             auto snapshotClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
             snapshotClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
             snapshotClient->SetPoolIdleTimeout(60000);
@@ -4274,15 +4976,58 @@ namespace
             const auto secondPostRes = co_await snapshotClient->Request(secondPost);
             CheckTrue((secondPostRes._errCode == Status::Success) && (secondPostRes.GetBody() == "snapshot-body")
                 && (snapshotClient->GetReusedSessionCountForTest() == 1)
-                && (KERNEL_NS::KernelCastTo<KERNEL_NS::HttpClient>(snapshotClient)->GetReplaySnapshotCountForTest() == 0)
-                , "unsent pooled post retries original request without replay snapshot");
+                && (KERNEL_NS::KernelCastTo<KERNEL_NS::HttpClient>(snapshotClient)->GetReplaySnapshotCountForTest() == 1)
+                , "unsent pooled post retries original request with safety snapshot retained");
 
             const auto getRes = co_await snapshotClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
             CheckTrue((getRes._errCode == Status::Success) && (getRes.GetBody() == "hello")
                 && (snapshotClient->GetReusedSessionCountForTest() == 2)
-                && (KERNEL_NS::KernelCastTo<KERNEL_NS::HttpClient>(snapshotClient)->GetReplaySnapshotCountForTest() == 1)
+                && (KERNEL_NS::KernelCastTo<KERNEL_NS::HttpClient>(snapshotClient)->GetReplaySnapshotCountForTest() == 2)
                 , "retryable reused request captures replay snapshot on demand");
             co_await snapshotClient->Shutdown();
+        }
+        {
+            auto notSentClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            notSentClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            notSentClient->SetPoolIdleTimeout(60000);
+            notSentClient->SetKeepAlivePool(true);
+            notSentClient->Init();
+
+            auto *firstPost = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            firstPost->SetBody("request-not-sent-body");
+            const auto firstRes = co_await notSentClient->Request(firstPost);
+            KERNEL_NS::HttpProtocolStack::RejectNextClientRequestBeforeWriteForTest();
+            auto *rejectedPost = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            rejectedPost->SetBody("request-not-sent-body");
+            const auto retriedRes = co_await notSentClient->Request(rejectedPost);
+            CheckTrue((firstRes._errCode == Status::Success)
+                && (retriedRes._errCode == Status::Success) && (retriedRes.GetBody() == "request-not-sent-body")
+                && (notSentClient->GetReusedSessionCountForTest() == 1)
+                && (KERNEL_NS::KernelCastTo<KERNEL_NS::HttpClient>(notSentClient)->GetReplaySnapshotCountForTest() == 1)
+                , "request-not-sent pooled post retries once on a different connection");
+            co_await notSentClient->Shutdown();
+        }
+        {
+            auto deadlineClient = KERNEL_NS::HttpClientFactory::Create(pollerMgr, "http://127.0.0.1:18080");
+            deadlineClient->SetTimeout(KERNEL_NS::TimeSlice::FromSeconds(2));
+            deadlineClient->SetPoolIdleTimeout(60000);
+            deadlineClient->SetKeepAlivePool(true);
+            deadlineClient->Init();
+            const auto warmupRes = co_await deadlineClient->Request(KERNEL_NS::HttpGet::NewThreadLocal_HttpGet("/hello"));
+
+            const Int32 hitsBefore = g_httpEchoHits.load(std::memory_order_acquire);
+            auto *expiredPost = KERNEL_NS::HttpPost::NewThreadLocal_HttpPost("/echo");
+            expiredPost->SetBody("must-not-send-after-deadline");
+            expiredPost->SetTimeoutMs(1);
+            KERNEL_NS::HttpClient::SetReplaySnapshotDelayForTest(20);
+            const auto expiredRes = co_await deadlineClient->Request(expiredPost);
+            // 给错误实现留出发送和 handler 执行窗口, 断言必须基于服务端实际到达数而非仅看客户端错误码
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromMilliSeconds(50));
+            CheckTrue((warmupRes._errCode == Status::Success)
+                && (expiredRes._errCode == Status::CoTaskTimeout)
+                && (g_httpEchoHits.load(std::memory_order_acquire) == hitsBefore)
+                , "expired pooled request is not sent after replay snapshot delay");
+            co_await deadlineClient->Shutdown();
         }
         {
             // 1. 并发建立两个独立会话并全部归还连接池, 后续才能验证同origin清理而不是空池重试

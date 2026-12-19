@@ -43,6 +43,7 @@
 #include "kernel/comp/Utils/StringUtil.h"
 #include <kernel/comp/CommonEvent.h>
 #include <kernel/comp/CommonEventParams.h>
+#include <kernel/comp/LibTime.h>
 
 #include "kernel/comp/Event/EventManager.h"
 #include "kernel/comp/NetEngine/LibPacket.h"
@@ -338,6 +339,9 @@ CoTask<KERNEL_NS::AsyncConnectResult> ISessionBridge::AsyncConnect(
     connectInfo->_pollerId = 0;
     connectInfo->_retryTimes = retryTimes;
     connectInfo->_periodMs = periodMs;
+    if(remoteAddr._totalTimeoutMs > 0)
+        // 默认路径保持 0; 显式总预算只在创建连接信息时计算一次, 后续所有候选IP共享同一截止点
+        connectInfo->_deadlineMs = LibTime::NowMilliTimestamp() + remoteAddr._totalTimeoutMs;
     connectInfo->_bridge = this;
     KERNEL_NS::SmartPtr<CoLocker, KERNEL_NS::AutoDelMethods::Release> lck = KERNEL_NS::CoLocker::NewThreadLocal_CoLocker();
     connectInfo->_lck = lck.AsSelf();

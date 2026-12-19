@@ -303,6 +303,7 @@ namespace Status
         Http_SessionClosed = 6307,                              // 会话已关闭(请求未完成)
         Http_HaveNoTlsContexts = 6308,                          // 没有tls context
         Http_Overload = 6309,                                   // http在途请求/连接超过配置上限
+        Http_RequestNotSent = 6310,                             // 请求在I/O序列化前被拒绝, 确认未写出任何字节
 
         FrameStatusEnd = 65535,                                 // 框架层状态码截至
     };

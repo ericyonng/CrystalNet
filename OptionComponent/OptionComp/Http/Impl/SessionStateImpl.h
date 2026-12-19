@@ -81,6 +81,8 @@ struct SessionStateImpl
     bool _tlsCloseNotifyPending = false;
     bool _tlsCloseAfterFlushPending = false;
     bool _closeNotifySent = false;
+    // 明文CloseAfterFlush已进入输出流; 仅在Poller确认发送排空后的_OnWillClose中执行一次写方向半关闭
+    bool _shutdownWriteAfterFlush = false;
     LibSession *_session = NULL;
     bool _closeAfterFlushQueued = false;
     bool _errorResponseQueued = false;
@@ -94,6 +96,12 @@ struct SessionStateImpl
     bool _peerCloseNotifyReceived = false;
     // 解析/握手阶段最后一个明确 HTTP/TLS 错误, 关闭时优先于底层 CloseSessionInfo
     Int32 _lastProtocolError = Status::Success;
+    // 客户端请求已序列化但尚未收到最终响应; 仅所属 I/O 线程读写, 防止同一 Session 并发发送
+    bool _clientRequestInFlight = false;
+    // 客户端是否已完成过最终响应; 仅所属 I/O 线程读写, 用于区分全新 TLS 会话与空闲 Keep-Alive 会话
+    bool _clientResponseCompleted = false;
+    // 客户端发现额外响应或空闲期数据后永久禁止复用; 仅所属 I/O 线程读写, 只能由关闭结束生命周期
+    bool _clientReuseForbidden = false;
 };
 
 

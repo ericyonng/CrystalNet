@@ -70,6 +70,7 @@ struct KERNEL_EXPORT LibConnectInfo
 
     Int32 _retryTimes;      // 超时重试次数
     Int64 _periodMs;        // 定时重连时间 ms
+    Int64 _deadlineMs = 0;  // 可选连接绝对截止毫秒, 覆盖所有候选IP; 0=不限制并保持旧行为
     UInt64 _stub;           // 业务层指定stub,用于透传参数
 
     UInt64 _fromServiceId;  // 发起连接的serviceid

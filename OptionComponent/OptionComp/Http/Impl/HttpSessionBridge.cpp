@@ -392,6 +392,11 @@ bool HttpSessionBridge::TrySendRequest(UInt64 sessionId, HttpRequest *request)
         CLOG_DEBUG("session is not exists, session id:%llu, request:%p", sessionId, request);
         return false;
     }
+    if(sessionInfo->_reuseForbidden)
+    {
+        CLOG_WARN("reject request on non-reusable session id:%llu, request:%p", sessionId, request);
+        return false;
+    }
 
 #ifdef ENABLE_TEST_SERVICE
     if(g_httpFailNextRequestSend.exchange(false, std::memory_order_acq_rel))
@@ -450,6 +455,7 @@ void HttpSessionBridge::CloseSession(UInt64 sessionId, Int64 delayMs)
     auto sessionInfo = GetSessionInfo(sessionId);
     if(!sessionInfo)
         return;
+    sessionInfo->_reuseForbidden = true;
 
     // graceful close 已接管发送排空与关闭顺序, 后续重复 close 不得越过它提前断连
     if(_closingSessions.find(sessionId) != _closingSessions.end())
@@ -473,7 +479,10 @@ void HttpSessionBridge::ForceCloseSession(UInt64 sessionId)
 {
     auto sessionInfo = GetSessionInfo(sessionId);
     if(sessionInfo && _tcpPollerMgr)
+    {
+        sessionInfo->_reuseForbidden = true;
         _tcpPollerMgr->PostCloseSession(sessionInfo->_pollerId, 0, this, sessionId, 0, true, true);
+    }
 }
 
 void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkIntervalMs, Int64 maxWaitMs)
@@ -481,6 +490,7 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
     auto sessionInfo = GetSessionInfo(sessionId);
     if(!sessionInfo || !_tcpPollerMgr)
         return;
+    sessionInfo->_reuseForbidden = true;
     if(!_closingSessions.insert(sessionId).second)
         return;
 
@@ -545,13 +555,20 @@ void HttpSessionBridge::CloseSessionGracefully(UInt64 sessionId, Int64 checkInte
                 }
             } while(false);
 
-            // 不能在超时 delegate 尚未返回时析构自身, 延后到下一次 poller 循环释放
+            // 优先延后到下一次 poller 循环释放; 投递失败时在 callback 末尾直接清理, 禁止计数和 Timer 泄漏
             timer->Cancel();
-            poller->Push([this, timer]()
+            auto cleanup = [this, timer]()
             {
                 LibTimer::DeleteThreadLocal_LibTimer(timer);
                 _pendingCloseTasks.fetch_sub(1, std::memory_order_acq_rel);
-            });
+            };
+            auto *cleanupEvent = ActionPollerEvent::New_ActionPollerEvent();
+            cleanupEvent->_action = KERNEL_CREATE_CLOSURE_DELEGATE(cleanup, void);
+            if(!poller->Push(cleanupEvent))
+            {
+                LibTimer::DeleteThreadLocal_LibTimer(timer);
+                _pendingCloseTasks.fetch_sub(1, std::memory_order_acq_rel);
+            }
         });
 
         timer->Schedule(checkIntervalMs);
@@ -689,6 +706,23 @@ void HttpSessionBridge::_OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacke
         return;
     }
 
+    if(opcode == HttpOpcode::ClientReuseForbidden)
+    {
+        // 响应的不可复用判定可能已先触发关闭; 只在尚未关闭时投递, 避免重复 CloseAfterFlush
+        bool needClose = false;
+        if(auto *sessionInfo = GetSessionInfo(sessionId))
+        {
+            needClose = !sessionInfo->_reuseForbidden;
+            sessionInfo->_reuseForbidden = true;
+        }
+        CLOG_WARN("client session reuse forbidden by unexpected response data, session id:%llu", sessionId);
+        if(needClose)
+            CloseSession(sessionId);
+        packet->Release();
+        packet = NULL;
+        return;
+    }
+
     if(opcode == HttpOpcode::ExpectContinue)
     {
         if((_mode == HttpStackMode::Server) && _expectContinueHandler)
@@ -707,6 +741,7 @@ void HttpSessionBridge::_OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacke
         return;
     }
 
+    const bool reuseAllowed = packet->GetPacketId() != 0;
     auto *message = packet->PopCoder();
     packet->Release();
     packet = NULL;
@@ -723,7 +758,7 @@ void HttpSessionBridge::_OnPacketHandle(Int32 opcode, UInt64 sessionId, LibPacke
         if(response && _responseHandler)
         {
             // 内部释放response
-            _responseHandler->Invoke(sessionId, response);
+            _responseHandler->Invoke(sessionId, response, reuseAllowed);
             return;
         }
     }
@@ -792,6 +827,8 @@ void HttpSessionBridge::_OnStackClosed(UInt64 sessionId, Int32 errCode)
         {
             _pendingOwnerCallbacks.fetch_sub(1, std::memory_order_acq_rel);
         });
+        if(auto *sessionInfo = GetSessionInfo(sessionId))
+            sessionInfo->_reuseForbidden = true;
         if(auto *handler = _stackCloseHandler.load(std::memory_order_acquire))
             handler->Invoke(sessionId, errCode);
     };

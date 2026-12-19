@@ -92,13 +92,31 @@ public:
     CloseHandler *GetCloseHandler();
     const CloseHandler *GetCloseHandler() const;
     Int32 GetPendingIoTaskCount() const { return _pendingIoTasks.load(std::memory_order_acquire); }
+#ifdef ENABLE_TEST_SERVICE
+    // 让下一条空闲客户端请求在 I/O 写出前被拒绝, 验证 Http_RequestNotSent 与安全重放, 不影响已发送分支
+    static void RejectNextClientRequestBeforeWriteForTest();
+#endif
 
 private:
     Int32 _DriveHandshake(SessionStateImpl &state);
     Int32 _ConsumePlain(SessionStateImpl &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
     Int32 _WriteApplicationData(SessionStateImpl &state, const Byte8 *data, UInt64 len, LibStream<_Build::TL> *stream, UInt64 &handledBytes);
+    /*
+     * 将TLS close_notify写入当前输出流, 并为CloseAfterFlush登记传输层有序关闭; 不在序列化阶段半关闭socket
+     * @param state 当前Session的I/O线程独占状态, 函数推进其关闭标志但不取得所有权
+     * @param stream 当前发送输出流, TLS关闭密文追加在已序列化响应之后, 由调用方随后提交发送
+     * @return Status::Success表示关闭控制已处理; 其他错误码表示TLS关闭或WBIO冲刷失败
+     */
     Int32 _DriveTlsClose(SessionStateImpl &state, LibStream<_Build::TL> *stream);
     void _PushMessage(SessionStateImpl &state, HttpMessage *message, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
+    /*
+     * 禁止客户端 Session 继续复用, 将同批已解析响应标记为不可回池并有序通知 owner 关闭
+     * @param state 当前 Session 的 I/O 线程独占状态, 污染标志置位后不再清除
+     * @param session 当前网络 Session, 仅用于禁止后续接收, 不转移所有权
+     * @param packetCount 当前收包批次的消息计数, 追加控制包后递增
+     * @param recvPacketsBatch 当前收包批次, 控制包追加在已解析响应之后, 由框架按既有顺序释放
+     */
+    void _ForbidClientReuse(SessionStateImpl &state, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch);
     Int32 _FlushWbio(SessionStateImpl &state, LibStream<_Build::TL> *stream);
     Int32 _SendRaw(SessionStateImpl &state, const Byte8 *data, UInt64 len, Int32 opcode);
     // 解析失败时尽力回一个错误响应(之后由调用方关闭会话); 完成后的后处理失败显式传 completedVersion

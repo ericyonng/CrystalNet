@@ -53,6 +53,8 @@ struct HttpSessionInfo
     Int32 _protocolStackType = HttpProtocolStackType::HTTP;
     bool _isFromConnect = false;
     bool _isLinker = false;
+    // owner 线程记录的禁止复用状态; 收到 I/O 污染通知或发起关闭后置位, 防止脏 Session 再入池
+    bool _reuseForbidden = false;
 };
 
 class HttpSessionBridge : public ISessionBridge
@@ -62,7 +64,8 @@ class HttpSessionBridge : public ISessionBridge
 public:
     using RequestHandler = IDelegate<void, UInt64, HttpRequest *>;
     using ExpectContinueHandler = IDelegate<void, UInt64, UInt64>;
-    using ResponseHandler = IDelegate<void, UInt64, HttpResponse *>;
+    // 末位 bool 为 I/O 判定的连接复用资格, 与响应自身的 Connection 头分离, 不改写业务报文
+    using ResponseHandler = IDelegate<void, UInt64, HttpResponse *, bool>;
     using TlsResultHandler = IDelegate<void, UInt64, Int32>;
     using StackCloseHandler = IDelegate<void, UInt64, Int32>;
 

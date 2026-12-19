@@ -51,6 +51,8 @@ struct HttpSessionContext
     // 协程处理中
     bool _handling = false;
     bool _closed = false;
+    // 队列超限后仅允许当前 handler 的最终响应有序发出再关闭, 后续排队请求一律拒绝
+    bool _drainResponseBeforeClose = false;
     // 当前请求已被 handler 超时处理(结果丢弃, 会话已关闭)
     bool _timedOut = false;
     // handler 执行超时定时器(owner poller)

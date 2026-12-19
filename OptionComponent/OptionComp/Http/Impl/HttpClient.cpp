@@ -34,6 +34,10 @@
 #include <kernel/comp/KernelFinally.h>
 #include <kernel/comp/CommonEventParams.h>
 #include <cstdlib>
+#ifdef ENABLE_TEST_SERVICE
+#include <chrono>
+#include <thread>
+#endif
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 
 #include "HttpPendingRequest.h"
@@ -50,6 +54,10 @@ namespace
         , LibString &body, const HttpHeaderSnapshot &headers, bool keepBody, bool sameOrigin);
     Int32 ResolveRedirectUrl(const HttpUrl &current, const LibString &location, HttpUrl &out);
     bool IsRetryableMethod(Int32 method);
+#ifdef ENABLE_TEST_SERVICE
+    // 一次性快照延迟, 仅测试发送前 deadline 准入, 默认零开销且不改变正式构建行为
+    std::atomic<Int32> g_httpReplaySnapshotDelayMsForTest{0};
+#endif
 }
 
 HttpClient::HttpClient(IPollerMgr *pollerMgr, const LibString &url)
@@ -422,7 +430,24 @@ CoTask<HttpResult> HttpClient::Request(HttpRequest *rawReq)
         if(_closing || !pending->_allowFollow)
             co_return result; // Shutdown 会等待本协程退出; 关闭后不得再重试、重定向或创建新 pending
 
-        // 未发送失败直接保留并重试原请求, 任意方法都不需要提前复制; 已发送失败仍只重试可安全重放的方法
+        // I/O 明确确认零字节未发时, 任意方法都可使用已捕获快照换连接重试一次;
+        // 该证据只来自发送前闸门, 不包含任何已经写出或结果未知的失败
+        if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_RequestNotSent))
+        {
+            if(!pending->_replayCaptured)
+            {
+                CLOG_ERROR("request-not-sent retry missing replay snapshot path:%s, method:%d", url._path.c_str(), curMethod);
+                res._errCode = Status::Error;
+                co_return res;
+            }
+            _CloseIdleSessionsForOrigin(pending->_poolKey);
+            retriedAfterPoolFailure = true;
+            CLOG_DEBUG("retry request-not-sent after pooled session rejected path:%s", url._path.c_str());
+            req = BuildFollowRequest(curMethod, url, pending->_replayBody, pending->_replayHeaders, true, true);
+            continue;
+        }
+
+        // 同步未入队失败直接保留并重试原请求; 已入队普通关闭仍只重试可安全重放的方法
         if(!retriedAfterPoolFailure && pending->_reusedSession && (result._errCode == Status::Http_SessionClosed))
         {
             if(!pending->_requestSent && pending->_request)
@@ -778,8 +803,14 @@ bool HttpClient::_TakeIdleSession(const LibString &key, UInt64 &sessionId, UInt6
         sessions.pop_back();
         _idleSessionKeys.erase(item._sessionId);
 
-        if(!_sessionBridge || !_sessionBridge->GetSessionInfo(item._sessionId))
+        const auto *sessionInfo = _sessionBridge ? _sessionBridge->GetSessionInfo(item._sessionId) : NULL;
+        if(!sessionInfo)
             continue;
+        if(sessionInfo->_reuseForbidden)
+        {
+            _sessionBridge->CloseSession(item._sessionId);
+            continue;
+        }
 
         if((_poolIdleTimeoutMs > 0) && ((LibTime::NowMilliTimestamp() - item._lastUsedMs) > _poolIdleTimeoutMs))
         {
@@ -801,7 +832,8 @@ void HttpClient::_ReturnIdleSession(const LibString &key, UInt64 sessionId, UInt
     if(!_sessionBridge)
         return;
 
-    if(!_keepAlivePool || _closing || (_poolMaxIdlePerHost <= 0))
+    const auto *sessionInfo = _sessionBridge->GetSessionInfo(sessionId);
+    if(!_keepAlivePool || _closing || (_poolMaxIdlePerHost <= 0) || !sessionInfo || sessionInfo->_reuseForbidden)
     {
         _sessionBridge->CloseSession(sessionId);
         return;
@@ -1225,11 +1257,11 @@ Int32 HttpClient::Init()
     _sessionDestroyListenerStub = eventMgr->AddListener(EventEnums::SESSION_WILL_DESTROY, this, &HttpClient::_OnSessionDestroyEv);
 
     // sessio bridge 回调
-    auto response = [this](UInt64 sessionId, HttpResponse *res)
+    auto response = [this](UInt64 sessionId, HttpResponse *res, bool reuseAllowed)
     {
-        _OnResponse(sessionId, res);
+        _OnResponse(sessionId, res, reuseAllowed);
     };
-    _sessionBridge->SetResponseHandler(KERNEL_CREATE_CLOSURE_DELEGATE(response, void, UInt64, HttpResponse *));
+    _sessionBridge->SetResponseHandler(KERNEL_CREATE_CLOSURE_DELEGATE(response, void, UInt64, HttpResponse *, bool));
     auto tlsResult = [this](UInt64 sessionId, Int32 errCode)
     {
         _OnTlsResult(sessionId, errCode);
@@ -1300,14 +1332,22 @@ void HttpClient::_OnSessionDestroyEv(LibEvent *ev)
     _CompleteRequest(pending, errCode);
 }
 
-void HttpClient::_OnResponse(UInt64 sessionId, HttpResponse *response)
+void HttpClient::_OnResponse(UInt64 sessionId, HttpResponse *response, bool reuseAllowed)
 {
     auto iter = _sessionRefPending.find(sessionId);
     if(iter != _sessionRefPending.end())
     {
         auto pending = iter->second;
-        pending->_reusable = _keepAlivePool && IsReusableResponse(response);
+        pending->_reusable = _keepAlivePool && reuseAllowed && IsReusableResponse(response);
         _CompleteRequest(pending, Status::Success, response);
+    }
+    else
+    {
+        // 没有 pending 的最终响应不能分配给未来请求; 立即剔除空闲连接并关闭, 防止响应错配
+        CLOG_WARN("unexpected response without pending request, session id:%llu", sessionId);
+        _RemoveIdleSession(sessionId);
+        if(_sessionBridge)
+            _sessionBridge->CloseSession(sessionId);
     }
     response->Release();
 }
@@ -1327,6 +1367,8 @@ void HttpClient::_OnTlsResult(UInt64 sessionId, Int32 errCode)
 
 void HttpClient::_OnStackClosed(UInt64 sessionId, Int32 errCode)
 {
+    // 关闭通知可能早于 Session 销毁事件, 先同步剔除空闲池项, 避免窗口内再次取出
+    _RemoveIdleSession(sessionId);
     auto iter = _sessionRefPending.find(sessionId);
     if(iter != _sessionRefPending.end())
     {
@@ -1335,7 +1377,7 @@ void HttpClient::_OnStackClosed(UInt64 sessionId, Int32 errCode)
         pending->_sessionId = 0;
 
         // 仅透传 HTTP 协议栈明确产生的 Status; 小型 close reason/位图统一映射为 SessionClosed
-        const bool isHttpError = (errCode >= Status::Http_HeaderTooLarge) && (errCode <= Status::Http_Overload);
+        const bool isHttpError = (errCode >= Status::Http_HeaderTooLarge) && (errCode <= Status::Http_RequestNotSent);
         const Int32 mappedErr = isHttpError ? errCode : Status::Http_SessionClosed;
         _sessionCloseErrors[sessionId] = mappedErr;
         _CompleteRequest(pending, mappedErr);
@@ -1467,14 +1509,21 @@ Int32 HttpClient::_ResolveRequestUrl(HttpRequest *request, HttpUrl &out)
     return Status::Success;
 }
 
+#ifdef ENABLE_TEST_SERVICE
+void HttpClient::SetReplaySnapshotDelayForTest(Int32 delayMs)
+{
+    g_httpReplaySnapshotDelayMsForTest.store(delayMs > 0 ? delayMs : 0, std::memory_order_release);
+}
+#endif
+
 void HttpClient::_CaptureReplaySnapshot(SmartPtr<HttpPendingRequest, AutoDelMethods::Release> &pending)
 {
     if(pending->_replayCaptured || (pending->_request.AsSelf() == NULL))
         return;
 
     const auto *request = pending->_request.AsSelf();
-    const bool needPoolRetrySnapshot = pending->_reusedSession && pending->_allowPoolRetry
-        && IsRetryableMethod(request->GetMethod());
+    // 池复用请求需要覆盖所有方法: I/O 若能明确证明零字节未发, POST/PATCH 也可安全重放一次
+    const bool needPoolRetrySnapshot = pending->_reusedSession && pending->_allowPoolRetry;
     if(!_followRedirects && !needPoolRetrySnapshot)
         return;
 
@@ -1483,6 +1532,11 @@ void HttpClient::_CaptureReplaySnapshot(SmartPtr<HttpPendingRequest, AutoDelMeth
     request->GetAllHeaderPairs(pending->_replayHeaders);
     if(!request->GetBody().empty())
         pending->_replayBody = request->GetBody();
+#ifdef ENABLE_TEST_SERVICE
+    const Int32 snapshotDelayMs = g_httpReplaySnapshotDelayMsForTest.exchange(0, std::memory_order_acq_rel);
+    if(snapshotDelayMs > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(snapshotDelayMs));
+#endif
     pending->_replayCaptured = true;
     ++_replaySnapshotCountForTest;
 }
@@ -1517,6 +1571,12 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
     {
         if(pending->IsCompleted())
             break;
+        // origin 排队恢复后、取池前统一复查总预算, 超时请求不得再进入任何发送分支
+        if(LibTime::NowMilliTimestamp() >= pending->_deadLineMs)
+        {
+            _CompleteRequest(pending, Status::CoTaskTimeout);
+            break;
+        }
 
         // keep-alive 池: 命中空闲会话直接复用, 省掉 TCP/TLS 握手
         if(_keepAlivePool)
@@ -1530,6 +1590,12 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
                 pending->_reusedSession = true;
                 _sessionRefPending[pooledSessionId] = pending;
                 _CaptureReplaySnapshot(pending);
+                // 大 body 快照也可能耗时, 实际取请求发送前再做最终准入
+                if(LibTime::NowMilliTimestamp() >= pending->_deadLineMs)
+                {
+                    _CompleteRequest(pending, Status::CoTaskTimeout);
+                    break;
+                }
                 auto *request = pending->_request.pop();
                 if(!bridge->TrySendRequest(pooledSessionId, request))
                 {
@@ -1554,8 +1620,11 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
             break;
         }
 
-        // 底层对每个候选 IP 都使用同一个 periodMs; 切分总预算, 避免域名多 IP 将连接时间放大数倍
-        const Int64 maxAttempts = std::max<Int64>(1, static_cast<Int64>(targetAddr._mostSwitchIpCount) + 1);
+        // 总预算覆盖所有候选IP; 单次周期按"候选数 × 每IP重试数"切分,
+        // 既能在一轮内尝试全部候选, 又由底层绝对截止点阻止任何后续重试越过总预算
+        targetAddr._totalTimeoutMs = remainingMs;
+        const Int64 retriesPerIp = 4;
+        const Int64 maxAttempts = retriesPerIp * std::max<Int64>(1, static_cast<Int64>(targetAddr._mostSwitchIpCount) + 1);
         const Int64 timeoutMs = std::max<Int64>(1, remainingMs / maxAttempts);
         auto connectResult = co_await bridge->AsyncConnect(targetAddr, pending->_url._port
             , pending->_url._isTls ? HttpProtocolStackType::HTTPS : HttpProtocolStackType::HTTP
@@ -1630,6 +1699,12 @@ CoTask<void> HttpClient::_DriveRequest(SmartPtr<HttpPendingRequest, AutoDelMetho
         if(pending->IsCompleted())
             break;
         _CaptureReplaySnapshot(pending);
+        // TLS 握手与快照完成后统一执行发送前最终 deadline 检查
+        if(LibTime::NowMilliTimestamp() >= pending->_deadLineMs)
+        {
+            _CompleteRequest(pending, Status::CoTaskTimeout);
+            break;
+        }
         auto *request = pending->_request.pop();
         if(!bridge->TrySendRequest(pending->_sessionId, request))
         {

@@ -32,11 +32,12 @@
 #include <OptionComp/Http/HttpResponse.h>
 #include <kernel/comp/NetEngine/Poller/impl/Session/LibSession.h>
 #include <kernel/comp/NetEngine/LibSocket.h>
-#include <kernel/comp/Utils/SocketUtil.h>
 #include <kernel/comp/LibStream.h>
 #include <kernel/comp/LibTime.h>
 #include <kernel/comp/KernelFinally.h>
 #include <kernel/common/macro.h>
+#include <kernel/comp/Poller/Poller.h>
+#include <kernel/comp/Delegate/LibDelegate.h>
 #include <kernel/comp/Log/log.h>
 #include <openssl/err.h>
 
@@ -53,6 +54,10 @@ KERNEL_BEGIN
 
 namespace
 {
+#ifdef ENABLE_TEST_SERVICE
+    // 仅测试使用的一次性 I/O 拒绝标记; 只影响下一条没有在途响应的客户端请求
+    std::atomic_bool g_httpRejectNextClientRequestBeforeWrite{false};
+#endif
 }
 
     HttpProtocolStack::HttpProtocolStack(Int32 mode)
@@ -221,6 +226,23 @@ Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL
     if(!state->_handshaked)
         return Status::Success;
 
+    // Keep-Alive 空闲期即使只到达半条 TLS 记录, 也不能允许新请求抢先写出;
+    // 在 SSL_read 产生明文前拦截, 避免剩余密文在下一请求发出后补全旧响应;
+    // 此处不提前区分 TLS 控制记录与应用记录, 宁可停止复用也不能让潜在旧响应进入下一请求
+    if((_mode == HttpStackMode::Client) && state->_clientResponseCompleted)
+    {
+        if(state->_clientReuseForbidden)
+        {
+            session->ForbidRecv();
+            return Status::Success;
+        }
+        if(!state->_clientRequestInFlight)
+        {
+            _ForbidClientReuse(*state, session, packetCount, recvPacketsBatch);
+            return Status::Success;
+        }
+    }
+
     KERNEL_NS::SmartPtr<LibStream<_Build::TL>, KERNEL_NS::AutoDelMethods::Release> buffer = LibStream<_Build::TL>::NewThreadLocal_LibStream();
     buffer->Init(16384);
     for(;;)
@@ -244,6 +266,22 @@ Int32 HttpProtocolStack::ParsingPacket(LibSession *session, LibStream<_Build::TL
 
             buffer->ShiftReadPos(len);
             buffer->Reset(); // 明文已全部消费, 回卷写位置以支持单次解析超过 16KB
+
+            // 同一批密文中若还留有下一条 TLS 记录的前缀, 即使尚无新明文也不能回池;
+            // 否则新请求发出后, 剩余密文会把旧响应补全并误交给新 pending
+            if((_mode == HttpStackMode::Client) && state->_clientResponseCompleted && !state->_clientRequestInFlight)
+            {
+                if(state->_clientReuseForbidden)
+                {
+                    session->ForbidRecv();
+                    break;
+                }
+                if(BIO_ctrl_pending(state->_rbio) > 0)
+                {
+                    _ForbidClientReuse(*state, session, packetCount, recvPacketsBatch);
+                    break;
+                }
+            }
             continue;
         }
 
@@ -381,7 +419,34 @@ Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, Li
         {
             auto *request = KERNEL_NS::KernelCastTo<HttpRequest>(message);
             if(request)
+            {
+                // 最终发送闸门: owner 已取池后, I/O 仍可能先发现空闲期污染; 必须在写出任何字节前拒绝
+                bool rejectBeforeWrite = false;
+#ifdef ENABLE_TEST_SERVICE
+                rejectBeforeWrite = g_httpRejectNextClientRequestBeforeWrite.exchange(false, std::memory_order_acq_rel)
+                    && !state->_clientRequestInFlight;
+#endif
+                if(rejectBeforeWrite || state->_clientReuseForbidden || state->_clientRequestInFlight)
+                {
+                    // 只有"已有污染且当前没有在途请求"才能证明被拒绝报文零字节未发;
+                    // 已在途的请求可能已写出, 必须保持普通 SessionClosed, 绝不能误判并重放
+                    const bool requestNotSent = (rejectBeforeWrite || state->_clientReuseForbidden) && !state->_clientRequestInFlight;
+                    const Int32 rejectErr = requestNotSent ? Status::Http_RequestNotSent : Status::Http_SessionClosed;
+                    CLOG_NET_WARN("reject request on non-reusable or busy client session:%llu, err:%d", state->_sessionId, rejectErr);
+                    state->_clientReuseForbidden = true;
+                    state->_lastProtocolError = rejectErr;
+                    session->ForbidRecv();
+                    if(auto *tcpPollerMgr = _pollerMgr ? _pollerMgr->GetComp<TcpPollerMgr>() : NULL)
+                    {
+                        tcpPollerMgr->PostCloseSession(state->_pollerId, 0, session->GetBridge()
+                            , state->_sessionId, 0, true, true);
+                    }
+                    return rejectErr;
+                }
+
+                state->_clientRequestInFlight = true;
                 state->_parser->SetHeadResponse(request->GetMethod() == HttpMethodType::Head);
+            }
         }
 
         auto *response = (_mode == HttpStackMode::Server) ? dynamic_cast<HttpResponse *>(message) : NULL;
@@ -505,6 +570,8 @@ Int32 HttpProtocolStack::PacketsToBin(LibSession *session, LibPacket *packet, Li
 
     if(err != Status::Success)
     {
+        if(_mode == HttpStackMode::Client)
+            state->_clientReuseForbidden = true;
         if(stream->GetWriteBytes() != originalWritePos)
             stream->SetWritePos(originalWritePos);
         handledBytes = entryHandledBytes;
@@ -525,6 +592,13 @@ void HttpProtocolStack::RegisterCoderFactory(Int32 opcode, ICoderFactory *factor
         factory->Release();
 }
 
+#ifdef ENABLE_TEST_SERVICE
+void HttpProtocolStack::RejectNextClientRequestBeforeWriteForTest()
+{
+    g_httpRejectNextClientRequestBeforeWrite.store(true, std::memory_order_release);
+}
+#endif
+
 Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const LibString &host)
 {
     auto poller = _pollerMgr->GetComp<TcpPollerMgr>()->GetPoller(pollerId);
@@ -534,10 +608,9 @@ Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const
         CLOG_NET_WARN("have no poller, poller id:%llu, sessionId:%llu, host:%s", pollerId, sessionId, host.c_str());
         return Status::Http_TlsFail;
     }
-    
-    auto mode = _mode;
-    _pendingIoTasks.fetch_add(1, std::memory_order_acq_rel);
-    poller->GetPoller()->Push([this, mode, poller, pollerId, sessionId, host]()
+
+    // 1. 投递与计数使用同一事件生命周期, Poller 拒绝时事件和 action 由 Push 释放
+    auto action = [this, poller, pollerId, sessionId, host]()
     {
         KERNEL_NS::FinalAction taskGuard([this]()
         {
@@ -552,7 +625,7 @@ Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const
             return ;
         }
         auto *state = session->GetExtensionComp()->CastTo<HttpSessionStateComp>()->GetStateImpl();
-        if(!state || (mode != HttpStackMode::Client))
+        if(!state || (_mode != HttpStackMode::Client))
         {
             CLOG_NET_WARN("session state not found, poller id:%llu, sessionId:%llu, host:%s, session:%s", pollerId, sessionId, host.c_str(), session->ToString().c_str());
             _NotifyHandshake(sessionId, Status::Http_TlsFail);
@@ -575,7 +648,18 @@ Int32 HttpProtocolStack::StartTlsClient(UInt64 pollerId, UInt64 sessionId, const
         }
         state->_handshakeStarted = true;
         _DriveHandshake(*state);
-    });
+    };
+    auto *actionEvent = ActionPollerEvent::New_ActionPollerEvent();
+    actionEvent->_action = KERNEL_CREATE_CLOSURE_DELEGATE(action, void);
+
+    // 2. 只有确认入队后才保留计数; Push 失败不会执行 lambda, 必须立即回滚并返回错误
+    _pendingIoTasks.fetch_add(1, std::memory_order_acq_rel);
+    if(!poller->GetPoller()->Push(actionEvent))
+    {
+        _pendingIoTasks.fetch_sub(1, std::memory_order_acq_rel);
+        CLOG_NET_WARN("post tls client task fail, poller id:%llu, sessionId:%llu, host:%s", pollerId, sessionId, host.c_str());
+        return Status::Http_TlsFail;
+    }
     return Status::Success;
 }
 
@@ -743,6 +827,25 @@ Int32 HttpProtocolStack::PostProcessMessage(HttpMessage *message, bool bodyAllow
 
 Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *data, UInt64 len, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
 {
+    if(len == 0)
+        return Status::Success;
+
+    // 客户端同一 Session 只允许一个在途请求; 空闲期收到任何明文都说明响应边界已不可信
+    if(_mode == HttpStackMode::Client)
+    {
+        if(state._clientReuseForbidden)
+        {
+            if(session)
+                session->ForbidRecv();
+            return Status::Success;
+        }
+        if(!state._clientRequestInFlight)
+        {
+            _ForbidClientReuse(state, session, packetCount, recvPacketsBatch);
+            return Status::Success;
+        }
+    }
+
     if((_mode == HttpStackMode::Server) && !state.ReserveInbound(len))
     {
         _SendErrorResponse(state, Status::Http_BodyTooLarge);
@@ -812,7 +915,34 @@ Int32 HttpProtocolStack::_ConsumePlain(SessionStateImpl &state, const Byte8 *dat
         if(state._peerCloseNotifyReceived)
             message->SetKeepAlive(false);
 
+        // 客户端收到最终响应后立即划定本请求边界; 缓冲区中若已有下一条完整/半包响应,
+        // 当前响应仍可交付, 但 Session 必须退出连接池, 防止残留被后续请求接管
+        bool clientFinalResponse = false;
+        bool clientHasTrailingData = false;
+        if(_mode == HttpStackMode::Client)
+        {
+            const auto *response = dynamic_cast<const HttpResponse *>(message);
+            const Int32 status = response ? response->GetStatusCode() : 0;
+            const bool isInterimResponse = (status >= 100) && (status < 200);
+            if(!isInterimResponse)
+            {
+                clientFinalResponse = true;
+                state._clientRequestInFlight = false;
+                state._clientResponseCompleted = true;
+                clientHasTrailingData = state._parser->HasPendingData();
+                if(clientHasTrailingData)
+                    state._clientReuseForbidden = true;
+            }
+        }
+
         _PushMessage(state, message, session, packetCount, recvPacketsBatch);
+        if(clientHasTrailingData)
+        {
+            _ForbidClientReuse(state, session, packetCount, recvPacketsBatch);
+            break;
+        }
+        if(clientFinalResponse)
+            break;
     }
 
     // Session 生命周期定时器与解析进度无关, 收包路径不得 Cancel/Schedule 它
@@ -862,15 +992,10 @@ Int32 HttpProtocolStack::_DriveTlsClose(SessionStateImpl &state, LibStream<_Buil
     if(state._tlsCloseAfterFlushPending)
     {
         state._tlsCloseAfterFlushPending = false;
-        // 明文响应先停止写方向再进入既有flush关闭流程; TLS必须先让本流中的响应和close_notify完成发送,
-        // 不能在序列化阶段提前shutdown, 否则后续WSASend会失败并截断最终TLS响应
-        auto *sock = state._session ? state._session->GetSock() : NULL;
-        if(!state._useTls && sock && SocketUtil::IsValidSock(sock->GetSock()))
-        {
-            const Int32 shutdownErr = SocketUtil::ShutdownWrite(sock->GetSock());
-            if(shutdownErr != Status::Success)
-                CLOG_NET_WARN("shutdown write before close failed session:%llu err:%d", state._sessionId, shutdownErr);
-        }
+        // 关闭事件由Poller异步执行, 当前输出流会先由调用方提交发送; CLOSE脏事件只有在发送队列、
+        // 剩余流和待确认字节全部排空后才禁止发送并销毁Session. 明文的ShutdownWrite必须延迟到
+        // HttpSessionStateComp::_OnWillClose, 否则同流响应尚未提交就会被写方向关闭截断.
+        state._shutdownWriteAfterFlush = !state._useTls;
         if(auto *tcpPollerMgr = _pollerMgr ? _pollerMgr->GetComp<TcpPollerMgr>() : NULL)
         {
             tcpPollerMgr->PostCloseSession(state._pollerId, 0, state._session ? state._session->GetBridge() : NULL
@@ -1085,6 +1210,9 @@ void HttpProtocolStack::_PushMessage(SessionStateImpl &state, HttpMessage *messa
     auto *packet = LibPacket::New_LibPacket();
     packet->SetSessionId(state._sessionId);
     packet->SetOpcode(HttpOpcode::Message);
+    if(_mode == HttpStackMode::Client)
+        // PacketId 仅在客户端响应收包通道承载内部复用资格, 不改变响应头或业务 body
+        packet->SetPacketId(state._clientReuseForbidden ? 0 : 1);
     packet->SetCoder(message);
     if(session && session->GetSock() && session->GetSock()->GetAddr())
     {
@@ -1092,6 +1220,46 @@ void HttpProtocolStack::_PushMessage(SessionStateImpl &state, HttpMessage *messa
         packet->SetLocalAddr(addr->GetLocalBriefAddr());
         packet->SetRemoteAddr(addr->GetRemoteBriefAddr());
     }
+    parsedPacket->PushBack(packet);
+    ++packetCount;
+}
+
+void HttpProtocolStack::_ForbidClientReuse(SessionStateImpl &state, LibSession *session, UInt64 &packetCount, LibList<LibList<LibPacket *> *, _Build::TL> *&recvPacketsBatch)
+{
+    if(_mode != HttpStackMode::Client)
+        return;
+
+    // 1. 污染状态只留在当前 Session; 已入批的响应统一禁止回池, 避免控制包到达前被 owner 复用
+    state._clientReuseForbidden = true;
+    state._clientRequestInFlight = false;
+    for(auto *batch = recvPacketsBatch ? recvPacketsBatch->Begin() : NULL; batch; batch = batch->_next)
+    {
+        auto *packets = batch->_data;
+        for(auto *node = packets ? packets->Begin() : NULL; node; node = node->_next)
+        {
+            if(node->_data->GetOpcode() == HttpOpcode::Message)
+                node->_data->SetPacketId(0);
+        }
+    }
+    if(session)
+        session->ForbidRecv();
+
+    // 2. 控制包与响应共用有序收包通道, owner 先交付有效响应, 再执行幂等关闭
+    if(!recvPacketsBatch)
+    {
+        recvPacketsBatch = LibList<LibList<LibPacket *> *, _Build::TL>::New_LibList();
+        if(!recvPacketsBatch)
+            return;
+    }
+    auto *parsedPacket = recvPacketsBatch->End() ? recvPacketsBatch->End()->_data : NULL;
+    if(!parsedPacket)
+    {
+        parsedPacket = LibList<LibPacket *>::New_LibList();
+        recvPacketsBatch->PushBack(parsedPacket);
+    }
+    auto *packet = LibPacket::New_LibPacket();
+    packet->SetSessionId(state._sessionId);
+    packet->SetOpcode(HttpOpcode::ClientReuseForbidden);
     parsedPacket->PushBack(packet);
     ++packetCount;
 }
