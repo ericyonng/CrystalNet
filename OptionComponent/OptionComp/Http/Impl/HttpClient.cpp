@@ -41,11 +41,18 @@
 #include <OptionComp/Http/Impl/HttpTlsContext.h>
 
 #include "HttpPendingRequest.h"
+#include "kernel/comp/Coroutines/Runner.h"
+#include "kernel/comp/Event/EventManager.h"
+#include "kernel/comp/Event/LibEvent.h"
+#include "kernel/comp/Log/LogMacro.h"
+#include "kernel/comp/NetEngine/Poller/interface/IPollerMgr.h"
+#include "kernel/comp/Poller/Poller.h"
 #include "OptionComp/Http/Impl/HttpSessionBridge.h"
+#include "service/common/BaseComps/Event/Defs/EventEnums.h"
+#include <kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h>
 
 KERNEL_BEGIN
-
-namespace
+    namespace
 {
     using HttpHeaderSnapshot = std::vector<std::pair<LibString, LibString>>;
 

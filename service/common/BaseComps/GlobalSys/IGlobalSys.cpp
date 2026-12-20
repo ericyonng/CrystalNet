@@ -37,6 +37,8 @@
 #include "kernel/comp/NetEngine/Poller/impl/IpRule/IpRuleMgr.h"
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h"
 #include "kernel/comp/Utils/SocketUtil.h"
+#include <kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h>
+#include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
 
 #ifndef DISABLE_OPCODES
  #include "protocols/Opcodes.h"

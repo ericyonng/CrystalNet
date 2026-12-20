@@ -33,6 +33,7 @@
 
 #include <OptionComp/Http/HttpMessage.h>
 #include <kernel/comp/Delegate/IDelegate.h>
+#include <kernel/comp/LibStream.h>
 
 KERNEL_BEGIN
 

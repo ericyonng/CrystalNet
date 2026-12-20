@@ -39,6 +39,8 @@
 
 KERNEL_BEGIN
 
+class LibEvent;
+
 struct HttpSessionInfo
 {
     POOL_CREATE_OBJ_DEFAULT(HttpSessionInfo);

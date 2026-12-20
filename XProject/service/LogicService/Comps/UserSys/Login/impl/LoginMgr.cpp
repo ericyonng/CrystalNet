@@ -295,7 +295,7 @@ void LoginMgr::_Update(bool isNty)
 
     // 事件
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::LOGIN_TOKEN_CHANGED);
-    ev->SetParam(Params::USER_OBJ, GetUser());
+    ev->SetParam(EventParams::USER_OBJ, GetUser());
     FireEvent(ev);
 
     MaskDirty();

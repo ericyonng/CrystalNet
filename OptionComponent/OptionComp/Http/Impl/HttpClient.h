@@ -35,8 +35,7 @@
 #include <deque>
 
 #include <OptionComp/Http/Interface/IHttpClient.h>
-
-#include "HttpUrl.h"
+#include <OptionComp/Http/Impl/HttpUrl.h>
 
 KERNEL_BEGIN
 
@@ -44,6 +43,7 @@ class HttpSessionBridge;
 class HttpTlsContext;
 class HttpPendingRequest;
 struct HttpUrl;
+class LibEvent;
 
 class HttpClient : public IHttpClient
 {

@@ -37,6 +37,8 @@
 #include <kernel/common/status.h>
 #include <openssl/ssl.h>
 
+#include "kernel/comp/memory/ObjPoolMacro.h"
+
 KERNEL_BEGIN
 
 class HttpTlsContext

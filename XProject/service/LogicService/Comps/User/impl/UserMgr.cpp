@@ -762,7 +762,7 @@ Int32 UserMgr::AuthRoleLogin(const RoleAuthConfig &config, KERNEL_NS::SmartPtr<P
     if(LIKELY(user))
     {
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_OBJ_CREATED);
-        ev->SetParam(Params::USER_OBJ, user);
+        ev->SetParam(EventParams::USER_OBJ, user);
         GetEventMgr()->FireEvent(ev);
         
         _RemoveFromLru(user);
@@ -817,7 +817,7 @@ Int32 UserMgr::AuthRoleLogin(const RoleAuthConfig &config, KERNEL_NS::SmartPtr<P
     if(pendingUser->_sessionId)
     {
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_LOGIN);
-        ev->SetParam(Params::USER_OBJ, user);
+        ev->SetParam(EventParams::USER_OBJ, user);
         GetEventMgr()->FireEvent(ev);
     }
 
@@ -1165,7 +1165,7 @@ KERNEL_NS::CoTask<IUser *> UserMgr::CreateUser(const KERNEL_NS::LibString accoun
     }
 
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_OBJ_CREATED);
-    ev->SetParam(Params::USER_OBJ, finalUser);
+    ev->SetParam(EventParams::USER_OBJ, finalUser);
     GetEventMgr()->FireEvent(ev);
         
     _RemoveFromLru(finalUser);
@@ -1345,7 +1345,7 @@ void UserMgr::_LruPopUser()
         
         // 即将移除user
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_WILL_REMOVE);
-        ev->SetParam(Params::USER_ID, expiredlUser->GetUserId());
+        ev->SetParam(EventParams::USER_ID, expiredlUser->GetUserId());
         GetEventMgr()->FireEvent(ev);
 
         _RemoveUser(expiredlUser);
@@ -2042,7 +2042,7 @@ void UserMgr::_OnLoginFinishReq(KERNEL_NS::LibPacket *&packet)
         user->OnClientLoginFinish();
         
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::CLIENT_USER_LOGIN_FINISH);
-        ev->SetParam(Params::USER_OBJ, user);
+        ev->SetParam(EventParams::USER_OBJ, user);
         user->FireEvent(ev);
 
         if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))

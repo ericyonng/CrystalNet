@@ -314,11 +314,11 @@ Int32 User::OnLoaded(Int64 key, const std::map<KERNEL_NS::LibString, KERNEL_NS::
     }
 
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_LOADED);
-    ev->SetParam(Params::USER_OBJ, this);
+    ev->SetParam(EventParams::USER_OBJ, this);
     GetService()->GetEventMgr()->FireEvent(ev);
 
     ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::AFTER_USER_LOADED);
-    ev->SetParam(Params::USER_OBJ, this);
+    ev->SetParam(EventParams::USER_OBJ, this);
     GetService()->GetEventMgr()->FireEvent(ev);
     return Status::Success;
 }
@@ -832,7 +832,7 @@ void User::Logout(Int32 logoutReason, bool disconnect, UInt64 willLoginSessionId
 
     // 事件
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::USER_WILL_LOGOUT);
-    ev->SetParam(Params::USER_OBJ, this);
+    ev->SetParam(EventParams::USER_OBJ, this);
     _userMgr->GetEventMgr()->FireEvent(ev);
 
     // 执行OnLogout

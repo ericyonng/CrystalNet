@@ -395,7 +395,7 @@ namespace
         server->SetSessionLifetime(0);
         server->SetMaxSessionCount(0);
         server->SetGracefulCloseTimingForTest(20, 10000);
-        server->Get("/hello", [](KERNEL_NS::HttpRequest *, KERNEL_NS::HttpResponse *response) -> KERNEL_NS::CoTask<void>
+        server->Get("/hello", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *response) -> KERNEL_NS::CoTask<void>
         {
             response->SetBody("hello");
             co_return;

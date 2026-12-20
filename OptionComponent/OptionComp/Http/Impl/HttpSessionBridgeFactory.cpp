@@ -28,11 +28,12 @@
 #include <OptionComp/Http/Impl/HttpSessionBridgeFactory.h>
 #include <OptionComp/Http/Impl/HttpSessionBridge.h>
 
-KERNEL_BEGIN
+#include "kernel/comp/memory/ObjPoolWrap.h"
 
-CompFactory *HttpSessionBridgeFactory::FactoryCreate()
+KERNEL_BEGIN
+    CompFactory *HttpSessionBridgeFactory::FactoryCreate()
 {
-    return KERNEL_NS::ObjPoolWrap<HttpSessionBridgeFactory>::NewByAdapter(_buildType.V);
+    return ObjPoolWrap<HttpSessionBridgeFactory>::NewByAdapter(_buildType.V);
 }
 
 void HttpSessionBridgeFactory::Release()

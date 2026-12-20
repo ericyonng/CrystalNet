@@ -30,9 +30,12 @@
 #include <OptionComp/Http/HttpResponse.h>
 #include <OptionComp/Http/Impl/HttpGzip.h>
 
-KERNEL_BEGIN
+#include "kernel/comp/Log/GlobalLog.h"
+#include "kernel/comp/Log/ILog.h"
+#include "kernel/comp/Log/LogMacro.h"
 
-HttpResponse::HttpResponse()
+KERNEL_BEGIN
+    HttpResponse::HttpResponse()
     :_statusCode(HttpStatusCode::Ok)
     ,_reason(HttpStatusCode::Reason(HttpStatusCode::Ok))
     ,_suppressBody(false)
@@ -245,7 +248,7 @@ LibString HttpResponse::SerializeHead() const
 }
 
 template<typename StreamType>
-bool HttpResponse::_EncodeTo(StreamType &stream) const
+ALWAYS_INLINE bool HttpResponse::_EncodeTo(StreamType &stream) const
 {
     const LibString head = SerializeHead();
     if(!head.empty() && !stream.Write(head.data(), static_cast<Int64>(head.size())))

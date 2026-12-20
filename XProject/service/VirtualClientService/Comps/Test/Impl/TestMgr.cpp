@@ -215,7 +215,7 @@ void TestMgr::_OnSessionCreated(KERNEL_NS::LibEvent *ev)
     if(!_enableStartLink)
         return;
 
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     _sessionIdRefAnalyzeInfo.insert(std::make_pair(sessionId, SessionAnalyzeInfo::NewThreadLocal_SessionAnalyzeInfo(sessionId)));
 
     // 会话数量还没达到指定目标会话数量
@@ -320,7 +320,7 @@ void TestMgr::_OnSessionCreated(KERNEL_NS::LibEvent *ev)
 
 void TestMgr::_OnWillSessionDestroy(KERNEL_NS::LibEvent *ev)
 {
-    auto sessionId = ev->GetParam(Params::SESSION_ID).AsUInt64();
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     auto iter = _sessionIdRefAnalyzeInfo.find(sessionId);
     if(iter == _sessionIdRefAnalyzeInfo.end())
         return;

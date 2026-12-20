@@ -385,34 +385,6 @@ void IService::_OnServiceClosed()
     g_Log->Info(LOGFMT_OBJ_TAG("service %s on service closed default."), IntroduceInfo().c_str());
 }
 
-void IService::_OnSessionCreated(KERNEL_NS::PollerEvent *msg)
-{
-    g_Log->Info(LOGFMT_OBJ_TAG("session created:%s"), msg->ToString().c_str());
-}
-
-void IService::_OnSessionDestroy(KERNEL_NS::PollerEvent *msg) 
-{
-    g_Log->Info(LOGFMT_OBJ_TAG("session destroyed:%s"), msg->ToString().c_str());
-}
-
-void IService::_OnAsynConnectRes(KERNEL_NS::PollerEvent *msg)
-{
-    if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
-        g_Log->Info(LOGFMT_OBJ_TAG("asyn connect response:%s"), msg->ToString().c_str());
-}
-
-void IService::_OnAddListenRes(KERNEL_NS::PollerEvent *msg) 
-{
-    if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
-        g_Log->Info(LOGFMT_OBJ_TAG("add listen response:%s"), msg->ToString().c_str());
-}
-
-void IService::_OnRecvMsg(KERNEL_NS::PollerEvent *msg) 
-{
-    if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
-        g_Log->Info(LOGFMT_OBJ_TAG("recieve message from net:%s"), msg->ToString().c_str());
-}
-
 void IService::_OnEventLoopStartEv(KERNEL_NS::LibEvent *ev)
 {
     MaskReady(true);

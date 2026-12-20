@@ -39,6 +39,14 @@
 #include <kernel/comp/KernelFinally.h>
 #include <OptionComp/Http/Impl/HttpGzip.h>
 
+#include "kernel/comp/Coroutines/Runner.h"
+#include "kernel/comp/Event/EventManager.h"
+#include "kernel/comp/Event/LibEvent.h"
+#include "kernel/comp/NetEngine/Poller/interface/IPollerMgr.h"
+#include "kernel/comp/Poller/Poller.h"
+#include "service/common/BaseComps/Event/Defs/EventEnums.h"
+#include <kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h>
+
 KERNEL_BEGIN
     HttpServer::HttpServer()
     :IHttpServer(KERNEL_NS::RttiUtil::GetTypeId<HttpServer>())

@@ -47,6 +47,10 @@
 #include <kernel/comp/CommonEventParams.h>
 #include <algorithm>
 
+#include "kernel/comp/Event/EventManager.h"
+#include "kernel/comp/Event/LibEvent.h"
+#include "service/common/BaseComps/Event/Defs/EventEnums.h"
+
 KERNEL_BEGIN
     namespace
 {

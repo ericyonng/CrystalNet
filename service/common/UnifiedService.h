@@ -112,16 +112,6 @@ protected:
     // 服务完成关闭
     virtual void _OnServiceClosed() final;
 
-    // 会话创建
-    virtual void _OnSessionCreated(KERNEL_NS::PollerEvent *msg) override;
-    // 会话销毁
-    virtual void _OnSessionDestroy(KERNEL_NS::PollerEvent *msg) override;
-    // 连接回调
-    virtual void _OnAsynConnectRes(KERNEL_NS::PollerEvent *msg) override;
-    // 监听回调
-    virtual void _OnAddListenRes(KERNEL_NS::PollerEvent *msg) override;
-    // 收到网络消息回调
-    virtual void _OnRecvMsg(KERNEL_NS::PollerEvent *msg) override;
     // 退出服务
     void _OnQuitService(KERNEL_NS::PollerEvent *msg) override;
 
@@ -159,6 +149,9 @@ protected:
     
     KERNEL_NS::LibString _rsaPubKey;
     KERNEL_NS::LibString _rsaPrivKey;
+    // 默认:KERNEL_NS::LibRsa::PRIV_ENCRYPT_PUB_DECRYPT
+    Int32 _msgComingInRsaMode;
+    Int32 _msgOutputRsaMode;
 };
 
 

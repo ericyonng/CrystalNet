@@ -38,8 +38,6 @@ struct UserOptions
 {
     FILE_MONITOR_DECLARE(UserOptions)
 
-    // 公钥
-    KERNEL_NS::LibString UserRsaPublicKey;
     // 测试用账号
     KERNEL_NS::LibString TestLoginAccountName;
 };

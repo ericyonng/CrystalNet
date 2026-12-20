@@ -217,7 +217,8 @@ public:
     // 获取tcppollermgr
     KERNEL_NS::TcpPollerMgr *GetTcpPollerMgr();
     const KERNEL_NS::TcpPollerMgr *GetTcpPollerMgr() const;
-    
+
+    // 退出服务的消息
     virtual void OnQuitingServiceEv(KERNEL_NS::PollerEvent *msg) final;
 
 protected:
@@ -260,16 +261,6 @@ protected:
     // 服务完成关闭
     virtual void _OnServiceClosed();
 
-    // 会话创建
-    virtual void _OnSessionCreated(KERNEL_NS::PollerEvent *msg);
-    // 会话销毁
-    virtual void _OnSessionDestroy(KERNEL_NS::PollerEvent *msg);
-    // 连接回调
-    virtual void _OnAsynConnectRes(KERNEL_NS::PollerEvent *msg);
-    // 监听回调
-    virtual void _OnAddListenRes(KERNEL_NS::PollerEvent *msg);
-    // 收到网络消息回调
-    virtual void _OnRecvMsg(KERNEL_NS::PollerEvent *msg);
     // 退出服务消息回调
     virtual void _OnQuitService(KERNEL_NS::PollerEvent *msg){}
 

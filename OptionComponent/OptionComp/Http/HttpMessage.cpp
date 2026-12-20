@@ -35,9 +35,10 @@
 #include <cstdlib>
 #include <cstring>
 
-KERNEL_BEGIN
+#include "kernel/comp/Log/log.h"
 
-HttpMessage::HttpMessage()
+KERNEL_BEGIN
+    HttpMessage::HttpMessage()
     :_version("HTTP/1.1")
     ,_chunked(false)
 {

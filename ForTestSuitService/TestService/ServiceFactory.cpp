@@ -36,7 +36,7 @@ SERVICE_BEGIN
 SERVICE_COMMON_NS::IService *ServiceFactory::Create(const KERNEL_NS::LibString &serviceName, KERNEL_NS::IServiceProxy *proxy)
 {
     if(serviceName == "TestSuit")
-        return MyTestService::NewByAdapter_MyTestService(_buildType.V);
+        return MyTestService::NewByAdapter_MyTestService(_buildType.V, proxy);
     
     g_Log->Warn(LOGFMT_OBJ_TAG("unknown service name:%s"), serviceName.c_str());
     return NULL;

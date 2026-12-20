@@ -37,7 +37,7 @@ namespace Params
 {
     enum : Int32
     {
-        SERVICE_PARAMS_BEGIN = Params::COMMON_MAX_ENUM,
+        SERVICE_PARAMS_BEGIN = EventParams::EventParamsEnums::COMMON_MAX_ENUM,
 
         LIBRARY_ID,         // 图书馆id
     };

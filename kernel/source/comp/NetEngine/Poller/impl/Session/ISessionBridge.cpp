@@ -476,7 +476,8 @@ void ISessionBridge::_OnAsynConnectRes(PollerEvent *&ev)
     event->SetParam(EventParams::TARGET_PACKET_OPTIONS, &connectRes->_packetOptions);
     _eventMgr->FireEvent(event);
 
-    lck->Broadcast();
+    if(lck)
+        lck->Broadcast();
 
     CLOG_DEBUG("session connected ev:%s", connectRes->ToString().c_str());
 }
@@ -502,7 +503,8 @@ void ISessionBridge::_OnAddListenRes(PollerEvent *&ev)
     _eventMgr->FireEvent(event);
     
     // 唤醒处理异步回调
-    lck->Broadcast();
+    if(lck)
+        lck->Broadcast();
     
     CLOG_DEBUG("session add listen res ev:%s", ev->ToString().c_str());
 }

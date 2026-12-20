@@ -40,6 +40,7 @@ class HttpTlsContext;
 struct HttpUrl;
 struct HttpSessionContext;
 class HttpPendingListen;
+class LibEvent;
 
 class HttpServer : public IHttpServer
 {

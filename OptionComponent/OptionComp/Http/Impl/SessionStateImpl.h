@@ -35,6 +35,7 @@
 #include <kernel/comp/LibString.h>
 #include <openssl/ssl.h>
 #include <deque>
+#include <kernel/common/status.h>
 
 KERNEL_BEGIN
 

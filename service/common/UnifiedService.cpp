@@ -46,9 +46,10 @@
 #include <service/common/UnifiedSessionBridge.h>
 #include <service/common/EventParams.h>
 
-SERVICE_BEGIN
+#include "kernel/comp/NetEngine/Poller/interface/IPollerMgr.h"
 
-UnifiedService::UnifiedService(KERNEL_NS::IServiceProxy *proxy, UInt64 rttiTypeId)
+SERVICE_BEGIN
+    UnifiedService::UnifiedService(KERNEL_NS::IServiceProxy *proxy, UInt64 rttiTypeId)
 :SERVICE_COMMON_NS::IService(proxy, rttiTypeId)
 ,_timerMgr(NULL)
 ,_updateTimer(NULL)
@@ -56,6 +57,10 @@ UnifiedService::UnifiedService(KERNEL_NS::IServiceProxy *proxy, UInt64 rttiTypeI
 ,_eventMgr(KERNEL_NS::EventManager::New_EventManager())
 ,_serviceConfig(KERNEL_NS::FileMonitor<ServiceConfig, KERNEL_NS::YamlDeserializer>::New_FileMonitor())
 ,_defaultStack(NULL)
+// 消息到来是要公钥加密私钥解密
+,_msgComingInRsaMode(KERNEL_NS::LibRsa::PUB_ENCRYPT_PRIV_DECRYPT)
+// 消息发出去是私钥加密公钥解密
+,_msgOutputRsaMode(KERNEL_NS::LibRsa::PRIV_ENCRYPT_PUB_DECRYPT)
 {
     ILogicSys::GetCurrentService() = this;
 }
@@ -332,7 +337,6 @@ Int32 UnifiedService::_OnUnifiedServiceInit()
     return Status::Success;
 }
 
-
 Int32 UnifiedService::_OnServicePriorityLevelCompsCreated()
 {
     return Status::Success;
@@ -420,176 +424,6 @@ void UnifiedService::_OnServiceClosed()
     g_Log->Info(LOGFMT_OBJ_TAG("service %s closed "), GetObjName().c_str());
 }
 
-void UnifiedService::_OnSessionCreated(KERNEL_NS::PollerEvent *msg)
-{
-    auto sessionCreatedEv = msg->CastTo<KERNEL_NS::SessionCreatedEvent>();
-
-    // if(g_Log->IsEnable(KERNEL_NS::LogLevel::Debug))
-    //     g_Log->Debug(LOGFMT_OBJ_TAG("sessionCreatedEv :%s"), sessionCreatedEv->ToString().c_str());
-
-    // 预创建
-    {
-        auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_WILL_CREATED);
-        ev->SetParam(EventParams::SESSION_ID, sessionCreatedEv->_sessionId);
-        ev->SetParam(EventParams::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
-        ev->SetParam(EventParams::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
-        ev->SetParam(EventParams::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
-        ev->SetParam(EventParams::PROTOCOL_STACK, sessionCreatedEv->_protocolStackType);
-        ev->SetParam(EventParams::SESSION_POLLER_ID, sessionCreatedEv->_sessionPollerId);
-        ev->SetParam(EventParams::SERVICE_ID, sessionCreatedEv->_belongServiceId);
-        ev->SetParam(EventParams::STUB, sessionCreatedEv->_stub);
-        ev->SetParam(EventParams::IS_FROM_CONNECT, sessionCreatedEv->_isFromConnect);
-        ev->SetParam(EventParams::IS_LINKER, sessionCreatedEv->_isLinker);
-        ev->SetParam(EventParams::TARGET_ADDR_IP_CONFIG, &sessionCreatedEv->_targetConfig);
-        ev->SetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET, &sessionCreatedEv->_failureIps);
-        _eventMgr->FireEvent(ev);
-    }
-
-    // 创建完成
-    auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_CREATED);
-    ev->SetParam(EventParams::SESSION_ID, sessionCreatedEv->_sessionId);
-    ev->SetParam(EventParams::LOCAL_ADDR, &sessionCreatedEv->_localAddr);
-    ev->SetParam(EventParams::REMOTE_ADDR, &sessionCreatedEv->_targetAddr);
-    ev->SetParam(EventParams::PROTOCOL_TYPE, sessionCreatedEv->_protocolType);
-    ev->SetParam(EventParams::SESSION_POLLER_ID, sessionCreatedEv->_sessionPollerId);
-    ev->SetParam(EventParams::SERVICE_ID, sessionCreatedEv->_belongServiceId);
-    ev->SetParam(EventParams::STUB, sessionCreatedEv->_stub);
-    ev->SetParam(EventParams::IS_FROM_CONNECT, sessionCreatedEv->_isFromConnect);
-    ev->SetParam(EventParams::IS_LINKER, sessionCreatedEv->_isLinker);
-    ev->SetParam(EventParams::TARGET_ADDR_IP_CONFIG, &sessionCreatedEv->_targetConfig);
-    ev->SetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET, &sessionCreatedEv->_failureIps);
-    _eventMgr->FireEvent(ev);
-}
-
-void UnifiedService::_OnSessionDestroy(KERNEL_NS::PollerEvent *msg)
-{
-    KERNEL_NS::SessionDestroyEvent *destroyEv = msg->CastTo<KERNEL_NS::SessionDestroyEvent>();
-
-    // 预创建
-    {
-        auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_WILL_DESTROY);
-        ev->SetParam(EventParams::SESSION_ID, destroyEv->_sessionId);
-        ev->SetParam(EventParams::SESSION_CLOSE_REASON, destroyEv->_closeReason);
-        ev->SetParam(EventParams::SERVICE_ID, destroyEv->_serviceId);
-        ev->SetParam(EventParams::STUB, destroyEv->_stub);
-
-        _eventMgr->FireEvent(ev);
-    }
-
-    // 销毁完成
-    auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SESSION_DESTROY);
-    ev->SetParam(EventParams::SESSION_ID, destroyEv->_sessionId);
-    ev->SetParam(EventParams::SESSION_CLOSE_REASON, destroyEv->_closeReason);
-    ev->SetParam(EventParams::SERVICE_ID, destroyEv->_serviceId);
-    ev->SetParam(EventParams::STUB, destroyEv->_stub);
-
-    _eventMgr->FireEvent(ev);
-}
-
-void UnifiedService::_OnAsynConnectRes(KERNEL_NS::PollerEvent *msg)
-{
-    // g_Log->Info(LOGFMT_OBJ_TAG("asyn connect res:%s"), msg->ToString().c_str());
-
-    auto connectRes = msg->CastTo<KERNEL_NS::AsynConnectResEvent>();
-
-    auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::ASYN_CONNECT_RES);
-    ev->SetParam(EventParams::ERROR_CODE, connectRes->_errCode);
-    ev->SetParam(EventParams::LOCAL_ADDR, &connectRes->_localAddr);
-    ev->SetParam(EventParams::REMOTE_ADDR, &connectRes->_targetAddr);
-    ev->SetParam(EventParams::FAMILY, connectRes->_family);
-    ev->SetParam(EventParams::PROTOCOL_TYPE, connectRes->_protocolType);
-    ev->SetParam(EventParams::SESSION_POLLER_ID, connectRes->_sessionPollerId);
-    ev->SetParam(EventParams::SERVICE_ID, connectRes->_fromServiceId);
-    ev->SetParam(EventParams::STUB, connectRes->_stub);
-    ev->SetParam(EventParams::SESSION_ID, connectRes->_sessionId);
-    ev->SetParam(EventParams::TARGET_ADDR_IP_CONFIG, &connectRes->_targetConfig);
-    ev->SetParam(EventParams::TARGET_ADDR_FAILURE_IP_SET, &connectRes->_failureIps);
-    ev->SetParam(EventParams::TARGET_PACKET_OPTIONS, &connectRes->_packetOptions);
-    GetEventMgr()->FireEvent(ev);
-}
-
-void UnifiedService::_OnAddListenRes(KERNEL_NS::PollerEvent *msg)
-{
-    if(g_Log->IsEnable(KERNEL_NS::LogLevel::Debug))
-        g_Log->Debug(LOGFMT_OBJ_TAG("add listen res:%s"), msg->ToString().c_str());
-
-    KERNEL_NS::AddListenResEvent *addListenEv = msg->CastTo<KERNEL_NS::AddListenResEvent>();
-    
-    // 抛事件
-    auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::ADD_LISTEN_RES);
-    ev->SetParam(EventParams::ERROR_CODE, addListenEv->_errCode);
-    ev->SetParam(EventParams::LOCAL_ADDR, &addListenEv->_localAddr);
-    ev->SetParam(EventParams::FAMILY, addListenEv->_family);
-    ev->SetParam(EventParams::SERVICE_ID, addListenEv->_serviceId);
-    ev->SetParam(EventParams::STUB, addListenEv->_stub);
-    ev->SetParam(EventParams::PROTOCOL_TYPE, addListenEv->_protocolType);
-    ev->SetParam(EventParams::SESSION_ID, addListenEv->_sessionId);
-    _eventMgr->FireEvent(ev);
-}
-
-void UnifiedService::_OnRecvMsg(KERNEL_NS::PollerEvent *msg)
-{
-    auto event = msg->CastTo<KERNEL_NS::RecvMsgEvent>();
-    auto packets = event->_packets;
-    if(UNLIKELY(!packets))
-    {
-        g_Log->Error(LOGFMT_OBJ_TAG("have no any packets msg:%s"), msg->ToString().c_str());
-        return;
-    }
-
-    // g_Log->Info(LOGFMT_OBJ_TAG("recieve a net message :%s"), event->ToString().c_str());
-
-    for(auto node = packets->Begin(); node;)
-    {
-        auto packet = node->_data;
-        node = packets->Erase(node);
-
-        if(UNLIKELY(!packet))
-        {
-            g_Log->Error(LOGFMT_OBJ_TAG("packet cant be null session id:%llu, service id:%llu")
-                        , event->_sessionId, event->_serviceId);
-            continue;
-        }
-
-        const auto opcode = packet->GetOpcode();
-        const auto sessionId = packet->GetSessionId();
-
-        // 来消息了
-        auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SERVICE_MSG_RECV);
-        ev->SetParam(EventParams::SESSION_ID, sessionId);
-        ev->SetParam(EventParams::OPCODE, opcode);
-        ev->SetParam(EventParams::PACKET, packet);
-        _eventMgr->FireEvent(ev);
-
-        auto handler = GetMsgHandler(opcode);
-        if(UNLIKELY(!handler))
-        {
-            CLOG_WARN("a packet with unknown opcode handler packet:%s", packet->ToString().c_str());
-            packet->ReleaseUsingPool();
-            continue;
-        }
-
-        #ifdef ENABLE_PERFORMANCE_RECORD
-            const auto packetId = packet->GetPacketId();
-            auto &&outputLogFunc = [sessionId, packetId, opcode](UInt64 costMs){
-                const auto opcodeInfo = Opcodes::GetOpcodeInfo(opcode);
-                g_Log->Warn(LOGFMT_NON_OBJ_TAG(UnifiedService, "sessionId:%llu, packetid:%lld, opcode:%d,[%s], costMs:%llu ms. "),  sessionId, packetId, opcode, opcodeInfo ? opcodeInfo->_opcodeName.c_str() : "Unknown Opcode.", costMs);
-            };
-                
-            PERFORMANCE_RECORD_DEF(pr, outputLogFunc, 10);
-        #endif
-
-        handler->Invoke(packet);
-        if(LIKELY(packet))
-            packet->ReleaseUsingPool();
-
-        // 消费消息数量统计
-        AddConsumePackets(1);
-    }
-
-    KERNEL_NS::LibList<KERNEL_NS::LibPacket *>::Delete_LibList(packets);
-    event->_packets = NULL;
-}
 
 void UnifiedService::_OnQuitService(KERNEL_NS::PollerEvent *msg)
 {
@@ -689,7 +523,7 @@ Int32 UnifiedService::_InitProtocolStack()
 
             // 消息到来是要公钥加密私钥解密
             auto &parsingRsa = stack->GetParsingRsa();
-            parsingRsa.SetMode(KERNEL_NS::LibRsa::PUB_ENCRYPT_PRIV_DECRYPT);
+            parsingRsa.SetMode(_msgComingInRsaMode);
             if(!parsingRsa.ImportKey(&(this->_rsaPubKey), &(this->_rsaPrivKey), KERNEL_NS::LibRsa::PUB_PKC8_FLAG))
             {
                 g_Log->Error(LOGFMT_OBJ_TAG("rsa import fail pubkey:%s, priv key:%s"), this->_rsaPubKey.c_str(), this->_rsaPrivKey.c_str());
@@ -698,7 +532,7 @@ Int32 UnifiedService::_InitProtocolStack()
 
             // 消息发出去是私钥加密公钥解密
             auto &packetToBinRsa = stack->GetPacketToBinRsa();
-            packetToBinRsa.SetMode(KERNEL_NS::LibRsa::PRIV_ENCRYPT_PUB_DECRYPT);
+            packetToBinRsa.SetMode(_msgOutputRsaMode);
             if(!packetToBinRsa.ImportKey(&(this->_rsaPubKey), &(this->_rsaPrivKey), KERNEL_NS::LibRsa::PUB_PKC8_FLAG))
             {
                 g_Log->Error(LOGFMT_OBJ_TAG("rsa import fail pubkey:%s, priv key:%s"), this->_rsaPubKey.c_str(), this->_rsaPrivKey.c_str());

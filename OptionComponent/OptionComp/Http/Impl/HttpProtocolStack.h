@@ -45,8 +45,10 @@
 #include <atomic>
 
 KERNEL_BEGIN
-    
-struct SessionStateImpl;
+
+    class IPollerMgr;
+
+    struct SessionStateImpl;
 
 class HttpProtocolStack : public IProtocolStack
 {

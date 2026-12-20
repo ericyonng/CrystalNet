@@ -35,6 +35,7 @@
 #include <kernel/comp/LibString.h>
 #include <kernel/comp/Encrypt/LibRsa.h>
 #include <kernel/comp/LibList.h>
+#include <kernel/common/status.h>
 
 KERNEL_BEGIN
 

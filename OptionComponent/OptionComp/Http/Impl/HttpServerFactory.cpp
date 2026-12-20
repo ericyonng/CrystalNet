@@ -28,12 +28,12 @@
 #include <OptionComp/Http/Impl/HttpServerFactory.h>
 #include <OptionComp/Http/Impl/HttpServer.h>
 
+#include "kernel/comp/memory/ObjPoolWrap.h"
+
 KERNEL_BEGIN
-
-
-CompFactory *HttpServerFactory::FactoryCreate()
+    CompFactory *HttpServerFactory::FactoryCreate()
 {
-    return KERNEL_NS::ObjPoolWrap<HttpServerFactory>::NewByAdapter(_buildType.V);
+    return ObjPoolWrap<HttpServerFactory>::NewByAdapter(_buildType.V);
 }
 
 void HttpServerFactory::Release()

@@ -50,9 +50,11 @@
 #include <kernel/comp/NetEngine/Poller/impl/Tcp/EpollTcpSession.h>
 #include <OptionComp/Http/Impl/HttpGzip.h>
 
-KERNEL_BEGIN
+#include "kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h"
+#include "kernel/comp/NetEngine/Poller/interface/IPollerMgr.h"
 
-namespace
+KERNEL_BEGIN
+    namespace
 {
 #ifdef ENABLE_TEST_SERVICE
     // 仅测试使用的一次性 I/O 拒绝标记; 只影响下一条没有在途响应的客户端请求

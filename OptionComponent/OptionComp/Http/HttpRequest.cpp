@@ -31,6 +31,7 @@
 #include <OptionComp/Http/Impl/HttpInboundBudget.h>
 #include <cctype>
 #include <cstring>
+#include <kernel/comp/Log/log.h>
 
 KERNEL_BEGIN
 
