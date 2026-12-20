@@ -46,6 +46,7 @@
 #include "service/common/BaseComps/SessionMgrComp/Impl/SessionMgrFactory.h"
 #include "service/common/BaseComps/StubHandle/Impl/StubHandleMgrFactory.h"
 #include "service/common/BaseComps/SysLogic/Impl/SysLogicMgrFactory.h"
+#include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
 
 SERVICE_BEGIN
 
@@ -194,6 +195,10 @@ Int32 LogicService::_OnUnifiedServiceCompsCreated()
             GetOwner()->SetErrCode(this, Status::Failed);
         return Status::Failed;
     }
+
+    auto sysLogic = GetComp<ISysLogicMgr>();
+    sysLogic->SetSessionBridge(GetComp<KERNEL_NS::ISessionBridge>());
+    sysLogic->SetTcpPollerMgr(_tcpPollerMgr);
 
     return Status::Success;
 }

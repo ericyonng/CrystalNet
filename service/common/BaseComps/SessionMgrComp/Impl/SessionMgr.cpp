@@ -34,8 +34,11 @@
 
 #include <service/common/BaseComps/SessionMgrComp/Impl/SessionMgrFactory.h>
 
+#include "kernel/comp/Coroutines/CoDelay.h"
 #include "kernel/comp/Event/EventManager.h"
 #include "kernel/comp/Event/LibEvent.h"
+#include "kernel/comp/NetEngine/Poller/interface/IPollerMgr.h"
+#include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
 
 SERVICE_BEGIN
     SessionMgr::SessionMgr()
@@ -106,7 +109,33 @@ Int32 SessionMgr::_OnGlobalSysInit()
 void SessionMgr::_OnGlobalSysClose()
 {
     _Clear();
+
+
 }
+
+void SessionMgr::_OnQuitServiceEventDefault(CRYSTAL_NET::kernel::LibEvent* ev)
+{
+    // 剔除所有service的会话
+    auto service = GetService();
+    CLOG_INFO("post quit all sessions service:%s...", service->IntroduceInfo().c_str());
+    
+    auto bridge = service->GetComp<KERNEL_NS::ISessionBridge>();
+    service->GetApp()->GetComp<KERNEL_NS::IPollerMgr>()->QuitAllSessions(service->GetServiceId(), bridge);
+
+    // 等待所有会话退出后方可退出
+    KERNEL_NS::PostCaller([this, service]()->KERNEL_NS::CoTask<>
+    {
+        while (!_sessionIdRefSession.empty())
+        {
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));
+            CLOG_INFO("left session count:%llu not quit service id:%llu...", _sessionAmount.load(std::memory_order_acquire), service->GetServiceId());
+        }
+
+        CLOG_INFO("session mgr all sessions quit service:%s", service->IntroduceInfo().c_str());
+        service->MaskServiceModuleQuitFlag(this);
+    });
+}
+
 
 void SessionMgr::_Clear()
 {

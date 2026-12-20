@@ -60,6 +60,7 @@ public:
 protected:
     Int32 _OnGlobalSysInit() override;
     void _OnGlobalSysClose() override;
+    void _OnQuitServiceEventDefault(CRYSTAL_NET::kernel::LibEvent* ev) override;
 
 private:
     void _OnSessionWillCreated(KERNEL_NS::LibEvent *ev);

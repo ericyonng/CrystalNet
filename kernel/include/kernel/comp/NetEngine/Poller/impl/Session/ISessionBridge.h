@@ -61,6 +61,8 @@ public:
 
     // 发消息
     virtual void PostMsg(PollerEvent *msg, Int64 packetsCount = 0);
+    virtual void PostMsg(KERNEL_NS::LibList<KERNEL_NS::PollerEvent *> *msg, Int64 packetsCount = 0);
+
     // 获取协议栈
     virtual IProtocolStack *GetProtocolStack(LibSession *session) = 0;
 

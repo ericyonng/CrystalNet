@@ -357,11 +357,11 @@ void PollerMgr::AddPollerCount(UInt64 num)
     _pollerCounts.fetch_add(num, std::memory_order_release);
 }
 
-void PollerMgr::QuitAllSessions(UInt64 serviceId)
+void PollerMgr::QuitAllSessions(UInt64 serviceId, ISessionBridge *bridge)
 {
     // 通知所有poller 关闭session
     auto tcpPollerMgr = GetComp<TcpPollerMgr>();
-    tcpPollerMgr->QuitAllSessions(serviceId);
+    tcpPollerMgr->QuitAllSessions(serviceId, bridge);
 
     // 等待所有session退出
     while(true)

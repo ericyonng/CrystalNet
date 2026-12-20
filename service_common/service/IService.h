@@ -44,6 +44,7 @@
 #include <set>
 
 #include "kernel/comp/Lock/Impl/CoLocker.h"
+#include <kernel/comp/Event/Defs.h>
 
 
 namespace CRYSTAL_NET::kernel
@@ -290,6 +291,8 @@ protected:
 
     std::map<UInt64, std::map<Int64, KERNEL_NS::IDelegate<void, KERNEL_NS::LibPacket *&> *>> _sessionIdRefPacketIdRefHandler;
     KERNEL_NS::CoLocker _coLocker;
+
+    KERNEL_NS::ListenerStub _threadStartup;
 };
 
 ALWAYS_INLINE void IService::SetServiceId(UInt64 serviceId)

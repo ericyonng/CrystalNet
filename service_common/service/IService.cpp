@@ -41,10 +41,10 @@
 #include <kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h>
 
 #include "kernel/comp/Event/EventManager.h"
+#include "kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h"
 
 SERVICE_COMMON_BEGIN
-
-IService::IService(KERNEL_NS::IServiceProxy *proxy, UInt64 objTypeId)
+    IService::IService(KERNEL_NS::IServiceProxy *proxy, UInt64 objTypeId)
 :KERNEL_NS::CompHostObject(objTypeId)
 ,_serviceId(0)
 ,_poller(NULL)
@@ -56,6 +56,7 @@ IService::IService(KERNEL_NS::IServiceProxy *proxy, UInt64 objTypeId)
 ,_serviceStatus(ServiceStatus::SERVICE_NOT_ACTIVE)
 ,_pollerMgr(NULL)
 ,_tcpPollerMgr(NULL)
+,_threadStartup(INVALID_LISTENER_STUB)
 {
     _SetType(ServiceProxyCompType::COMP_SERVICE);
 
@@ -219,12 +220,29 @@ KERNEL_NS::CoTask<> IService::EventLoop()
 
 void IService::Push(KERNEL_NS::PollerEvent *ev)
 {
-    _poller->Push(ev);
+    auto sessionBridge = GetComp<KERNEL_NS::ISessionBridge>();
+    if(sessionBridge)
+    {
+        sessionBridge->PostMsg(ev);
+    }
+    else
+    {
+        _poller->Push(ev);
+    }
 }
 
 void IService::Push(KERNEL_NS::LibList<KERNEL_NS::PollerEvent *> *evList)
 {
-    _poller->Push(evList);
+    auto sessionBridge = GetComp<KERNEL_NS::ISessionBridge>();
+    if(sessionBridge)
+    {
+        sessionBridge->PostMsg(evList);
+    }
+    else
+    {
+        _poller->Push(evList);
+    }
+
 }
 
 void IService::OnQuitingServiceEv(KERNEL_NS::PollerEvent *msg)
@@ -272,7 +290,7 @@ Int32 IService::_OnHostInit()
 
     _poller = KERNEL_NS::TlsUtil::GetPoller();
 
-    _poller->GetEventManager()->AddListener(KERNEL_NS::InnerEventType::PollerEventLoopStart, this, &IService::_OnEventLoopStartEv);
+    _threadStartup = _poller->GetEventManager()->AddListener(KERNEL_NS::InnerEventType::PollerEventLoopStart, this, &IService::_OnEventLoopStartEv);
     
     _pollerMgr = GetApp()->GetComp<KERNEL_NS::IPollerMgr>();
     _tcpPollerMgr = _pollerMgr->GetComp<KERNEL_NS::TcpPollerMgr>();
@@ -356,6 +374,9 @@ void IService::_OnHostClose()
     _OnServiceClosed();
     g_Log->Info(LOGFMT_OBJ_TAG("service %s close suc."), IntroduceInfo().c_str());
     SetServiceStatus(ServiceStatus::SERVICE_CLOSED);
+
+    if(_threadStartup != INVALID_LISTENER_STUB)
+        _poller->GetEventManager()->RemoveListenerX(_threadStartup);
 }
 
 void IService::_OnServiceClear()

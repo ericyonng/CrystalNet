@@ -85,7 +85,7 @@ public:
     virtual void AddDataTransferPollerCount(UInt64 num) override;
     virtual void AddPollerCount(UInt64 num) override;
 
-    virtual void QuitAllSessions(UInt64 serviceId) override;
+    virtual void QuitAllSessions(UInt64 serviceId, ISessionBridge *bridge) override;
 
 protected:
     // 在组件初始化前

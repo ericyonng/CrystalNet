@@ -110,7 +110,7 @@ public:
     
     void OnAcceptedSuc(BuildSessionInfo *newSessionInfo);
 
-    void QuitAllSessions(UInt64 serviceId);
+    void QuitAllSessions(UInt64 serviceId,KERNEL_NS::ISessionBridge *sessionBridge);
 
 protected:
     Int32 _OnCreated() override;

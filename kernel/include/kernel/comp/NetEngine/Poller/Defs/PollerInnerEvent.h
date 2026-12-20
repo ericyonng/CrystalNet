@@ -141,6 +141,7 @@ struct QuitServiceSessionsEvent : public PollerEvent
     LibString ToString() const override;
 
     UInt64 _fromServiceId;
+    ISessionBridge *_bridge;
 };
 
 struct QuitSessionInfo

@@ -94,7 +94,8 @@ private:
 
 private:
     // 可能多个session负载均衡
-    std::vector< std::pair<KERNEL_NS::AddrIpConfig, Int32> > _unhandledListenAddr;
+    std::vector< std::pair<KERNEL_NS::AddrIpConfig, std::pair<Int32, bool>> > _unhandledListenAddr;
+    bool _isListenComplted;
     std::unordered_map<UInt64, AddrConfig *> _unhandledContectAddr;
     KERNEL_NS::LibTimer *_detectLink;
 

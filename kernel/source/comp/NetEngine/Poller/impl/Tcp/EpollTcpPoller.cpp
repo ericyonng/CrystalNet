@@ -381,10 +381,11 @@ void EpollTcpPoller::PostIpControl(const std::list<IpControlInfo *> &controlList
     _poller.load(std::memory_order_acquire)->Push(ev);
 }
 
-void EpollTcpPoller::PostQuitServiceSessionsEvent(UInt64 serviceId)
+void EpollTcpPoller::PostQuitServiceSessionsEvent(UInt64 serviceId, KERNEL_NS::ISessionBridge *sessionBridge)
 {
     auto ev = QuitServiceSessionsEvent::New_QuitServiceSessionsEvent();
     ev->_fromServiceId = serviceId;
+    ev->_bridge = sessionBridge;
     _poller.load(std::memory_order_acquire)->Push(ev);
 }
 
@@ -1359,7 +1360,7 @@ void EpollTcpPoller::_OnQuitServiceSessionsEvent(PollerEvent *ev)
     std::set<UInt64> sessions;
     for(auto iter : _sessionIdRefSession)
     {
-        if(iter.second->GetServiceId() == quiteSessionEv->_fromServiceId)
+        if(iter.second->GetServiceId() == quiteSessionEv->_fromServiceId|| iter.second->GetBridge() == quiteSessionEv->_bridge)
         {
             sessions.insert(iter.second->GetId());
         }

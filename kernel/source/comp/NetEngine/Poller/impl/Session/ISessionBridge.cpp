@@ -78,6 +78,14 @@ void ISessionBridge::PostMsg(PollerEvent *msg, Int64 packetsCount)
     _bridgePoller->Push(bridgeEvent);
 }
 
+void ISessionBridge::PostMsg(KERNEL_NS::LibList<KERNEL_NS::PollerEvent *> *msg, Int64 packetsCount)
+{
+    auto bridgeEvent = SessionBridgeEvent::New_SessionBridgeEvent();
+    bridgeEvent->_events = msg;
+    bridgeEvent->_sessionBridge = this;
+    _bridgePoller->Push(bridgeEvent);
+}
+
 void ISessionBridge::DoEvents(LibList<PollerEvent *> *&events)
 {
     if(UNLIKELY(!events))

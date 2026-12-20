@@ -166,6 +166,13 @@ static LONG WINAPI __AppCrashHandler(::EXCEPTION_POINTERS *exception)
     s_BackTraceLog->Crash("\n[ ******** crash info ******** ]%s\n[ ******** End ******** ]\n", errMsg.c_str());
     s_BackTraceLog->FlushAll();
 
+    auto crashInfo = KERNEL_NS::LibString().AppendFormat("\n[ ******** crash info ******** ]%s:\n%s\n[ ******** End ******** ]\n"
+        , KERNEL_NS::LibTime::Now().ToString().c_str(), errMsg.c_str());
+    KERNEL_NS::LibString path;
+    KERNEL_NS::SystemUtil::GetProgramPath(true, path);
+    auto fileName = KERNEL_NS::DirectoryUtil::GetFileNameInPath(path);
+    KERNEL_NS::SystemUtil::MessageBoxPopup(fileName, crashInfo);
+    
     ::MiniDumpWriteDump(::GetCurrentProcess(),
                         ::GetCurrentProcessId(),
                         dmpFile,
@@ -262,9 +269,6 @@ Int32 BackTraceUtil::InitCrashHandleParams(ILog *log, IDelegate<void> *crashDest
     ASSERT(initSymbolRet == Status::Success);
     if(initSymbolRet != Status::Success)
         return initSymbolRet;
-
-    // 设置crashlog hook
-    s_BackTraceLog->InstallBeforeLogHookFunc(LogLevel::Crash, &BackTraceUtil::_OnBeforeCrashLogHook);
 
     return Status::Success;
 #endif

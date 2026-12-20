@@ -46,6 +46,7 @@
 SERVICE_BEGIN
     UnifiedSessionBridge::UnifiedSessionBridge()
  :ISessionBridge( KERNEL_NS::RttiUtil::GetTypeId<UnifiedSessionBridge>())
+,_service(NULL)
 {
  
 }

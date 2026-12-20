@@ -45,6 +45,7 @@
 SERVICE_BEGIN
     SysLogicMgr::SysLogicMgr()
 :ISysLogicMgr(KERNEL_NS::RttiUtil::GetTypeId<SysLogicMgr>())
+,_isListenComplted(false)
 ,_detectLink(NULL)
 ,_closeServiceStub(INVALID_LISTENER_STUB)
 ,_options(KERNEL_NS::FileMonitor<SysLogicOptions, KERNEL_NS::YamlDeserializer>::New_FileMonitor())
@@ -276,7 +277,7 @@ Int32 SysLogicMgr::AsynTcpConnect(const KERNEL_NS::AddrIpConfig &remoteIp, UInt1
 
 bool SysLogicMgr::IsAllTaskFinish() const
 {
-    return _unhandledListenAddr.empty() && _unhandledContectAddr.empty();
+    return _isListenComplted && _unhandledContectAddr.empty();
 }
 
 void SysLogicMgr::SetSessionBridge(KERNEL_NS::ISessionBridge *sessionBridge)
@@ -330,11 +331,11 @@ Int32 SysLogicMgr::_OnHostStart()
         
 #if CRYSTAL_TARGET_PLATFORM_WINDOWS
         if(addrInfo.Port != 0)
-            _unhandledListenAddr.push_back(std::make_pair(addrIp, 1));
+            _unhandledListenAddr.push_back(std::make_pair(addrIp, std::make_pair(1, false)));
         else
-            _unhandledListenAddr.push_back(std::make_pair(addrIp, addrInfo.ListenSessionCount));
+            _unhandledListenAddr.push_back(std::make_pair(addrIp, std::make_pair(addrInfo.ListenSessionCount, false)));
 #else
-            _unhandledListenAddr.push_back(std::make_pair(addrIp, addrInfo.ListenSessionCount));
+            _unhandledListenAddr.push_back(std::make_pair(addrIp, std::make_pair(addrInfo.ListenSessionCount, false)));
 #endif
         
         auto index = _unhandledListenAddr.size() - 1;
@@ -352,10 +353,10 @@ Int32 SysLogicMgr::_OnHostStart()
             CLOG_INFO("Add Listen success addrInfo:%s, real count:%d", addrInfo.ToString().c_str(), static_cast<Int32>(ret._sessionIds.size()));
             
             auto &unhandledInfo = _unhandledListenAddr[index];
-            unhandledInfo.second -= static_cast<Int32>(ret._sessionIds.size());
-            if (unhandledInfo.second <= 0)
+            unhandledInfo.second.first -= static_cast<Int32>(ret._sessionIds.size());
+            if (unhandledInfo.second.first <= 0)
             {
-                _unhandledListenAddr.erase(index + _unhandledListenAddr.begin());
+                unhandledInfo.second.second = true;
             }
         });
     }
@@ -393,8 +394,15 @@ void SysLogicMgr::OnStartup()
 void SysLogicMgr::_OnDetectLinkTimer(KERNEL_NS::LibTimer *timer)
 {
     // 1.检测监听是否成功
+    bool isListenCompleted = true;
     for(auto iter : _unhandledListenAddr)
-        g_Log->Warn(LOGFMT_OBJ_TAG("listen addr %s, not success..."), iter.first.ToString().c_str());
+    {
+        if(!iter.second.second)
+        {
+            CLOG_WARN("listen addr %s, not success...", iter.first.ToString().c_str());
+            isListenCompleted = false;
+        }
+    }
 
     for(auto iter : _unhandledContectAddr)
     {
@@ -404,8 +412,9 @@ void SysLogicMgr::_OnDetectLinkTimer(KERNEL_NS::LibTimer *timer)
         , addrConfig->_remoteIp._ip.c_str(), addrConfig->_remotePort, toIpv4);
     }
 
-    if(_unhandledListenAddr.empty() && _unhandledContectAddr.empty())
+    if(isListenCompleted && _unhandledContectAddr.empty())
     {
+        _isListenComplted = true;
         timer->Cancel();
 
         auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::SERVICE_COMMON_SESSION_READY);

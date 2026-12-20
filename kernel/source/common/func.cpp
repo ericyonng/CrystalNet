@@ -150,7 +150,7 @@ ALWAYS_HIDDEN UInt64 GetCrystalModuleId()
     return id;
 }
 
-std::set<UInt64> &GetCoroutineThreadSet(UInt64 threadId, UInt64 moduleId)
+std::unordered_map<UInt64, std::set<UInt64>> &GetCoroutineThreadSet(UInt64 threadId)
 {
     static SpinLock s_Lck;
     static std::unordered_map<UInt64, std::unordered_map<UInt64, std::set<UInt64>>> s_threadIdRefModuleIdRefSet;
@@ -164,19 +164,22 @@ std::set<UInt64> &GetCoroutineThreadSet(UInt64 threadId, UInt64 moduleId)
     auto &moduleIdRefSet = iterThread->second;
     s_Lck.Unlock();
 
-    auto iterModule = moduleIdRefSet.find(moduleId);
-    if(iterModule == moduleIdRefSet.end())
-        iterModule = moduleIdRefSet.emplace(std::move(moduleId), std::set<UInt64>()).first;
-    return iterModule->second;
+    return moduleIdRefSet;
 }
 
 std::set<UInt64> &GetCoroutineThreadLocalSet(UInt64 moduleId)
 {
-    static DEF_THREAD_LOCAL_DECLEAR std::set<UInt64> *s_Set = NULL;
+    // moduleid => coroutine ids
+    static DEF_THREAD_LOCAL_DECLEAR std::unordered_map<UInt64, std::set<UInt64>> *s_Set = NULL;
     if(UNLIKELY(!s_Set))
-        s_Set = &GetCoroutineThreadSet(KERNEL_NS::SystemUtil::GetCurrentThreadId(), moduleId);
+        s_Set = &GetCoroutineThreadSet(KERNEL_NS::SystemUtil::GetCurrentThreadId());
 
-    return *s_Set;
+    auto iterCoroutines = s_Set->find(moduleId);
+    if(iterCoroutines == s_Set->end())
+    {
+        iterCoroutines = s_Set->insert(std::make_pair(moduleId, std::set<UInt64>())).first;
+    }
+    return iterCoroutines->second;
 }
 
 // SpinLock& GetBackTraceLock()

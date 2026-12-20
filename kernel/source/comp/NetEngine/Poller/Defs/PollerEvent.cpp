@@ -223,6 +223,7 @@ LibString CloseSessionEvent::ToString() const
 QuitServiceSessionsEvent::QuitServiceSessionsEvent()
 :PollerEvent(PollerEventType::QuitServiceSessionsEvent)
 ,_fromServiceId(0)
+,_bridge(NULL)
 {
 
 }

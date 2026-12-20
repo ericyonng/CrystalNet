@@ -505,10 +505,10 @@ void TcpPollerMgr::OnAcceptedSuc(BuildSessionInfo *newSessionInfo)
     poller->PostNewSession(newSessionInfo);
 }
 
-void TcpPollerMgr::QuitAllSessions(UInt64 serviceId)
+void TcpPollerMgr::QuitAllSessions(UInt64 serviceId, KERNEL_NS::ISessionBridge *sessionBridge)
 {
     for(auto iter : _idRefPoller)
-        iter.second->PostQuitServiceSessionsEvent(serviceId);
+        iter.second->PostQuitServiceSessionsEvent(serviceId, sessionBridge);
 }
 
 

@@ -103,7 +103,7 @@ public:
     bool PostConnect(LibConnectInfo *connectInfo);
     void PostCloseSession(UInt64 fromServiceId, KERNEL_NS::ISessionBridge *sessionBridge, UInt64 sessionId, Int64 closeMillisecondTimeDelay, bool forbidRead, bool forbidWrite);
     void PostIpControl(const std::list<IpControlInfo *> &controlList);
-    void PostQuitServiceSessionsEvent(UInt64 serviceId);
+    void PostQuitServiceSessionsEvent(UInt64 serviceId, KERNEL_NS::ISessionBridge *sessionBridge);
     const Poller *GetPoller() const;
     Poller *GetPoller();
     // 仅供 owning TCP Poller 的 Action/Timer 做只读查询

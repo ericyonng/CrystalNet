@@ -54,7 +54,7 @@ SERVICE_BEGIN
 ,_timerMgr(NULL)
 ,_updateTimer(NULL)
 ,_frameUpdateTimeMs(50)
-,_eventMgr(KERNEL_NS::EventManager::New_EventManager())
+,_eventMgr(KERNEL_NS::TlsUtil::GetPoller()->GetEventManager())
 ,_serviceConfig(KERNEL_NS::FileMonitor<ServiceConfig, KERNEL_NS::YamlDeserializer>::New_FileMonitor())
 ,_defaultStack(NULL)
 // 消息到来是要公钥加密私钥解密
@@ -488,12 +488,6 @@ void UnifiedService::_Clear()
     {
         KERNEL_NS::FileMonitor<ServiceConfig, KERNEL_NS::YamlDeserializer>::Delete_FileMonitor(_serviceConfig);
         _serviceConfig = NULL;
-    }
-    
-    if (LIKELY(_eventMgr))
-    {
-        KERNEL_NS::EventManager::Delete_EventManager(_eventMgr);
-        _eventMgr = NULL;
     }
 }
 

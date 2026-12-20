@@ -70,6 +70,12 @@ extern "C"
 
         // auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::TEST_PLUGIN_EVENT);
         // g_PluginGlobal->GetEventManager()->FireEvent(ev);
+
+        auto moduleId = GetPluginModuleId();
+        auto &coroutineSet = KERNEL_NS::GetCoroutineThreadLocalSet(moduleId);
+        auto count = static_cast<Int32>(coroutineSet.size());
+
+        CLOG_INFO_GLOBAL(PluginLogic, "coroutine moduleId:%llu, count:%d", moduleId, count);
         
         KERNEL_NS::PostCaller([]()->KERNEL_NS::CoTask<>
         {

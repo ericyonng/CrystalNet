@@ -43,54 +43,54 @@ void PluginLogic::OnPluginStartup()
 {
     CLOG_INFO_GLOBAL(PluginLogic, "OnPluginStartup");
 
-    auto logFileMonitor = KERNEL_NS::KernelCastTo<KERNEL_NS::FileMonitor<KERNEL_NS::LogCfg, KERNEL_NS::YamlDeserializer>>(g_Log->GetFileMonitor());
-    auto curLogCfg = logFileMonitor->Current();
-    CLOG_INFO_GLOBAL(PluginLogic, "log MaxFileSizeMB:%d 2", curLogCfg->LogCommon.MaxFileSizeMB);
-
-    // 监听事件
-    g_PluginGlobal->GetEventManager()->AddListener(EventEnums::TEST_PLUGIN_EVENT, &PluginLogic::OnPluginTestEvent);
-
-    // tick
-    auto timer = g_PluginGlobal->AddTimer();
-    timer->SetTimeOutHandler(&PluginLogic::OnPluginTestTimer);
-    timer->Schedule(KERNEL_NS::TimeSlice::FromSeconds(5));
-    SoInnerGlobal::_timer = timer;
-
-    auto list = KERNEL_NS::LibList<Int32, KERNEL_NS::_Build::TL>::NewThreadLocal_LibList();
-    list->PushBack(50);
-    
-    KERNEL_NS::PostCaller([]()->KERNEL_NS::CoTask<>
-    {
-        KERNEL_NS::SmartPtr<KERNEL_NS::TaskParamRefWrapper, KERNEL_NS::AutoDelMethods::Release> param = KERNEL_NS::TaskParamRefWrapper::NewThreadLocal_TaskParamRefWrapper();
-        auto randNum = co_await GetRandInt().GetParam(param);
-        auto moduleId = KERNEL_NS::GetCrystalModuleId();
-        auto &set = KERNEL_NS::GetCoroutineThreadLocalSet(moduleId);
-        auto setCount = static_cast<Int32>(set.size());
-
-        CLOG_INFO_GLOBAL(PluginLogic, "test fix plugin wait coroutine completed coroutine count:%d", setCount);
-
-        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));
-        
-        CLOG_INFO_GLOBAL(PluginLogic, "startup moduleId:%llu, param moduleId:%llu get rand:%d, setCount:%d"
-            , moduleId, param->_params->_moduleId, randNum, setCount);
-    });
+    // auto logFileMonitor = KERNEL_NS::KernelCastTo<KERNEL_NS::FileMonitor<KERNEL_NS::LogCfg, KERNEL_NS::YamlDeserializer>>(g_Log->GetFileMonitor());
+    // auto curLogCfg = logFileMonitor->Current();
+    // CLOG_INFO_GLOBAL(PluginLogic, "log MaxFileSizeMB:%d 2", curLogCfg->LogCommon.MaxFileSizeMB);
+    //
+    // // 监听事件
+    // g_PluginGlobal->GetEventManager()->AddListener(EventEnums::TEST_PLUGIN_EVENT, &PluginLogic::OnPluginTestEvent);
+    //
+    // // tick
+    // auto timer = g_PluginGlobal->AddTimer();
+    // timer->SetTimeOutHandler(&PluginLogic::OnPluginTestTimer);
+    // timer->Schedule(KERNEL_NS::TimeSlice::FromSeconds(5));
+    // SoInnerGlobal::_timer = timer;
+    //
+    // auto list = KERNEL_NS::LibList<Int32, KERNEL_NS::_Build::TL>::NewThreadLocal_LibList();
+    // list->PushBack(50);
+    //
+    // KERNEL_NS::PostCaller([]()->KERNEL_NS::CoTask<>
+    // {
+    //     KERNEL_NS::SmartPtr<KERNEL_NS::TaskParamRefWrapper, KERNEL_NS::AutoDelMethods::Release> param = KERNEL_NS::TaskParamRefWrapper::NewThreadLocal_TaskParamRefWrapper();
+    //     auto randNum = co_await GetRandInt().GetParam(param);
+    //     auto moduleId = KERNEL_NS::GetCrystalModuleId();
+    //     auto &set = KERNEL_NS::GetCoroutineThreadLocalSet(moduleId);
+    //     auto setCount = static_cast<Int32>(set.size());
+    //
+    //     CLOG_INFO_GLOBAL(PluginLogic, "test fix plugin wait coroutine completed coroutine count:%d", setCount);
+    //
+    //     co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));
+    //     
+    //     CLOG_INFO_GLOBAL(PluginLogic, "startup moduleId:%llu, param moduleId:%llu get rand:%d, setCount:%d"
+    //         , moduleId, param->_params->_moduleId, randNum, setCount);
+    // });
 }
 
 void PluginLogic::OnNotifyClosePlugin()
 {
-    CLOG_INFO_GLOBAL(PluginLogic, "OnNotifyClosePlugin");
-    if(SoInnerGlobal::_timer)
-    {
-        CLOG_INFO_GLOBAL(PluginLogic, "remove timer:%p", SoInnerGlobal::_timer);
-        KERNEL_NS::LibTimer::DeleteThreadLocal_LibTimer(SoInnerGlobal::_timer);
-        SoInnerGlobal::_timer = NULL;
-    }
+    // CLOG_INFO_GLOBAL(PluginLogic, "OnNotifyClosePlugin");
+    // if(SoInnerGlobal::_timer)
+    // {
+    //     CLOG_INFO_GLOBAL(PluginLogic, "remove timer:%p", SoInnerGlobal::_timer);
+    //     KERNEL_NS::LibTimer::DeleteThreadLocal_LibTimer(SoInnerGlobal::_timer);
+    //     SoInnerGlobal::_timer = NULL;
+    // }
 }
 
 
 void PluginLogic::OnPluginTestEvent(KERNEL_NS::LibEvent *ev)
 {
-    CLOG_INFO_GLOBAL(PluginLogic, "OnPluginTestEvent hotfix dafjalksj");
+    // CLOG_INFO_GLOBAL(PluginLogic, "OnPluginTestEvent hotfix dafjalksj");
 
     // g_PluginGlobal->GetEventManager()->AddListener(EventEnums::TEST_PLUGIN_EVENT2, &PluginLogic::OnPluginTestEvent2);
     // auto ev2 = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::TEST_PLUGIN_EVENT2);
@@ -99,17 +99,17 @@ void PluginLogic::OnPluginTestEvent(KERNEL_NS::LibEvent *ev)
 
 void PluginLogic::OnPluginTestEvent2(KERNEL_NS::LibEvent *ev)
 {
-    CLOG_INFO_GLOBAL(PluginLogic, "OnPluginTestEvent2");
+    // CLOG_INFO_GLOBAL(PluginLogic, "OnPluginTestEvent2");
 
     // g_PluginGlobal->GetEventManager()->AddListener(EventEnums::TEST_PLUGIN_EVENT3, &PluginLogic::OnPluginTestEvent3);
     // auto ev3 = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::TEST_PLUGIN_EVENT3);
     // g_PluginGlobal->GetEventManager()->FireEvent(ev3);
-    CLOG_INFO_GLOBAL(PluginLogic, "OnPluginTestEvent2");
+    // CLOG_INFO_GLOBAL(PluginLogic, "OnPluginTestEvent2");
 }
 
 void PluginLogic::OnPluginTestEvent3(KERNEL_NS::LibEvent *ev)
 {
-    CLOG_INFO_GLOBAL(PluginLogic, "OnPluginTestEvent3");
+    // CLOG_INFO_GLOBAL(PluginLogic, "OnPluginTestEvent3");
 }
 
 KERNEL_NS::CoTask<Int32> PluginLogic::GetRandInt()
@@ -135,10 +135,10 @@ void PluginLogic::OnPluginTestTimer(KERNEL_NS::LibTimer *t)
     {
         IsTestAddTas() = true;
 
-        KERNEL_NS::PostCaller([]()->KERNEL_NS::CoTask<>
-        {
-            co_await PluginLogic::TestAddTask();
-        });
+        // KERNEL_NS::PostCaller([]()->KERNEL_NS::CoTask<>
+        // {
+        //     co_await PluginLogic::TestAddTask();
+        // });
     }
 }
 

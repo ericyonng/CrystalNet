@@ -40,6 +40,7 @@ class IServiceProxy;
 struct NetConfig;
 
 struct PollerMgrStatisticsInfo;
+class ISessionBridge;
 
 class KERNEL_EXPORT IPollerMgr : public CompHostObject
 {
@@ -86,7 +87,7 @@ public:
     virtual void AddPollerCount(UInt64 num) = 0;
 
     // 剔除所有session
-    virtual void QuitAllSessions(UInt64 serviceId) = 0;
+    virtual void QuitAllSessions(UInt64 serviceId, ISessionBridge *bridge) = 0;
 };
 
 KERNEL_END

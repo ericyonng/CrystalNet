@@ -44,6 +44,9 @@
 
 #include "kernel/comp/Coroutines/Runner.h"
 #include "kernel/comp/thread/LibEventLoopThread.h"
+#include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
+
+#include "kernel/comp/Coroutines/CoDelay.h"
 
 SERVICE_COMMON_BEGIN
     ServiceProxy::ServiceProxy()
@@ -272,7 +275,7 @@ void ServiceProxy::_OnWillClose()
     {
         KERNEL_NS::SystemUtil::ThreadSleep(1000);
         CLOG_INFO("waiting for all service quit, close service num:%d, activeNum:%d"
-            , _closeServiceNum.load(std::memory_order_acquire), _activeServiceNum.load(std::memory_order_release));
+            , _closeServiceNum.load(std::memory_order_acquire), _activeServiceNum.load(std::memory_order_acquire));
     }
 
     CLOG_INFO("service proxy half close service thread...");
@@ -424,12 +427,16 @@ void ServiceProxy::_OnPrepareServiceThread(UInt64 serviceId, const KERNEL_NS::Li
     g_Log->Info(LOGFMT_OBJ_TAG("service %s reject service."), service->IntroduceInfo().c_str());
     _RejectService(serviceId);
 
+    // 等待若秒
+    co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(5));
+    
     // 4.事件循环结束,销毁
     g_Log->Info(LOGFMT_OBJ_TAG("service %s on event loop end..."), service->IntroduceInfo().c_str());
 
-    // 剔除所有service的会话
-    g_Log->Info(LOGFMT_OBJ_TAG("service %s quit all sessions..."), service->IntroduceInfo().c_str());
-    service->GetApp()->GetComp<KERNEL_NS::IPollerMgr>()->QuitAllSessions(service->GetServiceId());
+    // // 剔除所有service的会话
+    // g_Log->Info(LOGFMT_OBJ_TAG("service %s quit all sessions..."), service->IntroduceInfo().c_str());
+    // auto bridge = service->GetComp<KERNEL_NS::ISessionBridge>();
+    // service->GetApp()->GetComp<KERNEL_NS::IPollerMgr>()->QuitAllSessions(service->GetServiceId(), bridge);
 
     try
     {

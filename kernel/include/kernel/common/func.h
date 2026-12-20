@@ -38,6 +38,7 @@
 #include <kernel/common/LibObject.h>
 #include <set>
 #include <atomic>
+#include <unordered_map>
 
 
 KERNEL_BEGIN
@@ -163,7 +164,7 @@ extern KERNEL_EXPORT std::atomic<UInt64> &GetGlobalIdSrc();
 extern ALWAYS_HIDDEN UInt64 GetCrystalModuleId();
 
 // 获取每个模块的某个std::set
-extern KERNEL_EXPORT std::set<UInt64> &GetCoroutineThreadSet(UInt64 threadId, UInt64 moduleId);
+extern KERNEL_EXPORT std::unordered_map<UInt64, std::set<UInt64>> &GetCoroutineThreadSet(UInt64 threadId);
 
 // 获取tls 自己的set, 
 extern KERNEL_EXPORT std::set<UInt64> &GetCoroutineThreadLocalSet(UInt64 moduleId);
