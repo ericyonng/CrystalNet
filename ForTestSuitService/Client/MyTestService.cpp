@@ -105,7 +105,7 @@ void MyTestService::_OnUnifiedServiceRegisterComps()
 Int32 MyTestService::_OnUnifiedServiceInit()
 {
     // poller event 接口初始化
-    _eventMgr = KERNEL_NS::EventManager::New_EventManager();
+    _eventMgr = KERNEL_NS::TlsUtil::GetPoller()->GetEventManager();
 
     Int32 err = Status::Success;
     {// 2.读取配置

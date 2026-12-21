@@ -38,6 +38,7 @@ struct UserOptions
 {
     FILE_MONITOR_DECLARE(UserOptions)
 
+    KERNEL_NS::LibString UserRsaPublicKey;
     // 测试用账号
     KERNEL_NS::LibString TestLoginAccountName;
 };
@@ -52,6 +53,7 @@ namespace YAML
         static Node encode(const SERVICE_NS::UserOptions& rhs)
         {
             Node node;
+            node["UserRsaPublicKey"] = rhs.UserRsaPublicKey;
             node["TestLoginAccountName"] = rhs.TestLoginAccountName;
             return node;
         }
@@ -63,6 +65,14 @@ namespace YAML
                 return false;
             }
 
+            {
+                auto &&value = node["UserRsaPublicKey"];
+                if(value.IsDefined())
+                {
+                    rhs.UserRsaPublicKey = value.as<KERNEL_NS::LibString>();
+                }
+            }
+            
             {
                 auto &&value = node["TestLoginAccountName"];
                 if(value.IsDefined())
