@@ -52,7 +52,6 @@ namespace YAML
         static Node encode(const SERVICE_NS::UserOptions& rhs)
         {
             Node node;
-            node["UserRsaPublicKey"] = rhs.UserRsaPublicKey;
             node["TestLoginAccountName"] = rhs.TestLoginAccountName;
             return node;
         }
@@ -62,14 +61,6 @@ namespace YAML
             if (!node.IsMap())
             {
                 return false;
-            }
-
-            {
-                auto &&value = node["UserRsaPublicKey"];
-                if(value.IsDefined())
-                {
-                    rhs.UserRsaPublicKey = value.as<KERNEL_NS::LibString>();
-                }
             }
 
             {
