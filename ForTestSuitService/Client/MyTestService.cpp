@@ -35,6 +35,8 @@
 #include <Client/ServiceFactory.h>
 #include <Client/MyTestService.h>
 #include <kernel/comp/LibStringYaml.h>
+#include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
+#include <service/common/BaseComps/SysLogic/Interface/ISysLogicMgr.h>
 
 SERVICE_BEGIN
 
@@ -122,11 +124,15 @@ Int32 MyTestService::_OnUnifiedServiceInit()
 
 Int32 MyTestService::_OnServicePriorityLevelCompsCreated()
 {
+
     return Status::Success;
 }
 
 Int32 MyTestService::_OnUnifiedServiceCompsCreated()
 {
+    auto sysLogic = GetComp<ISysLogicMgr>();
+    sysLogic->SetSessionBridge(GetComp<KERNEL_NS::ISessionBridge>());
+    sysLogic->SetTcpPollerMgr(_tcpPollerMgr);
     return Status::Success;
 }
 

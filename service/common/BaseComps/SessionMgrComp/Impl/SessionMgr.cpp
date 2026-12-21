@@ -117,14 +117,17 @@ void SessionMgr::_OnQuitServiceEventDefault(CRYSTAL_NET::kernel::LibEvent* ev)
 {
     // 剔除所有service的会话
     auto service = GetService();
-    CLOG_INFO("post quit all sessions service:%s...", service->IntroduceInfo().c_str());
     
-    auto bridge = service->GetComp<KERNEL_NS::ISessionBridge>();
-    service->GetApp()->GetComp<KERNEL_NS::IPollerMgr>()->QuitAllSessions(service->GetServiceId(), bridge);
+    // 会话由其他业务模块自己退出
+    // CLOG_INFO("post quit all sessions service:%s...", service->IntroduceInfo().c_str());
+    
+    // auto bridge = service->GetComp<KERNEL_NS::ISessionBridge>();
+    // service->GetApp()->GetComp<KERNEL_NS::IPollerMgr>()->QuitAllSessions(service->GetServiceId(), bridge);
 
     // 等待所有会话退出后方可退出
     KERNEL_NS::PostCaller([this, service]()->KERNEL_NS::CoTask<>
     {
+        // 等待所有会话退出
         while (!_sessionIdRefSession.empty())
         {
             co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));

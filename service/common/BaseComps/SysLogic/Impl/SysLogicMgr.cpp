@@ -41,6 +41,9 @@
 #include "kernel/comp/NetEngine/Defs/ProtocolType.h"
 #include "kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h"
 #include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
+#include <kernel/comp/NetEngine/Poller/interface/IPollerMgr.h>
+
+#include "kernel/comp/Coroutines/CoDelay.h"
 
 SERVICE_BEGIN
     SysLogicMgr::SysLogicMgr()
@@ -48,6 +51,7 @@ SERVICE_BEGIN
 ,_isListenComplted(false)
 ,_detectLink(NULL)
 ,_closeServiceStub(INVALID_LISTENER_STUB)
+,_sessionDestroyStub(INVALID_LISTENER_STUB)
 ,_options(KERNEL_NS::FileMonitor<SysLogicOptions, KERNEL_NS::YamlDeserializer>::New_FileMonitor())
 ,_sessionBridge(NULL)
 ,_tcpPollerMgr(NULL)
@@ -298,6 +302,7 @@ Int32 SysLogicMgr::_OnGlobalSysInit()
 
 
     _closeServiceStub = GetEventMgr()->AddListener(EventEnums::QUIT_SERVICE_EVENT, this, &SysLogicMgr::_CloseServiceEvent);
+    _sessionDestroyStub = GetEventMgr()->AddListener(EventEnums::SESSION_DESTROY, this, &SysLogicMgr::_OnSessionDestroy);
 
     if(!_options->Init(GetApp()->GetSourceWrap(), KERNEL_NS::LibString().AppendFormat("%s.SysLogicOptions", GetService()->GetServiceName().c_str())))
     {
@@ -354,6 +359,7 @@ Int32 SysLogicMgr::_OnHostStart()
             
             auto &unhandledInfo = _unhandledListenAddr[index];
             unhandledInfo.second.first -= static_cast<Int32>(ret._sessionIds.size());
+            _listenSessionIds.insert(ret._sessionIds.begin(), ret._sessionIds.end());
             if (unhandledInfo.second.first <= 0)
             {
                 unhandledInfo.second.second = true;
@@ -374,6 +380,10 @@ void SysLogicMgr::_OnGlobalSysClose()
     if (_closeServiceStub != INVALID_LISTENER_STUB)
     {
         GetEventMgr()->RemoveListenerX(_closeServiceStub);
+    }
+    if (_sessionDestroyStub != INVALID_LISTENER_STUB)
+    {
+        GetEventMgr()->RemoveListenerX(_sessionDestroyStub);
     }
 }
 
@@ -516,9 +526,46 @@ void SysLogicMgr::_OnConnectRes(UInt64 stub, Int32 errCode, const KERNEL_NS::Var
 
 void SysLogicMgr::_CloseServiceEvent(KERNEL_NS::LibEvent *ev)
 {
-    g_Log->Info(LOGFMT_OBJ_TAG("service will close."));
-    GetService()->MaskServiceModuleQuitFlag(this);
+    auto service = GetService();
+    for (auto iter = _listenSessionIds.begin(); iter != _listenSessionIds.end(); )
+    {
+        auto sessionId = *iter;
+        auto session = service->GetComp<ISessionMgr>()->GetSession(sessionId);
+        if (!session)
+        {
+            iter = _listenSessionIds.erase(iter);
+            continue;
+        }
+        
+        CLOG_INFO("post close listen session id:%llu, session:%s", sessionId, session->ToString().c_str());
+        ++iter;
+        service->GetApp()->GetComp<KERNEL_NS::IPollerMgr>()->GetComp<KERNEL_NS::TcpPollerMgr>()
+        ->PostCloseSession(session->GetSessionInfo()->_pollerId,  service->GetServiceId(), service->GetComp<KERNEL_NS::ISessionBridge>(), sessionId, 0, true, true);
+    }
+    
+    // 退出listen sessions
+    KERNEL_NS::PostCaller([this]()->KERNEL_NS::CoTask<>
+    {
+        while (!_listenSessionIds.empty())
+        {
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));
+            CLOG_INFO("waiting all listen session closed left:%d...", static_cast<Int32>(_listenSessionIds.size()));
+        }
+        
+        CLOG_INFO("all listen session closed");
+        GetService()->MaskServiceModuleQuitFlag(this);
+        
+        co_return;
+    });
 }
+
+void SysLogicMgr::_OnSessionDestroy(KERNEL_NS::LibEvent *ev)
+{
+    auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
+    _listenSessionIds.erase(sessionId);
+}
+
+
 
 void SysLogicMgr::_Clear()
 {

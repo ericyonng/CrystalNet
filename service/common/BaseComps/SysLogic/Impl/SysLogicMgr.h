@@ -33,6 +33,10 @@
 #include <service/common/ServiceConfig.h>
 #include <service/common/Configs/SysLogicOptions.h>
 
+KERNEL_BEGIN
+class LibEvent;
+KERNEL_END
+
 SERVICE_BEGIN
 
 struct AddrConfig;
@@ -79,6 +83,7 @@ public:
     void SetTcpPollerMgr(KERNEL_NS::TcpPollerMgr *tcpPollerMgr) override;
     
     
+    
 protected:
    Int32 _OnGlobalSysInit() override;
    Int32 _OnHostStart() override;
@@ -89,6 +94,7 @@ protected:
 
     void _OnConnectRes(UInt64 stub, Int32 errCode, const KERNEL_NS::Variant *params, bool &doRemove);
     void _CloseServiceEvent(KERNEL_NS::LibEvent *ev);
+    void _OnSessionDestroy(KERNEL_NS::LibEvent *ev);
 private:
     void _Clear();
 
@@ -98,8 +104,10 @@ private:
     bool _isListenComplted;
     std::unordered_map<UInt64, AddrConfig *> _unhandledContectAddr;
     KERNEL_NS::LibTimer *_detectLink;
+    std::unordered_set<UInt64> _listenSessionIds;
 
     KERNEL_NS::ListenerStub _closeServiceStub;
+    KERNEL_NS::ListenerStub _sessionDestroyStub;
     KERNEL_NS::FileMonitor<SysLogicOptions, KERNEL_NS::YamlDeserializer> *_options;
     
     KERNEL_NS::ISessionBridge *_sessionBridge;

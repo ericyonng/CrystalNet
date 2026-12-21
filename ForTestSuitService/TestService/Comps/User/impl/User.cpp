@@ -106,6 +106,12 @@ void User::OnRegisterComps()
     // RegisterComp<BookBagMgrFactory>();
     // RegisterComp<NotifyMgrFactory>();
 }
+
+Int32 User::OnLoaded(Int64 key, const std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb)
+{
+    return Status::Success;
+}
+
 //
 // Int32 User::OnLoaded(UInt64 key, const std::map<KERNEL_NS::LibString, KERNEL_NS::LibStream<KERNEL_NS::_Build::TL> *> &fieldRefdb)
 // {

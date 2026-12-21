@@ -45,6 +45,7 @@
 
 #include "OptionComp/storage/MongoDB/Impl/MongodbProxyFactory.h"
 #include "OptionComp/storage/MongoDB/Interface/IMongodbProxy.h"
+#include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
 
 SERVICE_BEGIN
     // 配置项
@@ -163,6 +164,7 @@ Int32 MyTestService::_OnUnifiedServiceInit()
 
 Int32 MyTestService::_OnServicePriorityLevelCompsCreated()
 {
+
     return Status::Success;
 }
 
@@ -221,6 +223,10 @@ Int32 MyTestService::_OnUnifiedServiceCompsCreated()
 //         globalUidMgr->SetUpdateLastIdCallback(mysqlMgr, &IMysqlMgr::PurgeAndWaitComplete);
 //     }
 // #endif
+    
+    auto sysLogic = GetComp<ISysLogicMgr>();
+    sysLogic->SetSessionBridge(GetComp<KERNEL_NS::ISessionBridge>());
+    sysLogic->SetTcpPollerMgr(_tcpPollerMgr);
     
     // 设置帧尾回调
     GetPoller()->SetFrameTick(this, &MyTestService::_OnFrameTick);

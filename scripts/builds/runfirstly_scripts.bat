@@ -16,7 +16,7 @@ call %CUR_PATH%runcopyplugindll.bat %VER% %SUFFIX%
 
 :: -------------------------------------- 链接配置 -------------------------------------------
 if not exist %CUR_PATH%\..\..\output\%VER%\build\Cfgs (
-    mklink /d %CUR_PATH%\..\..\output\%VER%\build\Cfgs %CUR_PATH%\..\..\Service\TestService\config\data\cpp\
+    mklink /d %CUR_PATH%\..\..\output\%VER%\build\Cfgs %CUR_PATH%\..\..\ForTestSuitService\TestService\config\data\cpp\
 	
 )
 if not exist %CUR_PATH%\..\..\output\%VER%\build\ini (
@@ -40,7 +40,7 @@ xcopy /s /y %CUR_PATH%\..\..\toolbox\scripts\* %CUR_PATH%\..\..\output\%VER%\bui
 
 :: lua脚本
 if not exist %CUR_PATH%\..\..\output\%VER%\build\TestServiceLuaScript (
-    mklink /d %CUR_PATH%\..\..\output\%VER%\build\TestServiceLuaScript %CUR_PATH%\..\..\service\TestService\TestServiceLuaScript
+    mklink /d %CUR_PATH%\..\..\output\%VER%\build\TestServiceLuaScript %CUR_PATH%\..\..\ForTestSuitService\TestService\TestServiceLuaScript
 	
 )
 
