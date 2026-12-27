@@ -41,6 +41,7 @@
 #include <kernel/comp/NetEngine/Poller/impl/Tcp/TcpPollerMgr.h>
 
 #include "kernel/comp/Event/EventManager.h"
+#include "kernel/comp/NetEngine/Poller/Defs/PollerEvent.h"
 #include "kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h"
 
 SERVICE_COMMON_BEGIN
@@ -244,6 +245,13 @@ void IService::Push(KERNEL_NS::LibList<KERNEL_NS::PollerEvent *> *evList)
     }
 
 }
+
+void IService::QuitService()
+{
+    auto ev = KERNEL_NS::QuitServiceEvent::New_QuitServiceEvent();   
+    Push(ev);
+}
+
 
 void IService::OnQuitingServiceEv(KERNEL_NS::PollerEvent *msg)
 {
@@ -465,6 +473,9 @@ void IService::_Clear()
         }
         iterSession = _sessionIdRefPacketIdRefHandler.erase(iterSession);
     }
+    
+    if(_threadStartup != INVALID_LISTENER_STUB)
+        _poller->GetEventManager()->RemoveListenerX(_threadStartup);
     
     g_Log->Info(LOGFMT_OBJ_TAG("service will clear."));
 }

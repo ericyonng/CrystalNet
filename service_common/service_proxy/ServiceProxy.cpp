@@ -364,37 +364,43 @@ void ServiceProxy::_OnPrepareServiceThread(UInt64 serviceId, const KERNEL_NS::Li
     // 服务启动需要管控异常
     try
     {
-        // 设置参数
-        service->SetServiceProxy(this);
-        service->SetServiceId(serviceId);
-        service->SetServiceName(serviceName);
-
-        _guard.Lock();
-        _idRefService.insert(std::make_pair(serviceId, service));
-        _guard.Unlock();
-
-        // 1.获取配置,创建激活的服务t中需要带本服务线程所需要的相关服务信息，且本线程必须是某个服务独占的
-        CLOG_INFO("service %s init...", service->IntroduceInfo().c_str());
-        errCode = service->Init();
-        if(errCode != Status::Success)
+        do
         {
-            g_Log->Error(LOGFMT_OBJ_TAG("service %s init fail errCode:%d "), service->IntroduceInfo().c_str(), errCode);
-            SetErrCode(NULL, errCode);
-            co_return;
-        }
+            // 设置参数
+            service->SetServiceProxy(this);
+            service->SetServiceId(serviceId);
+            service->SetServiceName(serviceName);
 
-        // 2.启动服务
-        CLOG_INFO("service %s start...",  service->IntroduceInfo().c_str());
-        errCode = service->Start();
-        if(errCode != Status::Success)
-        {
-            g_Log->Error(LOGFMT_OBJ_TAG("service %s start fail errCode:%d"), service->IntroduceInfo().c_str(), errCode);
-            SetErrCode(NULL, errCode);
-            co_return;
-        }
+            _guard.Lock();
+            _idRefService.insert(std::make_pair(serviceId, service));
+            _guard.Unlock();
 
-        cleanWithClose = true;
-        g_Log->Info(LOGFMT_OBJ_TAG("service %s prepare loop..."), service->IntroduceInfo().c_str());
+            // 1.获取配置,创建激活的服务t中需要带本服务线程所需要的相关服务信息，且本线程必须是某个服务独占的
+            CLOG_INFO("service %s init...", service->IntroduceInfo().c_str());
+            errCode = service->Init();
+            if(errCode != Status::Success)
+            {
+                g_Log->Error(LOGFMT_OBJ_TAG("service %s init fail errCode:%d "), service->IntroduceInfo().c_str(), errCode);
+                SetErrCode(NULL, errCode);
+                break;
+            }
+
+            // 2.启动服务
+            CLOG_INFO("service %s start...",  service->IntroduceInfo().c_str());
+            errCode = service->Start();
+            if(errCode != Status::Success)
+            {
+                // TODO:失败后把所有组件都删了, ....
+                g_Log->Error(LOGFMT_OBJ_TAG("service %s start fail errCode:%d"), service->IntroduceInfo().c_str(), errCode);
+                SetErrCode(NULL, errCode);
+                break;
+            }
+
+            cleanWithClose = true;
+            g_Log->Info(LOGFMT_OBJ_TAG("service %s prepare loop..."), service->IntroduceInfo().c_str());
+        }
+        while (false);
+        
     }
     catch (std::exception &e)
     {
@@ -418,6 +424,14 @@ void ServiceProxy::_OnPrepareServiceThread(UInt64 serviceId, const KERNEL_NS::Li
         MaskReady(true);
     }
     _guard.Unlock();
+
+    // 报错就退出
+    if (errCode != Status::Success)
+    {
+        // TODO:sessionBridge还没初始化
+        CLOG_WARN("service fail will quit service err:%d, service:%s", errCode, service->IntroduceInfo().c_str());
+        service->QuitService();
+    }
 
     // 3.服务的事件循环
     g_Log->Info(LOGFMT_OBJ_TAG("service %s safty event loop begin."), service->IntroduceInfo().c_str());

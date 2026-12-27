@@ -281,7 +281,14 @@ Int32 SysLogicMgr::AsynTcpConnect(const KERNEL_NS::AddrIpConfig &remoteIp, UInt1
 
 bool SysLogicMgr::IsAllTaskFinish() const
 {
-    return _isListenComplted && _unhandledContectAddr.empty();
+    if (!_unhandledContectAddr.empty())
+        return false;
+    
+    // 监听端口是否都结束
+    if (_unhandledListenAddr.empty() || _isListenComplted)
+        return true;
+    
+    return false;
 }
 
 void SysLogicMgr::SetSessionBridge(KERNEL_NS::ISessionBridge *sessionBridge)
@@ -524,7 +531,7 @@ void SysLogicMgr::_OnConnectRes(UInt64 stub, Int32 errCode, const KERNEL_NS::Var
     _unhandledContectAddr.erase(iter);
 }
 
-void SysLogicMgr::_CloseServiceEvent(KERNEL_NS::LibEvent *ev)
+void SysLogicMgr::_DoQuitListenSessions()
 {
     auto service = GetService();
     for (auto iter = _listenSessionIds.begin(); iter != _listenSessionIds.end(); )
@@ -556,6 +563,31 @@ void SysLogicMgr::_CloseServiceEvent(KERNEL_NS::LibEvent *ev)
         GetService()->MaskServiceModuleQuitFlag(this);
         
         co_return;
+    });
+}
+
+void SysLogicMgr::_CloseServiceEvent(KERNEL_NS::LibEvent *ev)
+{
+    // 没有, 或者都监听完成了则请求退出所有监听会话
+    if (_unhandledListenAddr.empty() || _isListenComplted)
+    {
+        _DoQuitListenSessions();
+        
+        return;
+    }
+    
+    // 等待 _isListenComplted 为true 后退出所有监听会话
+    KERNEL_NS::PostCaller([this]()->KERNEL_NS::CoTask<>
+    {
+        while (!_isListenComplted)
+        {
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));
+            
+            CLOG_INFO("waiting add listen completed...");
+        }
+        
+        CLOG_INFO("add listen all completed.");
+        _DoQuitListenSessions();
     });
 }
 

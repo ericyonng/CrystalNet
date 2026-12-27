@@ -95,6 +95,8 @@ protected:
     void _OnConnectRes(UInt64 stub, Int32 errCode, const KERNEL_NS::Variant *params, bool &doRemove);
     void _CloseServiceEvent(KERNEL_NS::LibEvent *ev);
     void _OnSessionDestroy(KERNEL_NS::LibEvent *ev);
+    
+    void _DoQuitListenSessions();
 private:
     void _Clear();
 

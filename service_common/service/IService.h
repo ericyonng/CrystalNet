@@ -221,6 +221,8 @@ public:
 
     // 退出服务的消息
     virtual void OnQuitingServiceEv(KERNEL_NS::PollerEvent *msg) final;
+    
+    void QuitService();
 
 protected:
     // 在组件初始化前
