@@ -33,7 +33,8 @@
 
 #include <Comps/UserSys/Login/impl/LoginMgr.h>
 #include <Comps/UserSys/Login/impl/LoginMgrFactory.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
+
 #include <protocols/protocols.h>
 #include <kernel/comp/Timer/LibTimer.h>
 

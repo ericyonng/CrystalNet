@@ -54,6 +54,7 @@ struct ServiceSessionInfo
     ,_remoteAddr(true)
     ,_protocolStack(NULL)
     ,_isFromLinker(true)
+    ,_isLinker(false)
     {
 
     }
@@ -85,7 +86,10 @@ struct ServiceSessionInfo
 
     KERNEL_NS::IProtocolStack *_protocolStack;
 
+    // 是否accept 创建的会话,不是accept创建有可能是connect创建的
     bool _isFromLinker;
+    // 是否监听端口的会话
+    bool _isLinker;
 };
 
 SERVICE_END

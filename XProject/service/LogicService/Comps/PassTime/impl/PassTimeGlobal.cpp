@@ -32,7 +32,7 @@
 
 #include <Comps/PassTime/impl/PassTimeGlobal.h>
 #include <Comps/PassTime/impl/PassTimeGlobalFactory.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <Comps/PassTime/impl/PassTimeGlobalMongoFactory.h>
 #include <OptionComp/storage/MongoDB/MongoDBComp.h>
 #include <Comps/PassTime/impl/PassTimeGlobalMongo.h>

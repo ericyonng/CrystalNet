@@ -35,7 +35,7 @@
 #include <protocols/protocols.h>
 #include <Comps/Library/library.h>
 #include <Comps/UserSys/Library/Library.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <protocols/orm_out/AllOrmDatas.h>
 
 SERVICE_BEGIN

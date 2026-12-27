@@ -33,13 +33,11 @@
 #include <Comps/UserSys/Notify/impl/NotifyMgr.h>
 #include <Comps/UserSys/Notify/impl/NotifyMgrFactory.h>
 #include <protocols/protocols.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
+
 
 SERVICE_BEGIN
-
-
-
-NotifyMgr::NotifyMgr()
+    NotifyMgr::NotifyMgr()
 :INotifyMgr(KERNEL_NS::RttiUtil::GetTypeId<NotifyMgr>())
 ,_notifyData(new UserNotifyData)
 {

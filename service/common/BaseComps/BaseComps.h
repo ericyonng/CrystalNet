@@ -34,4 +34,4 @@
 #include <service/common/BaseComps/GlobalSys/GlobalSys.h>
 #include <service/common/BaseComps/StubHandle/StubHandle.h>
 #include <service/common/BaseComps/SysLogic/SysLogic.h>
-
+#include <service/common/BaseComps/config/config.h>

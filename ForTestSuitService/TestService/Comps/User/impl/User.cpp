@@ -37,7 +37,7 @@
 #include <Comps/UserSys/UserSys.h>
 #include <Comps/DB/db.h>
 #include <protocols/protocols.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <Comps/User/impl/UserMgrMongoStorage.h>
 #include <TestService/Common/EventEnums.h>
 

@@ -41,7 +41,9 @@
 #include "kernel/comp/Coroutines/CoDelay.h"
 #include "kernel/comp/Event/EventManager.h"
 #include "kernel/comp/Event/LibEvent.h"
+#include "kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h"
 #include "service/common/BaseComps/SessionMgrComp/Defs/ServiceSession/Impl/ServiceSession.h"
+#include "service/common/BaseComps/SessionMgrComp/Defs/ServiceSession/Impl/ServiceSessionInfo.h"
 #include "service/common/BaseComps/SessionMgrComp/Interface/ISessionMgr.h"
 
 SERVICE_BEGIN
@@ -218,6 +220,8 @@ void TestMgr::_OnSessionCreated(KERNEL_NS::LibEvent *ev)
     auto sessionId = ev->GetParam(EventParams::SESSION_ID).AsUInt64();
     _sessionIdRefAnalyzeInfo.insert(std::make_pair(sessionId, SessionAnalyzeInfo::NewThreadLocal_SessionAnalyzeInfo(sessionId)));
 
+    _testSessionIds.insert(sessionId);
+    
     // 会话数量还没达到指定目标会话数量
     if(static_cast<Int32>(_sessionIdRefAnalyzeInfo.size()) < _testSessionCount)
         return;
@@ -327,6 +331,7 @@ void TestMgr::_OnWillSessionDestroy(KERNEL_NS::LibEvent *ev)
 
     iter->second->Release();
     _sessionIdRefAnalyzeInfo.erase(iter);
+    _testSessionIds.erase(sessionId);
 
     g_Log->Debug(LOGFMT_OBJ_TAG("test - session destroy sessionId:%llu"), sessionId);
 }
@@ -339,70 +344,95 @@ void TestMgr::_OnCommonSessionReady(KERNEL_NS::LibEvent *ev)
     _enableStartLink = true;
     g_Log->Info(LOGFMT_OBJ_TAG("common ready start test."));
 
-    UInt64 stub = 0;
-    auto st = this->GetGlobalSys<ISysLogicMgr>()->AsynTcpConnect(_targetAddrConfig._remoteIp
-    , _targetAddrConfig._remotePort
-    , stub
-    , _targetAddrConfig._localIp
-    , _targetAddrConfig._localPort
-    , NULL
-    , 0
-    , 0
-    ,  _targetAddrConfig.ToPacketOptions()
-    , _targetAddrConfig._af
-    , _targetAddrConfig._protocolStackType);
-    if(st != Status::Success)
+    KERNEL_NS::PostCaller([this]()->KERNEL_NS::CoTask<>
     {
-        g_Log->Error(LOGFMT_OBJ_TAG("asyn connect fail st:%d, _targetAddrConfig:%s"), st, _targetAddrConfig.ToString().c_str());
-    }
-
-    // 一直连接直到连接数足够
-    auto linkTimerOut = [this](KERNEL_NS::LibTimer *t) mutable -> void 
-    {
-        if(_isStopTest)
-        {
-            KERNEL_NS::LibTimer::DeleteThreadLocal_LibTimer(t);
-            return;
-        }
-
-        if(!_enableStartLink)
-        {
-            KERNEL_NS::LibTimer::DeleteThreadLocal_LibTimer(t);
-            return;
-        }
-
-        UInt64 stub = 0;
-        auto st = this->GetGlobalSys<ISysLogicMgr>()->AsynTcpConnect(_targetAddrConfig._remoteIp
+        auto res = co_await this->GetGlobalSys<KERNEL_NS::ISessionBridge>()->AsyncConnect(_targetAddrConfig._remoteIp
         , _targetAddrConfig._remotePort
-        , stub
+        , _targetAddrConfig._protocolStackType
         , _targetAddrConfig._localIp
         , _targetAddrConfig._localPort
-        , NULL
-        , 0
-        , 0
         ,  _targetAddrConfig.ToPacketOptions()
-        , _targetAddrConfig._af
-        , _targetAddrConfig._protocolStackType);
-        if(st != Status::Success)
+        );
+        if(res._errCode != Status::Success)
         {
-            g_Log->Error(LOGFMT_OBJ_TAG("asyn connect fail st:%d, _targetAddrConfig:%s"), st, _targetAddrConfig.ToString().c_str());
+            g_Log->Error(LOGFMT_OBJ_TAG("asyn connect fail st:%d, _targetAddrConfig:%s"), res._errCode, _targetAddrConfig.ToString().c_str());
         }
-    };
 
-    auto timer = KERNEL_NS::LibTimer::NewThreadLocal_LibTimer();
-    timer->GetMgr()->TakeOverLifeTime(timer, [](KERNEL_NS::LibTimer *t){
-        KERNEL_NS::LibTimer::DeleteThreadLocal_LibTimer(t);
+        // 一直连接直到连接数足够
+        auto linkTimerOut = [this](KERNEL_NS::LibTimer *t) mutable -> void 
+        {
+            if(_isStopTest)
+            {
+                KERNEL_NS::LibTimer::DeleteThreadLocal_LibTimer(t);
+                return;
+            }
+
+            if(!_enableStartLink)
+            {
+                KERNEL_NS::LibTimer::DeleteThreadLocal_LibTimer(t);
+                return;
+            }
+
+            KERNEL_NS::PostCaller([this]()->KERNEL_NS::CoTask<void>
+            {
+                auto res = co_await this->GetGlobalSys<KERNEL_NS::ISessionBridge>()->AsyncConnect(_targetAddrConfig._remoteIp
+                , _targetAddrConfig._remotePort
+                , _targetAddrConfig._protocolStackType
+                , _targetAddrConfig._localIp
+                , _targetAddrConfig._localPort
+                ,  _targetAddrConfig.ToPacketOptions()
+                );
+                if(res._errCode != Status::Success)
+                {
+                    g_Log->Error(LOGFMT_OBJ_TAG("asyn connect fail st:%d, _targetAddrConfig:%s"), res._errCode, _targetAddrConfig.ToString().c_str());
+                }
+            });
+        };
+
+        auto timer = KERNEL_NS::LibTimer::NewThreadLocal_LibTimer();
+        timer->GetMgr()->TakeOverLifeTime(timer, [](KERNEL_NS::LibTimer *t){
+            KERNEL_NS::LibTimer::DeleteThreadLocal_LibTimer(t);
+        });
+    
+        timer->SetTimeOutHandler(KERNEL_CREATE_CLOSURE_DELEGATE(linkTimerOut, void, KERNEL_NS::LibTimer *));
+        timer->Schedule(std::max<Int32>(_testConnectIntervalMs, 0));
     });
     
-    timer->SetTimeOutHandler(KERNEL_CREATE_CLOSURE_DELEGATE(linkTimerOut, void, KERNEL_NS::LibTimer *));
-    timer->Schedule(std::max<Int32>(_testConnectIntervalMs, 0));
 }
 
 void TestMgr::_OnQuitService(KERNEL_NS::LibEvent *ev)
 {
     _isStopTest = true;
 
-    GetService()->MaskServiceModuleQuitFlag(this);
+    auto sessionIds = _testSessionIds;
+    for(auto iter : sessionIds)
+    {
+        auto sessionMgr = GetService()->GetComp<SERVICE_NS::ISessionMgr>();
+        auto sessionInfo = sessionMgr->GetSession(iter);
+        if(!sessionInfo)
+            continue;
+
+        auto sessionInfoPtr = sessionInfo->GetSessionInfo();
+        if(sessionInfoPtr->_isLinker)
+            continue;
+        
+        auto sessionBridge = GetService()->GetComp<KERNEL_NS::ISessionBridge>();
+        sessionBridge->PostCloseSession(sessionInfoPtr->_pollerId, GetService()->GetServiceId(), sessionInfoPtr->_sessionId, 0, true, true);
+    }
+
+    KERNEL_NS::PostCaller([this]()->KERNEL_NS::CoTask<>
+    {
+        while (!_testSessionIds.empty())
+        {
+            CLOG_INFO("waiting session all closed %d...", static_cast<Int32>(_testSessionIds.size()));
+
+            co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));
+        }
+        
+        GetService()->MaskServiceModuleQuitFlag(this);
+        CLOG_INFO("all session closed.");
+    });
+    
     // 等到poller可以退出的时候方可结束
     // auto timer = KERNEL_NS::LibTimer::NewThreadLocal_LibTimer();
     // timer->SetTimeOutHandler([this](KERNEL_NS::LibTimer *t){

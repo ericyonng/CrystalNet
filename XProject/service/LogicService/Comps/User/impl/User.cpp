@@ -35,7 +35,7 @@
 #include <Comps/User/interface/IUserSys.h>
 #include <Comps/User/interface/IUserMgr.h>
 #include <Comps/UserSys/UserSys.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <Comps/User/impl/UserMgrMongoStorage.h>
 
 #include "login.pb.h"

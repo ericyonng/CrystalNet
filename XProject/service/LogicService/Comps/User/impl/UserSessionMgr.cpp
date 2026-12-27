@@ -35,7 +35,7 @@
 #include <Comps/User/impl/UserSessionMgrFactory.h>
 #include <Comps/User/impl/UserMgr.h>
 #include <Comps/User/interface/IUser.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <Comps/User/impl/UserSessionDefs.h>
 
 #include "heartbeat.pb.h"

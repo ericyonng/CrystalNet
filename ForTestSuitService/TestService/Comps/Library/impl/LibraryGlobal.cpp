@@ -36,7 +36,7 @@
 #include <Comps/Library/impl/LibraryGlobalFactory.h>
 #include <protocols/protocols.h>
 #include <Comps/User/User.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <Comps/UserSys/UserSys.h>
 #include <Comps/InviteCode/InviteCode.h>
 #include <Comps/NickName/nickname.h>

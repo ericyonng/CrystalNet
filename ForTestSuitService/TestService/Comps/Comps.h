@@ -35,7 +35,6 @@
 #include <Comps/Test/Test.h>
 #include <Comps/DB/db.h>
 #include <Comps/User/User.h>
-#include <Comps/config/config.h>
 #include <Comps/NickName/nickname.h>
 #include <Comps/Library/library.h>
 #include <Comps/InviteCode/InviteCode.h>

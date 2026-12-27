@@ -36,7 +36,7 @@
 #include <Comps/User/impl/User.h>
 #include <service/common/BaseComps/StubHandle/StubHandle.h>
 #include <Comps/UserSys/UserSys.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <Comps/User/impl/UserSessionMgr.h>
 #include <Comps/User/impl/UserSessionMgrFactory.h>
 #include <Comps/User/impl/UserMgrMongoStorageFactory.h>

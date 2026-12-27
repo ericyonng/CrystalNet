@@ -29,8 +29,7 @@
 #include <pch.h>
 #include <service/VirtualClientService/VirtualClientService.h>
 #include "VirtualClientServiceFactory.h"
-#include "Comps/config/impl/ConfigLoaderProxy.h"
-#include "Comps/config/impl/ConfigLoaderProxyFactory.h"
+#include <service/common/BaseComps/config/config.h>
 #include "Comps/Test/Impl/TestMgrFactory.h"
 #include "kernel/comp/Coroutines/CoDelay.h"
 #include "kernel/comp/Coroutines/Runner.h"
@@ -42,6 +41,7 @@
 #include "service/common/BaseComps/SessionMgrComp/Impl/SessionMgrFactory.h"
 #include "service/common/BaseComps/StubHandle/Impl/StubHandleMgrFactory.h"
 #include "service/common/BaseComps/SysLogic/Impl/SysLogicMgrFactory.h"
+#include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
 
 SERVICE_BEGIN
 
@@ -98,6 +98,10 @@ Int32 VirtualClientService::_OnUnifiedServiceCompsCreated()
         return Status::Failed;
     }
 
+    auto sysLogic = GetComp<ISysLogicMgr>();
+    sysLogic->SetSessionBridge(GetComp<KERNEL_NS::ISessionBridge>());
+    sysLogic->SetTcpPollerMgr(_tcpPollerMgr);
+    
     return Status::Success;
 }
 

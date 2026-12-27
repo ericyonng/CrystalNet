@@ -94,6 +94,8 @@ private:
     TestOpcodeReq req;
 
     KERNEL_NS::FileMonitor<TestOptions, KERNEL_NS::YamlDeserializer> *_testOptions;
+
+    std::set<UInt64> _testSessionIds;
 };
 
 SERVICE_END

@@ -388,6 +388,11 @@ CoTask<KERNEL_NS::AsyncConnectResult> ISessionBridge::AsyncConnect(
     co_return finalRes;
 }
 
+void ISessionBridge::PostCloseSession(UInt64 pollerId, UInt64 serviceId, UInt64 sessionId, Int64 closeMillisecondTimeDelay, bool forbidRead, bool forbidWrite)
+{
+    _tcpPollerMgr->PostCloseSession(pollerId, serviceId, this, sessionId, closeMillisecondTimeDelay, forbidRead, forbidWrite);
+}
+
 Int32 ISessionBridge::_OnInit()
 {
     if(UNLIKELY(!_bridgePoller))

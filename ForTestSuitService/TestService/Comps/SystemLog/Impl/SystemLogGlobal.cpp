@@ -34,7 +34,8 @@
 
 #include <Comps/SystemLog/Impl/SystemLogGlobal.h>
 #include <Comps/SystemLog/Impl/SystemLogGlobalFactory.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
+
 #include <protocols/protocols.h>
 #include <Comps/User/User.h>
 #include <Comps/Library/library.h>

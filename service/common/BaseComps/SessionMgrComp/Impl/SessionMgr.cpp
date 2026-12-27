@@ -178,6 +178,7 @@ void SessionMgr::_OnSessionWillCreated(KERNEL_NS::LibEvent *ev)
     auto remoteOriginAddr = ev->GetParam(EventParams::TARGET_ADDR_IP_CONFIG).AsPtr<KERNEL_NS::AddrIpConfig>();
     auto protocolStack = GetService()->GetProtocolStack(protocolStackType);
     auto isFromConnect = ev->GetParam(EventParams::IS_FROM_CONNECT).AsBool();
+    auto isLinker = ev->GetParam(EventParams::IS_LINKER).AsBool();
     // if(g_Log->IsEnable(KERNEL_NS::LogLevel::Debug))
     // {
     //     g_Log->Info(LOGFMT_OBJ_TAG("session will created sessionid:%llu, localAddr:%s, remoteAddr:%s, priorityLevel:%u, pollerId:%llu, "
@@ -202,6 +203,7 @@ void SessionMgr::_OnSessionWillCreated(KERNEL_NS::LibEvent *ev)
     sessionInfo._protocolStack = protocolStack;
     sessionInfo._remoteOriginAddr = *remoteOriginAddr;
     sessionInfo._isFromLinker = !isFromConnect;
+    sessionInfo._isLinker = isLinker;
 
     _CreateSession(sessionInfo);
 }

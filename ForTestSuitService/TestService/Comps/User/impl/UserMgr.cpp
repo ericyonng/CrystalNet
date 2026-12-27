@@ -38,7 +38,7 @@
 #include <OptionComp/storage/mysql/mysqlcomp.h>
 #include <Comps/DB/db.h>
 #include <Comps/UserSys/UserSys.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <Comps/User/impl/UserSessionMgr.h>
 #include <Comps/User/impl/UserSessionMgrFactory.h>
 #include <Comps/NickName/nickname.h>

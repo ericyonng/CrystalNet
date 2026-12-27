@@ -30,8 +30,7 @@
 #include <service/LogicService/LogicService.h>
 
 #include "LogicServiceFactory.h"
-#include "Comps/config/impl/ConfigLoaderProxy.h"
-#include "Comps/config/impl/ConfigLoaderProxyFactory.h"
+#include <service/common/BaseComps/config/config.h>
 #include "Comps/Plugin/Impl/PluginMgrFactory.h"
 #include "Comps/Test/Impl/TestMgrFactory.h"
 #include "Comps/User/impl/UserMgrFactory.h"

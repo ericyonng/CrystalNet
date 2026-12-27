@@ -28,5 +28,5 @@
 
 #pragma once
 
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <Comps/Test/Test.h>

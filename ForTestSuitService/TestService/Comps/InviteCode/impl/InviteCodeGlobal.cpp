@@ -34,7 +34,8 @@
 
 #include <Comps/InviteCode/impl/InviteCodeGlobal.h>
 #include <Comps/InviteCode/impl/InviteCodeGlobalFactory.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
+
 
 SERVICE_BEGIN
 

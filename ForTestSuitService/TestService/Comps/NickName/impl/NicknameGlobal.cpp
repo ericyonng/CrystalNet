@@ -34,7 +34,7 @@
 
 #include <Comps/NickName/impl/NicknameGlobal.h>
 #include <Comps/NickName/impl/NicknameGlobalFactory.h>
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 
 SERVICE_BEGIN
 

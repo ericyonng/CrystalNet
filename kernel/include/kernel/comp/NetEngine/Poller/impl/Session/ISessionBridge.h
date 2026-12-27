@@ -114,6 +114,8 @@ public:
 
     void SetTcpPollerMgr(TcpPollerMgr *tcpMgr);
     void SetPollerMgr(IPollerMgr *pollerMgr);
+
+    void PostCloseSession(UInt64 pollerId, UInt64 serviceId, UInt64 sessionId, Int64 closeMillisecondTimeDelay, bool forbidRead, bool forbidWrite);
     
 protected:
     Int32 _OnInit() override;

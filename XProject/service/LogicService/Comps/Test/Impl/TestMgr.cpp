@@ -45,6 +45,7 @@
 
 #include "kernel/comp/Event/EventManager.h"
 #include "kernel/comp/Event/LibEvent.h"
+#include "kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h"
 #include "protocols/Opcodes.h"
 
 SERVICE_BEGIN
@@ -259,6 +260,18 @@ void TestMgr::_OnQuitService(KERNEL_NS::LibEvent *ev)
 {
     _isStopTest = true;
 
+    auto sessionMgr = GetService()->GetComp<SERVICE_NS::ISessionMgr>();
+    auto sessions = sessionMgr->GetSessions();
+    auto sessionBridge = GetService()->GetComp<KERNEL_NS::ISessionBridge>();
+    for(auto iter : sessions)
+    {
+        auto session = iter.second->GetSessionInfo();
+        if(session->_isLinker)
+            continue;
+        
+        sessionBridge->PostCloseSession(session->_pollerId, session->_serviceId, session->_sessionId, 0, true, true);
+    }
+    
     GetService()->MaskServiceModuleQuitFlag(this);
     // 等到poller可以退出的时候方可结束
     // auto timer = KERNEL_NS::LibTimer::NewThreadLocal_LibTimer();
