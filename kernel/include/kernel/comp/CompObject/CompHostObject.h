@@ -120,6 +120,9 @@ public:
     bool IsAllCompsDown(CompObject *&notDownComp) const;
     bool IsAttached(CompObject *comp) const;
 
+    // 当Init或者start失败时是否立即销毁组件
+    void SetDestroyCompsWhenErr(bool enable);
+
 // // 功能api
 public:
     // 注册组件 // 注意递归死循环,若HostC中有HostA, HostA中也有HostC那么将导致死循环
@@ -341,12 +344,20 @@ private:
 
     // 被当前宿主借用的组件, 不进行生命周期管理,只能在当前宿主started之后, 且还没close才能借用, 且只做映射, 不执行forcus等接口调用, owner也不替换成当前Host
     std::unordered_set<CompObject *> _attachedComps;
+
+    bool _destroyCompsWhenErr;
 };
 
 ALWAYS_INLINE bool CompHostObject::IsAttached(CompObject *comp) const
 {
     return _attachedComps.find(comp) != _attachedComps.end();
 }
+
+ALWAYS_INLINE void CompHostObject::SetDestroyCompsWhenErr(bool enable)
+{
+    _destroyCompsWhenErr = enable;
+}
+
 
 template<typename CompFactoryType>
 ALWAYS_INLINE Int32 CompHostObject::RegisterComp()

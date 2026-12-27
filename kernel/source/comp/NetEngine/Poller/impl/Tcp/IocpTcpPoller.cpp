@@ -372,6 +372,7 @@ void IocpTcpPoller::PostCloseSession(UInt64 fromServiceId, KERNEL_NS::ISessionBr
     closeEv->_forbidRead = forbidRead;
     closeEv->_forbidWrite = forbidWrite;
     closeEv->_fromServiceId = fromServiceId;
+    closeEv->_bridge = sessionBridge;
     _poller.load(std::memory_order_acquire)->Push(closeEv);
 }
 

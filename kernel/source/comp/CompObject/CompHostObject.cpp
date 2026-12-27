@@ -41,6 +41,7 @@ std::vector<CompObject *> CompHostObject::_emptyComps;
 
 CompHostObject::CompHostObject(UInt64 objTypeId)
 :CompObject(objTypeId)
+,_destroyCompsWhenErr(true)
 {
     SetKernelObjType(KernelObjectType::HOST_COMP);
 }
@@ -920,10 +921,14 @@ Int32 CompHostObject::_InitComps()
                 newComp->Release();
                 newComp = NULL;
 
-                _OnWillCloseComps();
-                _CloseComps();
-                _DestroyComps();
-                _DestroyWillRegComps();
+                if(_destroyCompsWhenErr)
+                {
+                    _OnWillCloseComps();
+                    _CloseComps();
+                    _DestroyComps();
+                    _DestroyWillRegComps(); 
+                }
+
                 break;
             }
 
@@ -952,10 +957,15 @@ Int32 CompHostObject::_InitComps()
         {
             CLOG_ERROR("priority level comps created fail host comp name:%s, ret:%d", GetObjName().c_str(), ret);
         }
-        _OnWillCloseComps();
-        _CloseComps();
-        _DestroyComps();
-        _DestroyWillRegComps();
+
+        if(_destroyCompsWhenErr)
+        {
+            _OnWillCloseComps();
+            _CloseComps();
+            _DestroyComps();
+            _DestroyWillRegComps();
+        }
+
         return ret;
     }
 
@@ -994,10 +1004,14 @@ Int32 CompHostObject::_InitComps()
             newComp->Release();
             newComp = NULL;
 
-            _OnWillCloseComps();
-            _CloseComps();
-            _DestroyComps();
-            _DestroyWillRegComps();
+            if(_destroyCompsWhenErr)
+            {
+                _OnWillCloseComps();
+                _CloseComps();
+                _DestroyComps();
+                _DestroyWillRegComps();
+            }
+
             break;
         }
 
@@ -1027,9 +1041,14 @@ Int32 CompHostObject::_InitComps()
         {
             CLOG_ERROR("comps created fail host comp name:%s, ret:%d", GetObjName().c_str(), ret);
         }
-        _OnWillCloseComps();
-        _CloseComps();
-        _DestroyComps();
+
+        if(_destroyCompsWhenErr)
+        {
+            _OnWillCloseComps();
+            _CloseComps();
+            _DestroyComps();
+        }
+
         return ret;
     }
 
@@ -1044,9 +1063,14 @@ Int32 CompHostObject::_InitComps()
             {
                 CLOG_ERROR("init comp obj name:%s, fail ret:%d", comp->GetObjName().c_str(), ret);
             }
-            _OnWillCloseComps();
-            _CloseComps();
-            _DestroyComps();
+
+            if(_destroyCompsWhenErr)
+            {
+                _OnWillCloseComps();
+                _CloseComps();
+                _DestroyComps();
+            }
+
             return Status::Failed;
         }
     }
@@ -1086,9 +1110,13 @@ Int32 CompHostObject::_StartComps()
                 CLOG_ERROR("has some unhandled comps when do start startIdx:%llu, quantity:%llu", startIdx, quantity);
             }
 
-            _OnWillCloseComps();
-            _CloseComps();
-            _DestroyComps();
+            if(_destroyCompsWhenErr)
+            {
+                _OnWillCloseComps();
+                _CloseComps();
+                _DestroyComps();
+            }
+
             return Status::Failed;
         }
     }

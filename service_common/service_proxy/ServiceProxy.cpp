@@ -334,7 +334,8 @@ void ServiceProxy::_OnPrepareServiceThread(UInt64 serviceId, const KERNEL_NS::Li
     
     KERNEL_FINALLY_BEGIN(cleaner)
     {
-        if(!hasAbnormal && errCode == Status::Success)
+        // 异常走这里
+        if(!hasAbnormal)
             return;
 
         // 必须不能再抛异常了
@@ -370,6 +371,8 @@ void ServiceProxy::_OnPrepareServiceThread(UInt64 serviceId, const KERNEL_NS::Li
             service->SetServiceProxy(this);
             service->SetServiceId(serviceId);
             service->SetServiceName(serviceName);
+            // 延迟后面处理
+            service->SetDestroyCompsWhenErr(false);
 
             _guard.Lock();
             _idRefService.insert(std::make_pair(serviceId, service));
@@ -406,12 +409,15 @@ void ServiceProxy::_OnPrepareServiceThread(UInt64 serviceId, const KERNEL_NS::Li
     {
         hasAbnormal = true;
         errCode = Status::Failed;
+        cleanWithClose = true;
         g_Log->Error(LOGFMT_OBJ_TAG("service exception service:%s, exception:%s"), service->IntroduceInfo().c_str(), e.what());
+        throw;
     }
     catch (...)
     {
         hasAbnormal = true;
         errCode = Status::Failed;
+        cleanWithClose = true;
         g_Log->Error(LOGFMT_OBJ_TAG("service unknown exception service:%s"), service->IntroduceInfo().c_str());
         throw;
     }

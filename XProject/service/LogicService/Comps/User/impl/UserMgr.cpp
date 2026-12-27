@@ -2073,6 +2073,12 @@ void UserMgr::_Clear()
     _accountNameRefPendingUser.clear();
     _userIdRefPendingUser.clear();
 
+    for(auto iter : _userIdRefUser)
+    {
+        iter.second->WillClose();
+        iter.second->Close();
+    }
+    
     KERNEL_NS::ContainerUtil::DelContainer2(_userIdRefUser);
     _accountNameRefUser.clear();
     _lru.clear();

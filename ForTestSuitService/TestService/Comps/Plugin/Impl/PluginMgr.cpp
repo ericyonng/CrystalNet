@@ -678,6 +678,8 @@ void PluginMgr::_OnQuitServiceEventDefault(KERNEL_NS::LibEvent *ev)
     if(UNLIKELY(!shareLoader))
     {
         CLOG_WARN("share library comp not found service:%s", GetService()->ToString().c_str());
+
+        GetService()->MaskServiceModuleQuitFlag(this);
         return;
     }
     
