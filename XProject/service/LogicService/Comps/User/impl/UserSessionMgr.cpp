@@ -39,6 +39,7 @@
 #include <Comps/User/impl/UserSessionDefs.h>
 
 #include "heartbeat.pb.h"
+#include "cpp/CommonConfig.h"
 #include "protocols/Opcodes.h"
 
 SERVICE_BEGIN

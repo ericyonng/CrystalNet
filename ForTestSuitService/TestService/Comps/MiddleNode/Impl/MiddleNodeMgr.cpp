@@ -29,8 +29,7 @@
 #include <protocols/protocols.h>
 #include <Comps/User/User.h>
 
-#include "Comps/config/impl/ConfigLoader.h"
-#include "Comps/config/impl/ConfigLoaderProxy.h"
+#include <service/common/BaseComps/config/config.h>
 #include "cpp/RoleAuthConfig.h"
 
 SERVICE_BEGIN

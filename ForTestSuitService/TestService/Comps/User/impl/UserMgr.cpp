@@ -51,6 +51,8 @@
 #include <TestService/Common/Params.h>
 
 #include "UserOptions.h"
+#include "cpp/CommonConfig.h"
+#include "cpp/RoleAuthConfig.h"
 
 SERVICE_BEGIN
     UserMgr::UserMgr()

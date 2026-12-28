@@ -43,9 +43,10 @@
 #include <TestService/Common/EventEnums.h>
 #include <TestService/Common/Params.h>
 
-SERVICE_BEGIN
+#include "cpp/CommonConfig.h"
 
-UserSessionMgr::UserSessionMgr()
+SERVICE_BEGIN
+    UserSessionMgr::UserSessionMgr()
 :KERNEL_NS::CompObject(KERNEL_NS::RttiUtil::GetTypeId<UserSessionMgr>())
 ,_eventMgr(NULL)
 ,_userMgr(NULL)

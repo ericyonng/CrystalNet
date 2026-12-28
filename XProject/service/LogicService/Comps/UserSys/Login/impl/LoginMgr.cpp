@@ -38,6 +38,7 @@
 
 #include "com_user.pb.h"
 #include "login.pb.h"
+#include "cpp/CommonConfig.h"
 #include "kernel/comp/Coder/base64.h"
 #include "kernel/comp/Encrypt/LibDigest.h"
 #include "kernel/comp/Utils/CypherGeneratorUtil.h"

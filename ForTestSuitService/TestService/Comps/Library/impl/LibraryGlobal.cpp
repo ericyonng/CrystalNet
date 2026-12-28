@@ -45,10 +45,10 @@
 #include <service/common/EventParams.h>
 #include <TestService/Common/Params.h>
 #include <TestService/Common/EventEnums.h>
+
+#include "cpp/CommonConfig.h"
 SERVICE_BEGIN
-
-
-LibraryGlobal::LibraryGlobal()
+    LibraryGlobal::LibraryGlobal()
 :ILibraryGlobal(KERNEL_NS::RttiUtil::GetTypeId<LibraryGlobal>())
 {
 

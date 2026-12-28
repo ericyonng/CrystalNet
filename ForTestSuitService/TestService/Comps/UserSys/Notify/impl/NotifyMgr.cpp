@@ -35,6 +35,8 @@
 #include <protocols/protocols.h>
 #include <service/common/BaseComps/config/config.h>
 
+#include "cpp/CommonConfig.h"
+
 
 SERVICE_BEGIN
     NotifyMgr::NotifyMgr()

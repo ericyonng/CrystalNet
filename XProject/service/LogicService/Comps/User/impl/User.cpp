@@ -40,6 +40,7 @@
 
 #include "login.pb.h"
 #include "user.pb.h"
+#include "cpp/CommonConfig.h"
 #include "kernel/comp/Coder/UrlCoder.h"
 #include "library/com_offline.pb.h"
 #include "protocols/Opcodes.h"

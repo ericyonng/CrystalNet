@@ -36,10 +36,10 @@
 #include <Comps/NickName/impl/NicknameGlobalFactory.h>
 #include <service/common/BaseComps/config/config.h>
 
+#include "cpp/CommonConfig.h"
+
 SERVICE_BEGIN
-
-
-NicknameGlobal::NicknameGlobal()
+    NicknameGlobal::NicknameGlobal()
 :INicknameGlobal(KERNEL_NS::RttiUtil::GetTypeId<NicknameGlobal>())
 {
 

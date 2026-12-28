@@ -44,6 +44,8 @@
 #include <OptionComp/storage/MongoDB/Interface/IMongodbProxy.h>
 #include <protocols/orm_out/PassTimeDataOrmData.h>
 
+#include "cpp/CommonConfig.h"
+
 SERVICE_BEGIN
     PassTimeGlobal::PassTimeGlobal()
 :IPassTimeGlobal(KERNEL_NS::RttiUtil::GetTypeId<PassTimeGlobal>())

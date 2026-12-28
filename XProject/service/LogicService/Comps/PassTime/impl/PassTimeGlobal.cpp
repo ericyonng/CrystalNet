@@ -42,6 +42,8 @@
 
 #include <service/LogicService/LogicService.h>
 
+#include "cpp/CommonConfig.h"
+
 SERVICE_BEGIN
     PassTimeGlobal::PassTimeGlobal()
 :IPassTimeGlobal(KERNEL_NS::RttiUtil::GetTypeId<PassTimeGlobal>())

@@ -28,7 +28,7 @@
 
 #pragma once
 
-#include <Comps/config/config.h>
+#include <service/common/BaseComps/config/config.h>
 #include <Comps/PassTime/PassTime.h>
 #include <Comps/User/User.h>
 #include <Comps/UserSys/UserSys.h>

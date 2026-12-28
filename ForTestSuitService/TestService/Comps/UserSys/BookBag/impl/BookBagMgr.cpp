@@ -38,9 +38,10 @@
 #include <service/common/BaseComps/config/config.h>
 #include <protocols/orm_out/AllOrmDatas.h>
 
-SERVICE_BEGIN
+#include "cpp/CommonConfig.h"
 
-BookBagMgr::BookBagMgr()
+SERVICE_BEGIN
+    BookBagMgr::BookBagMgr()
 :IBookBagMgr(KERNEL_NS::RttiUtil::GetTypeId<BookBagMgr>())
 ,_bookBagInfo(SERVICE_COMMON_NS::BookBagInfoOrmData::NewThreadLocal_BookBagInfoOrmData())
 ,_quitLibraryStub(INVALID_LISTENER_STUB)

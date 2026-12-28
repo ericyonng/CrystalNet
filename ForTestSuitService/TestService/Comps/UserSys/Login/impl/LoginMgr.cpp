@@ -38,6 +38,8 @@
 #include <protocols/protocols.h>
 #include <kernel/comp/Timer/LibTimer.h>
 
+#include "cpp/CommonConfig.h"
+
 SERVICE_BEGIN
     LoginMgr::LoginMgr()
 :ILoginMgr(KERNEL_NS::RttiUtil::GetTypeId<LoginMgr>())

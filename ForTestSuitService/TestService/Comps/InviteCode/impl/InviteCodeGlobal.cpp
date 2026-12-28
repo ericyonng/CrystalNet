@@ -36,12 +36,11 @@
 #include <Comps/InviteCode/impl/InviteCodeGlobalFactory.h>
 #include <service/common/BaseComps/config/config.h>
 
+#include "cpp/InviteCodeConfig.h"
+
 
 SERVICE_BEGIN
-
-
-
-InviteCodeGlobal::InviteCodeGlobal()
+    InviteCodeGlobal::InviteCodeGlobal()
 :IInviteCodeGlobal(KERNEL_NS::RttiUtil::GetTypeId<InviteCodeGlobal>())
 {
 

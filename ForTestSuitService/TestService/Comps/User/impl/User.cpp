@@ -41,10 +41,10 @@
 #include <Comps/User/impl/UserMgrMongoStorage.h>
 #include <TestService/Common/EventEnums.h>
 
+#include "cpp/CommonConfig.h"
+
 SERVICE_BEGIN
-
-
-PendingUser::PendingUser()
+    PendingUser::PendingUser()
 :_status(UserStatus::USER_PENDING)
 ,_loginInfo(NULL)
 ,_byUserId(0)
