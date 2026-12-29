@@ -28,8 +28,8 @@
 
 #include <pch.h>
 #include <service_common/common/common.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoaderProxy.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoaderProxyFactory.h>
+#include <service/common/BaseComps/config/impl/ConfigLoaderProxy.h>
+#include <service/common/BaseComps/config/impl/ConfigLoaderProxyFactory.h>
 
 #include "kernel/comp/memory/ObjPoolWrap.h"
 

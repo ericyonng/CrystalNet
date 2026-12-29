@@ -28,8 +28,8 @@
 
 #include <pch.h>
 #include <service_common/common/common.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoader.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoaderFactory.h>
+#include <service/common/BaseComps/config/impl/ConfigLoader.h>
+#include <service/common/BaseComps/config/impl/ConfigLoaderFactory.h>
 
 #include "kernel/comp/memory/ObjPoolWrap.h"
 

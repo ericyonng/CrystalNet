@@ -35,8 +35,8 @@
 */
 
 #include <pch.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoader.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoaderFactory.h>
+#include <service/common/BaseComps/config/impl/ConfigLoader.h>
+#include <service/common/BaseComps/config/impl/ConfigLoaderFactory.h>
 #include <cpp/AllConfigs.h>
 #include <kernel/comp/Log/log.h>
 

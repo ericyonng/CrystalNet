@@ -29,7 +29,7 @@
 #include <service/common/macro.h>
 #include <kernel/comp/CompObject/CompHostObject.h>
 #include <kernel/comp/SmartPtr.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoader.h>
+#include <service/common/BaseComps/config/impl/ConfigLoader.h>
 
 SERVICE_BEGIN
 

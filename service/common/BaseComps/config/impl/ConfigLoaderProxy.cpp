@@ -24,10 +24,10 @@
 // Author: Eric Yonng
 // Description:
 #include <pch.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoaderProxy.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoaderFactory.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoader.h>
-#include <service/common/BaseComps/config/Impl/ConfigLoaderProxyFactory.h>
+#include <service/common/BaseComps/config/impl/ConfigLoaderProxy.h>
+#include <service/common/BaseComps/config/impl/ConfigLoaderFactory.h>
+#include <service/common/BaseComps/config/impl/ConfigLoader.h>
+#include <service/common/BaseComps/config/impl/ConfigLoaderProxyFactory.h>
 
 #include "OptionComp/Command/Interface/ICommandMgr.h"
 #include <kernel/comp/thread/thread.h>
