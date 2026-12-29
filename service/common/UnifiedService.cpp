@@ -428,7 +428,9 @@ void UnifiedService::_OnServiceClosed()
 void UnifiedService::_OnQuitService(KERNEL_NS::PollerEvent *msg)
 {
     // 抛事件
+    auto event = msg->CastTo<KERNEL_NS::QuitServiceEvent>();
     auto ev = KERNEL_NS::LibEvent::NewThreadLocal_LibEvent(EventEnums::QUIT_SERVICE_EVENT);
+    ev->SetParam(EventParams::ERROR_CODE, event->_errCode);
     _eventMgr->FireEvent(ev);
 }
 

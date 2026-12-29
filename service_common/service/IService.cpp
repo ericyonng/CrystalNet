@@ -246,9 +246,10 @@ void IService::Push(KERNEL_NS::LibList<KERNEL_NS::PollerEvent *> *evList)
 
 }
 
-void IService::QuitService()
+void IService::QuitService(Int32 errCode)
 {
-    auto ev = KERNEL_NS::QuitServiceEvent::New_QuitServiceEvent();   
+    auto ev = KERNEL_NS::QuitServiceEvent::New_QuitServiceEvent();
+    ev->_errCode = errCode;
     Push(ev);
 }
 

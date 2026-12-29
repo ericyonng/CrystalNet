@@ -29,3 +29,4 @@
 #pragma once
 
 #include <LoginService/Comps/Test/Test.h>
+#include <LoginService/Comps/Http/Http.h>

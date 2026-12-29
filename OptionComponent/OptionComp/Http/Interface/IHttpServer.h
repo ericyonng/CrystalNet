@@ -49,7 +49,9 @@ public:
     explicit IHttpServer(UInt64 objTypeId) : CompHostObject(objTypeId) {}
     ~IHttpServer() override {}
 
+    // 设置网络PollerMgr
     virtual void SetPollerMgr(IPollerMgr *pollerMgr) = 0;
+    // 设置处理线程的Poller
     virtual void SetPoller(Poller *poller) = 0;
     virtual CoTask<HttpListenResult> AddListen(const LibString &url) = 0;
     virtual void Route(Int32 method, const LibString &path, IDelegate<CoTask<void>, HttpRequest *, HttpResponse *> *handler) = 0;
@@ -73,6 +75,8 @@ public:
     virtual void SetResponseGzipMinBytes(UInt64 minBytes) = 0;
     // 外部在即将结束服务时务必调用(必须在owner poller上), 幂等且非阻塞; 调用后不再接受新监听/请求
     virtual void Shutdown() = 0;
+    // 完整的shutdown 流程, 优先调用此版本
+    virtual KERNEL_NS::CoTask<> ShutdownAsync() = 0;
     
     // 是否准备退出完成: 必须先调用过Shutdown, 且所有会话/监听/未决监听/在跑handler协程都已结束,
     // 并且底层bridge里不再有存活会话时才返回true. 外部应在owner poller上轮询该接口, 等到true后再Release,

@@ -46,6 +46,7 @@
 #include "kernel/comp/Event/EventManager.h"
 #include "kernel/comp/Event/LibEvent.h"
 #include "kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h"
+#include "LoginService/Comps/Http/Interface/IHttpServerProxy.h"
 #include "protocols/Opcodes.h"
 
 LOGIN_SERVICE_BEGIN
@@ -206,6 +207,17 @@ Int32 TestMgr::_OnGlobalSysInit()
 
 Int32 TestMgr::_OnHostStart()
 {
+    auto httpProxy = GetService()->GetComp<IHttpServerProxy>();
+    httpProxy->GetRoute("/hello", [](KERNEL_NS::HttpRequest *req, KERNEL_NS::HttpResponse *res)->KERNEL_NS::CoTask<>
+    {
+        auto &&query = req->GetQuery();
+        auto params = req->GetParams();
+        auto value = req->GetParam("name");
+        CLOG_INFO("http query:%s, value:%s", query.c_str(), value->c_str());
+        res->SetBody(query);
+        co_return;
+    });
+    
     return Status::Success;
 }
 

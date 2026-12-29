@@ -224,6 +224,7 @@ struct KERNEL_EXPORT QuitServiceEvent : public PollerEvent
     virtual void Release() override;
 
     LibString ToString() const override;
+    Int32 _errCode;
 };
 
 // 退出app

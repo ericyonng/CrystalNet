@@ -69,6 +69,8 @@ public:
 
     // 外部在即将结束服务时务必调用Shutdown
     void Shutdown() override;
+    // 完整的shutdown 流程, 优先调用此版本
+    virtual KERNEL_NS::CoTask<> ShutdownAsync() override;
 
     // 外部等待server完全退出
     virtual bool IsReadyExit() const override;

@@ -255,4 +255,7 @@ MongoOptions:
   ReplicaSetName: xxx
   # 定时清脏落地时间间隔
   PurgeInterval: 00:00:03
-
+  
+HttpOptions:
+  # http 监听
+  Url: http://127.0.0.1:8080

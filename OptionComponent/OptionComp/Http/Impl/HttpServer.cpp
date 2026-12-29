@@ -420,6 +420,31 @@ void HttpServer::Shutdown()
     }
 }
 
+KERNEL_NS::CoTask<> HttpServer::ShutdownAsync()
+{
+    Shutdown();
+    
+    co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(5));
+
+    auto bridge = GetComp<KERNEL_NS::HttpSessionBridge>();
+    if(bridge)
+        bridge->CloseAllSessions(false);
+    
+    while(!IsReadyExit())
+    {
+        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));
+
+        Int32 liveSession = (bridge != NULL) ? static_cast<Int32>(bridge->GetLiveSessionCount()) : 0;
+        Int32 pendingClose = (bridge != NULL) ? bridge->GetPendingCloseTaskCount() : 0;
+        Int32 pendingIoTask = (bridge != NULL) ? bridge->GetPendingIoTaskCount() : 0;
+        CLOG_INFO("waiting http ready exit, left session count:%d, _listenSessionIds:%d, _pendingListens:%d, _inFlightHandlers:%d, _inFlightListens:%d, liveSession:%d, pendingClose:%d, pendingIoTask:%d"
+            , static_cast<Int32>(_sessions.size()), static_cast<Int32>(_listenSessionIds.size())
+            , static_cast<Int32>(_pendingListens.size()), _inFlightHandlers, _inFlightListens, liveSession, pendingClose, pendingIoTask);
+    }
+
+    co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(5));
+}
+
 bool HttpServer::IsReadyExit() const
 {
     if(!_closing)

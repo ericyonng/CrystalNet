@@ -46,6 +46,8 @@
 #include "service/common/BaseComps/SysLogic/Impl/SysLogicMgrFactory.h"
 #include <kernel/comp/NetEngine/Poller/impl/Session/ISessionBridge.h>
 
+#include "LoginService/Comps/Http/Impl/HttpServerProxyFactory.h"
+
 LOGIN_SERVICE_BEGIN
 
 LoginService::LoginService(KERNEL_NS::IServiceProxy *proxy)
@@ -88,6 +90,9 @@ void LoginService::_OnUnifiedServiceRegisterComps()
 
     // 测试
     RegisterComp<TestMgrFactory>();
+
+    // http支持
+    RegisterComp<HttpServerProxyFactory>();
 }
 
 Int32 LoginService::_OnUnifiedServiceInit()

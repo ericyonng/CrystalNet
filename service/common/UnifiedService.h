@@ -113,7 +113,7 @@ protected:
     virtual void _OnServiceClosed() final;
 
     // 退出服务
-    void _OnQuitService(KERNEL_NS::PollerEvent *msg) override;
+    void _OnQuitService(KERNEL_NS::PollerEvent *msg) final;
 
 
     // 初始化相关

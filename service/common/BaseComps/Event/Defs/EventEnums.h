@@ -45,7 +45,9 @@ namespace EventEnums
         SERVICE_EVENT_BEGIN = BEGIN + 1,
         QUIT_SERVICE_EVENT = SERVICE_EVENT_BEGIN,   //  退出服务事件 
                                                     /* 退出服务事件
-                                                    * Attention: 
+                                                    * Attention:
+                                                    * @param(ERROR_CODE):Int32 错误码
+                                                    * 
                                                     */
 
         SERVICE_COMMON_SESSION_READY,   // 公共会话准备就绪

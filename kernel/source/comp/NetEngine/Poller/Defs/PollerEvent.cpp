@@ -581,6 +581,7 @@ LibString IpRuleControlEvent::ToString() const
 
 QuitServiceEvent::QuitServiceEvent()
 :PollerEvent(PollerEventType::QuitServiceEvent)
+,_errCode(Status::Success)
 {
 
 }
@@ -598,7 +599,7 @@ void QuitServiceEvent::Release()
 LibString QuitServiceEvent::ToString() const 
 {
     LibString info;
-    info.AppendFormat("%s\n", PollerEvent::ToString().c_str());
+    info.AppendFormat("%s, err:%d\n", PollerEvent::ToString().c_str(), _errCode);
 
     return info;
 }
