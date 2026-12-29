@@ -34,12 +34,12 @@ LOGIN_SERVICE_BEGIN
 
 KERNEL_NS::CompFactory *HttpServerProxyFactory::FactoryCreate()
 {
-    return kernel::ObjPoolWrap<HttpServerProxyFactory>::NewByAdapter(_buildType.V);
+    return KERNEL_NS::ObjPoolWrap<HttpServerProxyFactory>::NewByAdapter(_buildType.V);
 }
 
 void HttpServerProxyFactory::Release()
 {
-    kernel::ObjPoolWrap<HttpServerProxyFactory>::DeleteByAdapter(_buildType.V, this);
+    KERNEL_NS::ObjPoolWrap<HttpServerProxyFactory>::DeleteByAdapter(_buildType.V, this);
 }
 
 KERNEL_NS::CompObject *HttpServerProxyFactory::Create() const

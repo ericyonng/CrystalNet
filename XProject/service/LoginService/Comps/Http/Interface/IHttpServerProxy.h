@@ -34,6 +34,7 @@
 #include <OptionComp/Http/HttpRequest.h>
 #include <OptionComp/Http/HttpResponse.h>
 #include <OptionComp/Http/HttpDefs.h>
+#include <concepts>
 
 LOGIN_SERVICE_BEGIN
 

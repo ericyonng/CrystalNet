@@ -38,8 +38,6 @@ KERNEL_END
 
 LOGIN_SERVICE_BEGIN
 
-class LoginService;
-
 class HttpServerProxy : public IHttpServerProxy
 {
     POOL_CREATE_OBJ_DEFAULT_P1(IHttpServerProxy, HttpServerProxy);
@@ -63,8 +61,7 @@ private:
     void _OnQuitServiceEventDefault(KERNEL_NS::LibEvent *ev) override;
 
     void _Clear();
-
-    LoginService *_service;
+    
     KERNEL_NS::FileMonitor<HttpOptions, KERNEL_NS::YamlDeserializer> *_httpOptions;
 };
 

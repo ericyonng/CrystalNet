@@ -30,7 +30,7 @@
 #include <OptionComp/Http/Http.h>
 #include <LoginService/LoginService.h>
 
-#include "GateService/Common/EventEnums.h"
+#include "LoginService/Common/EventEnums.h"
 #include "kernel/comp/Utils/StringUtil.h"
 #include <kernel/comp/NetEngine/Poller/interface/IPollerMgr.h>
 
@@ -38,7 +38,6 @@ LOGIN_SERVICE_BEGIN
 
 HttpServerProxy::HttpServerProxy()
     :IHttpServerProxy(KERNEL_NS::RttiUtil::GetTypeId<HttpServerProxy>())
-    ,_service(NULL)
     ,_httpOptions(KERNEL_NS::FileMonitor<HttpOptions, KERNEL_NS::YamlDeserializer>::NewThreadLocal_FileMonitor())
 {
     
@@ -67,9 +66,7 @@ void HttpServerProxy::Route(Int32 method, const KERNEL_NS::LibString &path, KERN
 
 Int32 HttpServerProxy::_OnGlobalSysInit()
 {
-    _service = GetOwner()->CastTo<LoginService>();
-
-    if(!_httpOptions->Init(_service->GetApp()->GetSourceWrap()))
+    if(!_httpOptions->Init(GetService()->GetApp()->GetSourceWrap()))
     {
         CLOG_ERROR("http options init fail");
         return Status::ConfigError;
@@ -80,7 +77,7 @@ Int32 HttpServerProxy::_OnGlobalSysInit()
 
 Int32 HttpServerProxy::_OnGlobalSysCompsCreated()
 {
-    auto pollerMgr = _service->GetApp()->GetComp<KERNEL_NS::IPollerMgr>();
+    auto pollerMgr = GetService()->GetApp()->GetComp<KERNEL_NS::IPollerMgr>();
 
     // 设置http server参数
     auto httpServer = GetComp<KERNEL_NS::IHttpServer>();
@@ -105,7 +102,7 @@ Int32 HttpServerProxy::_OnHostStart()
         if(!res.IsSuccess())
         {
             CLOG_ERROR("http add listen:%s, fail, err:%d", option->Url.c_str(), res._errCode);
-            _service->QuitService(Status::ConfigError);
+            GetService()->QuitService(Status::ConfigError);
             co_return;
         }
 
@@ -129,7 +126,7 @@ void HttpServerProxy::_OnQuitServiceEventDefault(KERNEL_NS::LibEvent* ev)
         auto httpSever = GetComp<KERNEL_NS::IHttpServer>();
         co_await httpSever->ShutdownAsync();
         CLOG_INFO("httpserver shutdown success.");
-        _service->MaskServiceModuleQuitFlag(this);
+        GetService()->MaskServiceModuleQuitFlag(this);
     });
 }
 
