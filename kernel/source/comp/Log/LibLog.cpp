@@ -462,6 +462,8 @@ void LibLog::ForceLogToDiskAll()
         break;
     }
 
+    CLOG_INFO_GLOBAL(LibLog, "==== all log to disk finish ====");
+    
     CRYSTAL_TRACE("all log to disk finish currentThreadId:%llu", currentThreadId);
 
     _isForceLogDiskAll.store(false, std::memory_order_release);
