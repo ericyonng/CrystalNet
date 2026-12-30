@@ -73,8 +73,8 @@ SERVICE_COMMON_BEGIN
         auto threadId = KERNEL_NS::SystemUtil::GetCurrentThreadId();
         CLOG_INFO_GLOBAL(ApplicationHelper, "signal catched, application will close threadId:%llu, application thread id:%llu...", threadId, currentTid);
         
-        // 需要先停掉收集器, 不然其他线程会阻塞在那里等待收集器结束
 #if CRYSTAL_TARGET_PLATFORM_NON_WINDOWS
+        // 主线程完成关闭后由信号处理器重发信号, 其他线程仅通知主线程并立即返回
         if (threadId == currentTid)
         {
             app->SinalFinish(Status::Success);
@@ -99,45 +99,17 @@ SERVICE_COMMON_BEGIN
         else
         {
             app->SinalFinish(Status::Success);
-
-            // 最多等待10秒
-            for (int idx = 0; idx <10; ++idx)
-            {
-                KERNEL_NS::SystemUtil::ThreadSleep(1000);
-                if (!KERNEL_NS::s_KernelStart.load(std::memory_order_acquire))
-                    break;
-                
-                printf("\nwait kernel destroy finish.\n");
-            }
-
-            // KERNEL_NS::KernelUtil::OnAbnormalClose();
-            printf("\napplication quit finish.\n");
-
         }
-
-        // #if CRYSTAL_STORAGE_ENABLE
-        //     mysql_library_end();
-        // #endif
 #else
         app->SinalFinish(Status::Success);
         // app->WillClose();
         // app->Close();
 
+        // windows 如果不卡住内核会直接kill掉进程(内核不会无限让进程跑, 有一个超时时间会直接杀掉进程), 导致丢失minidump
         while (true)
             KERNEL_NS::SystemUtil::ThreadSleep(1000);
-
-        // #if CRYSTAL_STORAGE_ENABLE
-        //     mysql_library_end();
-        // #endif
-
-        // printf("\napplication quit finish.\n");
-        // while(true)
-        // {
-        //     auto v = getchar();
-        //     if(v == 'q')
-        //         break;
-        // }
 #endif
+        
         
     };
 

@@ -37,25 +37,58 @@
 
 extern "C"
 {
+    /*
+     * 判断信号是否表示当前线程已无法安全继续执行
+     * @param signalNo 捕获到的信号编号
+     * @return true 表示必须恢复默认动作并终止进程, false 表示可由主线程优雅关闭
+     */
+    static bool IsFatalSignal(Int32 signalNo)
+    {
+        if(signalNo == SIGABRT || signalNo == SIGFPE || signalNo == SIGILL || signalNo == SIGSEGV)
+            return true;
+
+        #if CRYSTAL_TARGET_PLATFORM_NON_WINDOWS
+        if(signalNo == SIGBUS || signalNo == SIGQUIT)
+            return true;
+        #endif
+
+        return false;
+    }
+
     // 1.段错误捕获
     static void CatchSigHandler(Int32 signalNo)
     {
         const auto processId = KERNEL_NS::SystemUtil::GetCurProcessId();
         const auto mainThreadId = KERNEL_NS::SystemUtil::GetMainThreadId(static_cast<UInt64>(processId));
-
-        // 1.打印堆栈
-        if(LIKELY(g_Log))
+        const auto curThreadId = KERNEL_NS::SystemUtil::GetCurrentThreadId();
+        
+        
+        // 1.致命信号不执行任意C++关闭逻辑, 立即恢复默认动作并保留core现场
+        if(IsFatalSignal(signalNo))
         {
-        #if CRYSTAL_TARGET_PLATFORM_WINDOWS
-            if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
-                g_Log->Info(LOGFMT_NON_OBJ_TAG(KERNEL_NS::SignalHandleUtil, "catch signal:%d, %s, process id:%d thread id:%llu, main thread id:%llu stack backtrace:%s")
-                , signalNo, KERNEL_NS::SignalHandleUtil::SignalToString(signalNo).c_str(), processId, KERNEL_NS::SystemUtil::GetCurrentThreadId(), mainThreadId,
-                 KERNEL_NS::BackTraceUtil::CrystalCaptureStackBackTrace().c_str());
-        #else
-            if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
-                g_Log->Info(LOGFMT_NON_OBJ_TAG(KERNEL_NS::SignalHandleUtil, "catch signal:%d, %s, process id:%d thread id:%llu, main thread id:%llu")
-                , signalNo, KERNEL_NS::SignalHandleUtil::SignalToString(signalNo).c_str(), processId, KERNEL_NS::SystemUtil::GetCurrentThreadId(), mainThreadId);
-        #endif
+            KERNEL_NS::SignalHandleUtil::RecoverDefault(signalNo);
+            
+            // 2.打印正常退出信号日志
+            if(LIKELY(g_Log))
+            {
+#if CRYSTAL_TARGET_PLATFORM_WINDOWS
+                if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
+                    g_Log->Info(LOGFMT_NON_OBJ_TAG(KERNEL_NS::SignalHandleUtil, "catch signal:%d, %s, process id:%d thread id:%llu, main thread id:%llu stack backtrace:%s")
+                    , signalNo, KERNEL_NS::SignalHandleUtil::SignalToString(signalNo).c_str(), processId, KERNEL_NS::SystemUtil::GetCurrentThreadId(), mainThreadId,
+                     KERNEL_NS::BackTraceUtil::CrystalCaptureStackBackTrace().c_str());
+#else
+                if(g_Log->IsEnable(KERNEL_NS::LogLevel::Info))
+                    g_Log->Info(LOGFMT_NON_OBJ_TAG(KERNEL_NS::SignalHandleUtil, "catch signal:%d, %s, process id:%d thread id:%llu, main thread id:%llu")
+                    , signalNo, KERNEL_NS::SignalHandleUtil::SignalToString(signalNo).c_str(), processId, KERNEL_NS::SystemUtil::GetCurrentThreadId(), mainThreadId);
+#endif
+            }
+        
+            // 异常触发日志要及时着盘, 以便查问题
+            if (g_Log)
+                g_Log->ForceLogToDiskAll();
+            
+            KERNEL_NS::SignalHandleUtil::ResendSignal(signalNo);
+            return;
         }
 
         if(signalNo > 0)
@@ -73,26 +106,21 @@ extern "C"
                 return;
             }
         }
-
-        // 可恢复栈帧的信号 经常coredump 恢复栈帧的先延后TODO
-        // if(KERNEL_NS::SignalHandleUtil::IsSignalRecoverable(signalNo, true))
-        // {
-        //     g_Log->Info(LOGFMT_NON_OBJ_TAG(KERNEL_NS::SignalHandleUtil, "will recover last point"));
-        //     KERNEL_NS::SignalHandleUtil::RecoverToLastPoint(true);
-        // }
-        //else
-        // 3.底层信号处理集合
-        {
-            auto &tasks = KERNEL_NS::SignalHandleUtil::GetTasks(signalNo);
-            for (auto delg : tasks)
-                delg->Invoke();
-        }
-
-        // 4.恢复系统默认处理方式
+        
+        // 先恢复系统默认处理方式，避免卡住
         KERNEL_NS::SignalHandleUtil::RecoverDefault(signalNo);
 
-        // 5.重新发射信号 执行默认处理
-        KERNEL_NS::SignalHandleUtil::ResendSignal(signalNo);
+        // 3.正常退出信号仅通知应用主线程, 处理器返回后当前服务线程继续运行事件循环
+        auto &tasks = KERNEL_NS::SignalHandleUtil::GetTasks(signalNo);
+        for (auto delg : tasks)
+            delg->Invoke();
+        
+        // 如果是非主线程不要直接重发信号, 避免卡住
+        if (mainThreadId == curThreadId)
+        {
+            // 5.重新发射信号 执行默认处理
+            KERNEL_NS::SignalHandleUtil::ResendSignal(signalNo);
+        }
     }
 }
 
