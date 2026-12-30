@@ -139,8 +139,10 @@ std::vector<IService *> ServiceProxy::GetServices(const KERNEL_NS::LibString &se
 void ServiceProxy::PostQuitService()
 {
     _guard.Lock();
+    CLOG_INFO("will quit service count:%d", static_cast<Int32>(_idRefService.size()));
     for(auto iter : _idRefService)
     {
+        CLOG_INFO("post quit service:%s", iter.second->GetServiceName().c_str());
         auto ev = KERNEL_NS::QuitServiceEvent::New_QuitServiceEvent();
         PostMsg(iter.second->GetServiceId(), ev);
     }
