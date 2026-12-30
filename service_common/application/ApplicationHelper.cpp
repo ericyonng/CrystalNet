@@ -100,9 +100,13 @@ SERVICE_COMMON_BEGIN
         {
             app->SinalFinish(Status::Success);
 
-            while (KERNEL_NS::s_KernelStart)
+            // 最多等待10秒
+            for (int idx = 0; idx <10; ++idx)
             {
                 KERNEL_NS::SystemUtil::ThreadSleep(1000);
+                if (!KERNEL_NS::s_KernelStart.load(std::memory_order_acquire))
+                    break;
+                
                 printf("\nwait kernel destroy finish.\n");
             }
 
