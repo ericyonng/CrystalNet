@@ -90,6 +90,9 @@ extern "C"
             if (g_Log)
                 g_Log->ForceLogToDiskAll();
             
+            // 等待落完
+            KERNEL_NS::SystemUtil::ThreadSleep(2000);
+            
             KERNEL_NS::SignalHandleUtil::ResendSignal(signalNo);
             return;
         }
