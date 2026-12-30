@@ -75,6 +75,9 @@ void ISessionBridge::PostMsg(PollerEvent *msg, Int64 packetsCount)
     bridgeEvent->_events = LibList<PollerEvent *>::New_LibList();
     bridgeEvent->_events->PushBack(msg);
     bridgeEvent->_sessionBridge = this;
+    
+    CLOG_DEBUG("session bridge post msg:%s", msg->ToString().c_str());
+    
     _bridgePoller->Push(bridgeEvent);
 }
 

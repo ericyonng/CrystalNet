@@ -74,7 +74,7 @@ void ServiceProxy::PostMsg(UInt64 serviceId, KERNEL_NS::PollerEvent *msg, Int64 
     auto iter = _serviceIdRefRejectServiceStatus.find(serviceId);
     if(UNLIKELY(iter->second))
     {
-        CLOG_DEBUG("reject post msg serviceId:%llu, msg:%s", serviceId, msg->ToString().c_str());
+        CLOG_WARN("reject post msg serviceId:%llu, msg:%s", serviceId, msg->ToString().c_str());
         msg->Release();
         return;
     }

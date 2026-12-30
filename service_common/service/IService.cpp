@@ -228,6 +228,7 @@ void IService::Push(KERNEL_NS::PollerEvent *ev)
     }
     else
     {
+        CLOG_WARN("have no session bridge will use poller push poller event:%s", ev->ToString().c_str());
         _poller->Push(ev);
     }
 }
