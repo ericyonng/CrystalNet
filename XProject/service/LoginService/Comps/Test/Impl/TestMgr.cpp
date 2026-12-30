@@ -213,7 +213,7 @@ Int32 TestMgr::_OnHostStart()
         auto &&query = req->GetQuery();
         auto params = req->GetParams();
         auto value = req->GetParam("name");
-        CLOG_INFO("http query:%s, value:%s", query.c_str(), value->c_str());
+        CLOG_INFO("http query:%s, value:%s", query.c_str(), ((value != NULL) ? value->c_str():""));
         res->SetBody(query);
         co_return;
     });
