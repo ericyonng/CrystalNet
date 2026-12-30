@@ -248,6 +248,7 @@ void IService::Push(KERNEL_NS::LibList<KERNEL_NS::PollerEvent *> *evList)
 
 void IService::QuitService(Int32 errCode)
 {
+    CLOG_INFO("will quit service [%s]...", GetServiceName().ToString().c_str());
     auto ev = KERNEL_NS::QuitServiceEvent::New_QuitServiceEvent();
     ev->_errCode = errCode;
     Push(ev);
@@ -460,6 +461,8 @@ void IService::UnRegisterPacketMsg(UInt64 sessionId, Int64 packetId)
 
 void IService::_Clear()
 {
+    CLOG_INFO("service will destroy:%s", IntroduceInfo().c_str());
+    
     for(auto iterSession = _sessionIdRefPacketIdRefHandler.begin();
         iterSession != _sessionIdRefPacketIdRefHandler.end();)
     {

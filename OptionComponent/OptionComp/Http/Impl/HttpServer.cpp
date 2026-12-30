@@ -424,8 +424,16 @@ KERNEL_NS::CoTask<> HttpServer::ShutdownAsync()
 {
     Shutdown();
     
-    co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(5));
+    // 等待 listen session 关闭
+    while (!_listenSessionIds.empty())
+    {
+        co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(1));
+        CLOG_INFO("waiting http listen session close %d...", static_cast<Int32>(_listenSessionIds.size()));
+    }
 
+    co_await KERNEL_NS::CoDelay(KERNEL_NS::TimeSlice::FromSeconds(5));
+    
+    CLOG_INFO("force close all http sessions...");
     auto bridge = GetComp<KERNEL_NS::HttpSessionBridge>();
     if(bridge)
         bridge->CloseAllSessions(false);
