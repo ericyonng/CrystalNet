@@ -62,6 +62,9 @@ extern "C"
         const auto mainThreadId = KERNEL_NS::SystemUtil::GetMainThreadId(static_cast<UInt64>(processId));
         const auto curThreadId = KERNEL_NS::SystemUtil::GetCurrentThreadId();
         
+        if (g_Log)
+            CLOG_INFO_GLOBAL(KERNEL_NS::SignalHandleUtil, "catch signal: %d, process id:%d catch signal thread id:%llu, main thread id:%llu"
+                , signalNo, processId, curThreadId, mainThreadId);
         
         // 1.致命信号不执行任意C++关闭逻辑, 立即恢复默认动作并保留core现场
         if(IsFatalSignal(signalNo))
